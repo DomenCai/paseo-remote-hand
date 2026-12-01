@@ -27,6 +27,7 @@ const StateSchema = z.object({
     os: BrainOsSchema,
     policy: BrainPolicySchema,
     projects: BrainSchema.shape.projects,
+    allowedModels: BrainSchema.shape.allowedModels.default(null),
     key: DeviceKeySchema,
     revoked: z.boolean(),
   })),

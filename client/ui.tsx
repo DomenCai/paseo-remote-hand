@@ -85,6 +85,47 @@ export function ActionButton({
   );
 }
 
+// 可勾选的胶囊标签，用于 brain 的允许 provider 和 hand 的允许模型。
+export function CheckChip({
+  label,
+  selected,
+  disabled = false,
+  onPress,
+  theme,
+}: {
+  label: string;
+  selected: boolean;
+  disabled?: boolean;
+  onPress(): void;
+  theme: PluginTheme;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: selected, disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={[
+        styles.checkChip,
+        {
+          backgroundColor: selected ? theme.colors.accent : theme.colors.surface2,
+          borderColor: selected ? theme.colors.accent : theme.colors.border,
+        },
+      ]}
+    >
+      {selected ? <Icon name="Check" size={13} color={theme.colors.accentForeground} /> : null}
+      <Text
+        style={[
+          styles.checkChipText,
+          { color: selected ? theme.colors.accentForeground : theme.colors.foreground },
+        ]}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
 export function StatusBadge({
   label,
   tone,
@@ -379,6 +420,19 @@ export function ConfirmModal({
 }
 
 const styles = StyleSheet.create({
+  checkChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  checkChipText: {
+    fontSize: 13,
+    fontWeight: "500",
+  },
   button: {
     flexDirection: "row",
     alignItems: "center",

@@ -7,7 +7,6 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   copyText,
-  Icon,
   SettingsAction,
   SettingsCard,
   SettingsInput,
@@ -20,13 +19,14 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import {
   access,
   AccessSchema,
   DEFAULT_RELAY,
   devices,
   endpoint,
+  isHandProviderId,
   RelayAddressSchema,
   type Device,
   type Endpoint,
@@ -41,6 +41,7 @@ import {
 } from "./messages";
 import {
   ActionButton,
+  CheckChip,
   ConfirmModal,
   DirectFallbackNotice,
   EmptyStateCard,
@@ -50,7 +51,6 @@ import {
 } from "./ui";
 
 const EMPTY_INPUT = {};
-const SELF_PROVIDER_ID = "remote-hand";
 
 function endpointStatusTone(status: Endpoint["status"]): StatusTone {
   switch (status) {
@@ -212,7 +212,7 @@ export function ConnectedDevicesScreen({ theme, layout, host }: PluginSurfacePro
 
   const providerChoices = useMemo(() => {
     const discovered = (providersQuery.data?.providers ?? []).filter(
-      (entry) => entry.provider !== SELF_PROVIDER_ID,
+      (entry) => !isHandProviderId(entry.provider),
     );
     const seen = new Set<string>();
     const list: { id: string; available: boolean }[] = [];
@@ -660,45 +660,20 @@ export function ConnectedDevicesScreen({ theme, layout, host }: PluginSurfacePro
                 </Text>
               ) : (
                 <View style={styles.chipWrap}>
-                  {providerChoices.map((choice) => {
-                    const selected = selectedProviders.includes(choice.id);
-                    return (
-                      <Pressable
-                        key={choice.id}
-                        accessibilityRole="checkbox"
-                        accessibilityState={{ checked: selected, disabled: savingAccess }}
-                        disabled={savingAccess}
-                        onPress={() => toggleProvider(choice.id)}
-                        style={[
-                          styles.providerChip,
-                          {
-                            backgroundColor: selected
-                              ? theme.colors.accent
-                              : theme.colors.surface2,
-                            borderColor: selected ? theme.colors.accent : theme.colors.border,
-                          },
-                        ]}
-                      >
-                        {selected ? (
-                          <Icon name="Check" size={13} color={theme.colors.accentForeground} />
-                        ) : null}
-                        <Text
-                          style={[
-                            styles.providerChipText,
-                            {
-                              color: selected
-                                ? theme.colors.accentForeground
-                                : theme.colors.foreground,
-                            },
-                          ]}
-                        >
-                          {choice.available
-                            ? choice.id
-                            : `${choice.id} (${t("connectedDevices.providerUnavailable")})`}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
+                  {providerChoices.map((choice) => (
+                    <CheckChip
+                      key={choice.id}
+                      label={
+                        choice.available
+                          ? choice.id
+                          : `${choice.id} (${t("connectedDevices.providerUnavailable")})`
+                      }
+                      selected={selectedProviders.includes(choice.id)}
+                      disabled={savingAccess}
+                      onPress={() => toggleProvider(choice.id)}
+                      theme={theme}
+                    />
+                  ))}
                 </View>
               )}
 
@@ -877,19 +852,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 8,
-  },
-  providerChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  providerChipText: {
-    fontSize: 13,
-    fontWeight: "500",
   },
   customProviderRow: {
     flexDirection: "row",

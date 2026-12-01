@@ -56,8 +56,8 @@ export class HandService {
   }
 
   brains(): Brain[] {
-    return Object.entries(this.#store.current.brains).map(([brainId, { name, os, relay, policy, projects, revoked }]) => ({
-      brainId, name, os, relay, policy, projects,
+    return Object.entries(this.#store.current.brains).map(([brainId, { name, os, relay, policy, projects, allowedModels, revoked }]) => ({
+      brainId, name, os, relay, policy, projects, allowedModels,
       ...(this.#slots.get(brainId)?.view ?? {
         status: revoked ? "revoked" : "connecting", transport: null,
         ...(revoked && { lastError: new ProtocolError("revoked").message }),
@@ -96,7 +96,9 @@ export class HandService {
       }).then((result) => {
         validate(DeviceIdSchema, result);
         this.#store.update((state) => {
-          state.brains[brainId] = { ...target, name, os: description.os, policy: "restricted", projects: [], key, revoked: false };
+          state.brains[brainId] = {
+            ...target, name, os: description.os, policy: "restricted", projects: [], allowedModels: null, key, revoked: false,
+          };
         });
         this.#startBrain(brainId, paired);
       });
@@ -119,6 +121,10 @@ export class HandService {
 
   setPolicy(brainId: string, policy: BrainPolicy): void {
     this.#update(brainId, (brain) => { brain.policy = policy; });
+  }
+
+  setAllowedModels(brainId: string, allowedModels: string[] | null): void {
+    this.#update(brainId, (brain) => { brain.allowedModels = allowedModels; });
   }
 
   setRelay(brainId: string, relay: string): void {
@@ -168,7 +174,7 @@ export class HandService {
       const catalog = await remoteRequest(port, "agent.catalog", {}, port.signal);
       if (this.#slots.get(brainId) !== slot || slot.route !== port || port.signal.aborted) return;
       const models = catalog.providers.flatMap((provider) => provider.models.map((model) => ({
-        id: `${brainId}/${provider.id}/${model.id}`, label: `${provider.label} · ${model.label}`,
+        id: `${provider.id}/${model.id}`, label: `${provider.label} · ${model.label}`,
       })));
       if (JSON.stringify(slot.view.models) === JSON.stringify(models)) return;
       slot.view = { ...slot.view, models };

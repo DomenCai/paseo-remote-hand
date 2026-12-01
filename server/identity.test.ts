@@ -56,7 +56,7 @@ test("hand 重新读取本机状态后可以用同一个设备身份签署重连
   const fingerprint = brainFingerprint(publicKeyB64);
   const key = newDeviceKey();
   store.update((state) => {
-    state.brains[fingerprint] = { relay, serverId, publicKeyB64, key, name: "Loopback", os: "darwin", projects: [], policy: "restricted", revoked: false };
+    state.brains[fingerprint] = { relay, serverId, publicKeyB64, key, name: "Loopback", os: "darwin", projects: [], allowedModels: null, policy: "restricted", revoked: false };
   });
   const restored = new StateStore(dir).current.brains[fingerprint].key;
   const nonce = randomToken();

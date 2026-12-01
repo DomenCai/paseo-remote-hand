@@ -281,6 +281,9 @@ export function AddBrainModal({
               <Text style={[styles.label, { color: theme.colors.foreground }]}>
                 {t("addBrain.displayNameLabel")}
               </Text>
+              <Text style={[styles.hint, { color: theme.colors.foregroundMuted }]}>
+                {t("addBrain.displayNameHint")}
+              </Text>
               <TextInput
                 accessibilityLabel={t("addBrain.displayNameLabel")}
                 placeholder={t("addBrain.displayNamePlaceholder")}

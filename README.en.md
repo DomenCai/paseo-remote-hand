@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-Remote hand is a Paseo plugin. The **hand** is the local machine that holds your projects; the **brain** is the machine that runs the agent. Any machine can take both roles. On the hand, pick `remote-hand` and a remote model: the session for the chosen provider runs on the brain, while project reads, writes, and commands are carried out by the hand's tools.
+Remote hand is a Paseo plugin. The **hand** is the local machine that holds your projects; the **brain** is the machine that runs the agent. Any machine can take both roles. On the hand, pick the provider named after a brain and one of its models: the session for the chosen provider runs on the brain, while project reads, writes, and commands are carried out by the hand's tools.
 
 The two sides set up a protected Noise channel through the plugin's own relay endpoint. The default is `relay.paseo.sh:443`; a self-hosted relay must speak the same v2 protocol and have a valid TLS certificate. You don't need to enable the Paseo daemon relay or exchange daemon pairing links. A pairing code is valid for five minutes and works only once; hand it to the intended device through a private channel. You can enable [EasyTier direct connections](docs/direct.md) on both sides, which requires a self-hosted rendezvous node ([one-click deploy script](deploy/rendezvous.sh); [setup notes](docs/direct.md#自建会合节点) in Chinese); pairing still goes through the configured relay.
 
@@ -70,12 +70,12 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
 ## Usage
 
-1. On the hand, run `paseo provider models remote-hand` and copy a model ID of the form `<brainId>/<provider>/<model>`. You can also find it in `models` from `node dev/watch.mjs brains.watch --once`. The brain's **Connected devices** tab can limit which providers are offered; with **Allow all providers** on, the catalog lists every model available on the brain.
+1. The hand registers one provider per brain. Its label is the display name you gave the brain, and its ID looks like `remote-hand-<first 12 characters of brainId>`; `paseo provider ls` lists it. On the hand, run `paseo provider models <provider id>` and copy a model ID of the form `<provider>/<model>`. The brain's **Connected devices** tab can limit which providers are offered; **Available models** on the brain's page on the hand further limits which models appear in the model picker. Adding, removing or renaming a brain reloads the plugin, which disconnects remote sessions running on the hand.
 2. Start a session from a project directory on the hand. For example:
 
    ```sh
-   paseo run --no-wait --new-workspace local --provider remote-hand \
-     --model '<brainId>/claude/<model>' --cwd "$PWD" \
+   paseo run --no-wait --new-workspace local --provider 'remote-hand-<first 12 characters of brainId>' \
+     --model 'claude/<model>' --cwd "$PWD" \
      'Read the first line of README, then run ls and report the results'
    ```
 

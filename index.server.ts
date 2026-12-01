@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { access, brains, devices, direct, easyTier, endpoint } from "./shared/settings.ts";
+import { access, brains, devices, direct, easyTier, endpoint, handProviderId } from "./shared/settings.ts";
 import { BrainService } from "./server/brain.ts";
 import { createBrainAgentService } from "./server/brain/index.ts";
 import { resolvePaseoHome } from "./server/daemon-location.mjs";
@@ -26,27 +26,34 @@ export default function contribute(server: PluginServerContext) {
   const unsubscribeSessions = agents.onActiveSessionsChange(() => brain.snapshots.changed());
   const hand = new HandService(state);
   const provider = createHandProvider({
-    listBrains: () => hand.brains().map(({ brainId, name }) => ({ id: brainId, name, port: hand.port(brainId) })),
+    listBrains: () => hand.brains().map(({ brainId, allowedModels }) => ({ id: brainId, allowedModels, port: hand.port(brainId) })),
     subscribe: (listener) => hand.snapshots.subscribe(listener),
     readPolicy: async (brainId) => hand.readPolicy(brainId),
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
   });
   const unregisterHook = agents.registerHook(server);
-  server.registerProvider(provider.registration);
-
-  // 0.17.3 会缓存此前为空的模型目录。只在可见目录变化时刷新本机 provider。
-  let visibleModels = "[]";
-  let refresh = Promise.resolve();
+  // 每个 brain 一个 provider，名称即 brain 名称。provider 列表只在启动时读取，增删和改名 brain 后重载插件。
+  for (const { brainId, name } of hand.brains()) server.registerProvider(provider.registration(brainId, name));
   let stopping = false;
+  function reloadAfterReply() {
+    setImmediate(() => void local.reloadSelf().catch(() => {
+      if (!stopping) console.error("Could not reload Remote Hand after a brain change.");
+    }));
+  }
+
+  // 0.17.3 会缓存此前为空的模型目录。只在某个 brain 的可见目录变化时刷新它的 provider。
+  const visibleModels = new Map<string, string>();
+  let refresh = Promise.resolve();
   const unsubscribeModels = hand.snapshots.subscribe(() => {
-    const current = JSON.stringify(hand.brains().flatMap(({ name, models }) =>
-      (models ?? []).map(({ id, label }) => [id, name, label])));
-    if (current === visibleModels) return;
-    visibleModels = current;
-    refresh = refresh.then(async () => {
-      if (stopping || visibleModels !== current) return;
-      await (await local.api()).providers.refresh({ providers: ["remote-hand"] });
-    }).catch(() => { if (!stopping) console.error("Could not refresh the Remote Hand provider catalog."); });
+    for (const { brainId, models, allowedModels } of hand.brains()) {
+      const current = JSON.stringify([models ?? [], allowedModels]);
+      if (visibleModels.get(brainId) === current) continue;
+      visibleModels.set(brainId, current);
+      refresh = refresh.then(async () => {
+        if (stopping || visibleModels.get(brainId) !== current) return;
+        await (await local.api()).providers.refresh({ providers: [handProviderId(brainId)] });
+      }).catch(() => { if (!stopping) console.error("Could not refresh a Remote Hand provider catalog."); });
+    }
   });
 
   const directSnapshots = new Snapshots(() => state.current.direct);
@@ -74,10 +81,21 @@ export default function contribute(server: PluginServerContext) {
   server.handle(access.set, (input) => { brain.setAccess(input); return null; });
 
   server.handle(brains.preview, ({ pairingCode }) => hand.preview(pairingCode));
-  server.handle(brains.add, ({ pairingCode, name, acknowledgedRiskCodes }) =>
-    hand.add(pairingCode, name, acknowledgedRiskCodes));
-  server.handle(brains.rename, ({ brainId, name }) => { hand.rename(brainId, name); return null; });
-  server.handle(brains.remove, ({ brainId }) => hand.remove(brainId));
+  server.handle(brains.add, async ({ pairingCode, name, acknowledgedRiskCodes }) => {
+    const added = await hand.add(pairingCode, name, acknowledgedRiskCodes);
+    reloadAfterReply();
+    return added;
+  });
+  server.handle(brains.rename, ({ brainId, name }) => { hand.rename(brainId, name); reloadAfterReply(); return null; });
+  server.handle(brains.remove, async ({ brainId }) => {
+    const removed = await hand.remove(brainId);
+    reloadAfterReply();
+    return removed;
+  });
+  server.handle(brains.setAllowedModels, ({ brainId, allowedModels }) => {
+    hand.setAllowedModels(brainId, allowedModels);
+    return null;
+  });
   server.handle(brains.setRelay, ({ brainId, relay }) => { hand.setRelay(brainId, relay); return null; });
   server.handle(brains.setPolicy, ({ brainId, policy }) => { hand.setPolicy(brainId, policy); return null; });
   server.handle(brains.retryDirect, ({ brainId }) => { hand.retryDirect(brainId); return null; });

@@ -2,6 +2,10 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const DEFAULT_RELAY = "relay.paseo.sh:443";
+
+// hand 为每个 brain 注册一个 provider，id 由 brainId 前缀派生，改名不变。brain 端排除这些 provider，避免远程会话再转给别的 brain。
+export const handProviderId = (brainId: string) => `remote-hand-${brainId.slice(0, 12)}`;
+export const isHandProviderId = (id: string) => /^remote-hand-[0-9a-f]{12}$/.test(id);
 export const RISKS_NOT_ACKNOWLEDGED =
   "RISKS_NOT_ACKNOWLEDGED: Confirm all current risks before adding this brain.";
 
@@ -61,8 +65,10 @@ export const BrainSchema = z.object({
   // 直连回落 relay 后下次自动重试的时间（Unix 毫秒），已到时表示正在重试；省略且有 lastError 表示不会自动重试，
   // 原因见 lastError，等任一端改直连设置再试。
   directRetryAt: z.int().nonnegative().optional(),
-  // 取自 brain；id 形如 <brainId>/<provider>/<model>。
+  // 取自 brain；id 形如 <provider>/<model>。
   models: z.array(z.object({ id: nonEmptyString, label: nonEmptyString })).optional(),
+  // hand 端只把这些模型放进该 brain 的 provider；null 表示全部。
+  allowedModels: z.array(nonEmptyString).nullable(),
 });
 
 export const EndpointSchema = z.object({
@@ -186,6 +192,11 @@ export const brains = {
   retryDirect: defineRpc({
     name: "brains.retry-direct",
     input: brainIdentity,
+    output: noOutput,
+  }),
+  setAllowedModels: defineRpc({
+    name: "brains.set-allowed-models",
+    input: brainIdentity.extend({ allowedModels: z.array(nonEmptyString).nullable() }),
     output: noOutput,
   }),
   revokeProject: defineRpc({

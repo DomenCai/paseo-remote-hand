@@ -2,7 +2,7 @@
 
 中文 | [English](README.en.md)
 
-Remote hand 是 Paseo 插件。**hand** 是保存项目的本机，**brain** 是运行 agent 的机器；每台机器可以同时承担两种角色。在 hand 上选择 `remote-hand` 和远端模型，所选 provider 的会话在 brain 运行，项目读写和命令由 hand 的工具执行。
+Remote hand 是 Paseo 插件。**hand** 是保存项目的本机，**brain** 是运行 agent 的机器；每台机器可以同时承担两种角色。在 hand 上选择以 brain 名称命名的 provider 和它的模型，所选 provider 的会话在 brain 运行，项目读写和命令由 hand 的工具执行。
 
 两端通过插件自己的 relay 端点建立 protected Noise 通道。默认使用 `relay.paseo.sh:443`，自建 relay 需提供同样的 v2 协议和有效 TLS。无需启用 Paseo daemon 的 relay，也无需交换 daemon 配对链接。配对码五分钟内有效，只能使用一次；通过私密渠道交给预期设备。可在两端启用 [EasyTier 直连](docs/direct.md)，会合节点需[自建](docs/direct.md#自建会合节点)，可用[一键部署脚本](deploy/rendezvous.sh)；配对仍走已配置的 relay。
 
@@ -70,12 +70,12 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
 ## 使用
 
-1. 在 hand 上运行 `paseo provider models remote-hand`，复制一个形如 `<brainId>/<provider>/<model>` 的模型 ID。也可在 `node dev/watch.mjs brains.watch --once` 的 `models` 中查看。brain 的「已连接设备」可限制开放的 provider；开启「允许全部 provider」时，目录列出 brain 上可用的模型。
+1. hand 为每个 brain 注册一个 provider，名称就是添加时起的显示名称，id 形如 `remote-hand-<brainId 前 12 位>`，可用 `paseo provider ls` 查看。在 hand 上运行 `paseo provider models <provider id>`，复制一个形如 `<provider>/<model>` 的模型 ID。brain 的「已连接设备」可限制开放的 provider；hand 上该 brain 页面的「可用模型」可再限制出现在模型选择里的模型。增删 brain 或改名后插件会自动重载，本机正在进行的远程会话会断开。
 2. 从 hand 的项目目录发起会话。例如：
 
    ```sh
-   paseo run --no-wait --new-workspace local --provider remote-hand \
-     --model '<brainId>/claude/<model>' --cwd "$PWD" \
+   paseo run --no-wait --new-workspace local --provider 'remote-hand-<brainId 前 12 位>' \
+     --model 'claude/<model>' --cwd "$PWD" \
      '读取 README 第一行，然后运行 ls，报告结果'
    ```
 

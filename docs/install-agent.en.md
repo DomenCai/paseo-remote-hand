@@ -162,16 +162,18 @@ Run in the plugin directory. Right after adding a brain, `status` may still be `
 
 ```sh
 node dev/watch.mjs brains.watch --once
-paseo provider models remote-hand
+paseo provider ls
+paseo provider models 'remote-hand-<first 12 characters of brainId>'
 ```
 
 - In `brains.watch`, the brain's `status` should be `connected` and `transport` should be `relay` or `direct`.
-- `provider models` should list models with IDs like `<brainId>/<provider>/<model>`, displayed as "<brain name> · <provider> · <model>".
+- `provider ls` should include a provider whose ID is `remote-hand-<first 12 characters of brainId>` and whose label is the brain's display name. Adding a brain reloads the plugin automatically; if it isn't there yet, wait a few seconds and check again.
+- `provider models` should list models with IDs like `<provider>/<model>`, displayed as "<provider> · <model>".
 
 Finally, tell the user how to use it:
 
 1. In the Paseo app, open a project workspace and create a new agent.
-2. Click the model button below the input box, expand **Remote Hand** in the list, and pick "<brain name> · <provider> · <model>". Leave the mode at **Use brain default**.
+2. Click the model button below the input box, expand the provider named after the brain, and pick "<provider> · <model>". Leave the mode at **Use brain default**.
 3. The default permission level is **Restricted**: it can read and write only authorized projects and can't run commands. To allow commands, the user goes to Plugins page → Remote hand → **Remote machines** → clicks the machine → **Permissions** and switches to **Full**.
 4. Suggested check: ask a new session "What's in this project?" and confirm that it reads files on the hand.
 

@@ -1,12 +1,12 @@
 Remote hand runs an agent on another machine while it works on a project on this machine. The machine that holds the project is the **hand**. The machine that runs the agent is the **brain**. Any machine can take either role, or both.
 
-On the hand, start a session with the `remote-hand` provider and pick a model from a brain. The session runs on the brain with that brain's provider, such as Claude or Codex. File reads, writes, searches and shell commands for the project run on the hand, so the project never has to be copied to the brain.
+On the hand, start a session with the brain's provider, named after the brain, and pick one of its models. The session runs on the brain with that brain's provider, such as Claude or Codex. File reads, writes, searches and shell commands for the project run on the hand, so the project never has to be copied to the brain.
 
 ## Setup
 
 - Install Paseo 0.16.1 or later on both machines, turn plugins on and install Remote hand on both. The brain must be able to run the chosen provider in Paseo.
 - On the brain, open the plugin's **Connected devices** tab and create a pairing code. The code is valid for five minutes and works once. Send it to the hand through a private channel.
-- On the hand, open the **Remote machines** tab, paste the code, review the risk notices and add the brain. Its models then appear under the `remote-hand` provider.
+- On the hand, open the **Remote machines** tab, paste the code, review the risk notices and add the brain. It then appears as a provider of its own in the model picker, named with the display name you gave it.
 - The two machines talk over an end-to-end encrypted channel through a relay. The default relay is `relay.paseo.sh:443`. You can use your own relay that speaks the same protocol and has a valid TLS certificate. You do not need the Paseo daemon relay or daemon pairing.
 
 The [README](https://github.com/DomenCai/paseo-remote-hand#readme) and the [illustrated install guide](https://github.com/DomenCai/paseo-remote-hand/blob/main/docs/install-guide.en.md) cover setup step by step, including command-line pairing.
@@ -23,6 +23,8 @@ The [README](https://github.com/DomenCai/paseo-remote-hand#readme) and the [illu
 - Each brain starts at the **Restricted** level. File tools can only reach projects you started sessions in, and shell commands are refused. You can revoke a project from the brain's page.
 - The **Full** level lets the brain's agent read and write any file and run shell commands with the hand user's permissions. Use it only for brains you trust.
 - If the brain moves to another relay, you can update the address without pairing again.
+- **Available models** allows every model by default; turn it off to check which models appear in the model picker. With none checked, the brain offers no models.
+- Adding, renaming or removing a brain reloads the plugin automatically. Remote sessions on the hand disconnect, and if the hand is also a brain, hand tools other devices are using are interrupted.
 
 ## Data and access
 

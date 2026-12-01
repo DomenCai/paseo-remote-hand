@@ -177,7 +177,7 @@ function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Record<st
         return { entries: [
           { provider: "claude-sub", label: "Claude", status: "loading", enabled: true, defaultModeId: "default" },
           { provider: "private", label: "Private", status: "loading" },
-          { provider: "remote-hand", label: "Remote Hand", status: "loading" },
+          { provider: "remote-hand-0123456789ab", label: "Mac mini", status: "loading" },
           ...extraProviders,
         ] };
       },
@@ -274,11 +274,11 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   t.after(service.registerHook(fake.hook));
   t.after(service.close);
 
-  const access = { providers: ["claude-sub", "remote-hand"], allowDeviceModes: false, maxConcurrentPerDevice: 1 };
+  const access = { providers: ["claude-sub", "remote-hand-0123456789ab"], allowDeviceModes: false, maxConcurrentPerDevice: 1 };
   let pair = loopback();
   const attach = () => service.attach({ deviceId: "device-1", paseo: fake.api, access, port: pair.brain });
   attach();
-  let current: HandBrain = { id: "mini", name: "Mac mini", port: pair.hand };
+  let current: HandBrain = { id: "mini", allowedModels: null, port: pair.hand };
   const changes = new Set<() => void>();
   const projects = new Set<string>();
   let full = false;
@@ -291,7 +291,7 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   };
   const hand = createHandProvider(directory);
   t.after(async () => { pair.disconnect(); await hand.dispose(); });
-  const connection = await hand.registration.connect({ versions: [1], capabilities: ["prompt.message", "permission", "session.persistence"] });
+  const connection = await hand.registration("mini", "Mac mini").connect({ versions: [1], capabilities: ["prompt.message", "permission", "session.persistence"] });
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
   const get = <K extends ProviderEvent["type"]>(type: K, predicate: (event: Extract<ProviderEvent, { type: K }>) => boolean) =>
@@ -301,7 +301,7 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
 
   await connection.send({ type: "catalog", requestId: "catalog" });
   const model = get("catalog", (event) => event.requestId === "catalog")!.catalog.models;
-  assert.deepEqual(model.map(({ id, label }) => ({ id, label })), [{ id: "mini/claude-sub/claude/sonnet", label: "Mac mini · Claude · Sonnet 5.5" }]);
+  assert.deepEqual(model.map(({ id, label }) => ({ id, label })), [{ id: "claude-sub/claude/sonnet", label: "Claude · Sonnet 5.5" }]);
   const config: ProviderSessionConfig = {
     cwd, model: model[0].id, mode: "default", env: { HAND_SECRET: "never forward this" },
     mcpServers: { local: { type: "stdio", command: "never forward this" } }, settings: {}, persist: true,
@@ -497,20 +497,20 @@ test("brain ↔ hand loopback: ACP prefixes only the first prompt and uses authe
   const pair = loopback();
   service.attach({ deviceId: "device-1", paseo: fake.api, access, port: pair.brain });
   const hand = createHandProvider({
-    listBrains: () => [{ id: "mini", name: "Mac mini", port: pair.hand }],
+    listBrains: () => [{ id: "mini", allowedModels: null, port: pair.hand }],
     subscribe: () => () => {},
     async readPolicy() { return { mode: "restricted", projects: [cwd] }; },
     async authorizeProject() {},
   });
   t.after(async () => { pair.disconnect(); await hand.dispose(); });
-  const connection = await hand.registration.connect({ versions: [1], capabilities: ["prompt.message", "session.persistence"] });
+  const connection = await hand.registration("mini", "Mac mini").connect({ versions: [1], capabilities: ["prompt.message", "session.persistence"] });
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
 
   await connection.send({ type: "catalog", requestId: "catalog" });
   const catalog = events.find((event) => event.type === "catalog" && event.requestId === "catalog")!;
   assert.deepEqual(catalog.catalog.models.map(({ label }) => label), [
-    "Mac mini · Claude · Sonnet 5.5", "Mac mini · Custom ACP · Test ACP", "Mac mini · Codex · GPT-6.2",
+    "Claude · Sonnet 5.5", "Custom ACP · Test ACP", "Codex · GPT-6.2",
   ]);
   assert.equal(catalog.catalog.defaultMode, "remote-hand:brain-default");
   // 未开放 mode 选择时，每个 provider 只提供 brain 的默认 mode。
@@ -536,7 +536,7 @@ test("brain ↔ hand loopback: ACP prefixes only the first prompt and uses authe
 
   const sessionId = "local-acp";
   const config: ProviderSessionConfig = {
-    cwd, model: "mini/acp-future/test", mode: catalog.catalog.defaultMode, env: {}, mcpServers: {}, settings: {}, persist: true,
+    cwd, model: "acp-future/test", mode: catalog.catalog.defaultMode, env: {}, mcpServers: {}, settings: {}, persist: true,
   };
   await connection.send({ type: "session.open", requestId: "open", sessionId, history: "skip", config });
   await eventually(() => events.some((event) => event.type === "session.ready" && event.sessionId === sessionId), JSON.stringify(events));
@@ -677,29 +677,44 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
   }] }));
   old.brain.handle("agent.thinking", async () => { throw new ProtocolError("invalid"); });
   old.brain.handle("agent.create", async (params) => { oldCreates.push(params); throw new ProtocolError("failure"); });
+  let allowedModels: string[] | null = null;
   const hand = createHandProvider({
-    listBrains: () => [{ id: "new", name: "VPS", port: pair.hand }, { id: "old", name: "Old", port: old.hand }],
+    listBrains: () => [{ id: "new", allowedModels, port: pair.hand }, { id: "old", allowedModels: null, port: old.hand }],
     subscribe: () => () => {},
     async readPolicy() { return { mode: "restricted", projects: [cwd] }; },
     async authorizeProject() {},
   });
   t.after(async () => { pair.disconnect(); old.disconnect(); await hand.dispose(); });
-  const connection = await hand.registration.connect({ versions: [1], capabilities: ["prompt.message", "session.persistence"] });
   const events: ProviderEvent[] = [];
-  connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+  async function connect(brainId: string, name: string) {
+    const connection = await hand.registration(brainId, name).connect({ versions: [1], capabilities: ["prompt.message", "session.persistence"] });
+    connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+    return connection;
+  }
+  const connection = await connect("new", "VPS");
+  const oldConnection = await connect("old", "Old");
+  async function catalogOf(target: typeof connection, requestId: string) {
+    await target.send({ type: "catalog", requestId });
+    const event = events.find((candidate) => candidate.type === "catalog" && candidate.requestId === requestId);
+    return event?.type === "catalog" ? event.catalog : assert.fail(requestId);
+  }
 
-  await connection.send({ type: "catalog", requestId: "catalog" });
-  const catalog = events.find((event) => event.type === "catalog")!.catalog;
+  // 每个 brain 一个 provider，目录只含自己的模型。
+  const catalog = await catalogOf(connection, "catalog");
   const byId = new Map(catalog.models.map((model) => [model.id, model]));
-  assert.deepEqual(byId.get("new/codex-sub/gpt-6.2")?.thinkingOptions?.map(({ id }) => id), ["low", "high"]);
-  assert.equal(byId.get("new/codex-sub/gpt-6.2")?.defaultThinkingOptionId, "high");
-  assert.equal(byId.get("new/claude-sub/claude/sonnet")?.thinkingOptions, undefined);
-  assert.equal(byId.get("old/claude/opus")?.thinkingOptions, undefined);
+  assert.deepEqual(byId.get("codex-sub/gpt-6.2")?.thinkingOptions?.map(({ id }) => id), ["low", "high"]);
+  assert.equal(byId.get("codex-sub/gpt-6.2")?.defaultThinkingOptionId, "high");
+  assert.equal(byId.get("claude-sub/claude/sonnet")?.thinkingOptions, undefined);
+  assert.deepEqual((await catalogOf(oldConnection, "catalog-old")).models.map(({ id, thinkingOptions }) => ({ id, thinkingOptions })),
+    [{ id: "claude/opus", thinkingOptions: undefined }]);
+  // hand 端只勾选部分模型时，目录只给这些模型。
+  allowedModels = ["codex-sub/gpt-6.2"];
+  assert.deepEqual((await catalogOf(connection, "catalog-allowed")).models.map(({ id }) => id), ["codex-sub/gpt-6.2"]);
 
   const config = (model: string, thinkingOption: string): ProviderSessionConfig => ({
     cwd, model, mode: catalog.defaultMode, thinkingOption, env: {}, mcpServers: {}, settings: {}, persist: true,
   });
-  await connection.send({ type: "session.open", requestId: "open", sessionId: "s1", history: "skip", config: config("new/codex-sub/gpt-6.2", "low") });
+  await connection.send({ type: "session.open", requestId: "open", sessionId: "s1", history: "skip", config: config("codex-sub/gpt-6.2", "low") });
   const configured = await eventually(() => events.find((event) => event.type === "session.config" && event.sessionId === "s1"), JSON.stringify(events));
   assert.equal(configured.type === "session.config" && configured.config.thinkingOption, "low");
   const opened = events.find((event) => event.type === "session.opened" && event.sessionId === "s1")!;
@@ -708,7 +723,7 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
   assert.equal(fake.records.get(agentId)!.opts.config.thinkingOptionId, "low");
 
   // 模型没有提供的档位不发送，旧版 brain 不会因为多出的字段拒绝新建。
-  await connection.send({ type: "session.open", requestId: "open-old", sessionId: "s2", history: "skip", config: config("old/claude/opus", "low") });
+  await oldConnection.send({ type: "session.open", requestId: "open-old", sessionId: "s2", history: "skip", config: config("claude/opus", "low") });
   await eventually(() => events.some((event) => event.type === "request.failed" && event.requestId === "open-old"), JSON.stringify(events));
   assert.equal(oldCreates.length, 1);
   assert.equal((oldCreates[0] as { thinkingOptionId?: string }).thinkingOptionId, undefined);

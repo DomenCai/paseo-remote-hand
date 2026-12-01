@@ -7,6 +7,7 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSelect,
+  SettingsSwitch,
   useToast,
   type SettingsInputHandle,
 } from "@getpaseo/plugin/client/ui";
@@ -30,6 +31,7 @@ import {
 } from "./messages";
 import {
   ActionButton,
+  CheckChip,
   ConfirmModal,
   DirectFallbackNotice,
   NoticeBox,
@@ -137,6 +139,7 @@ export function BrainDetailView({
   const setPolicy = useRpc(brains.setPolicy);
   const setRelay = useRpc(brains.setRelay);
   const revokeProject = useRpc(brains.revokeProject);
+  const setAllowedModels = useRpc(brains.setAllowedModels);
 
   const nameInputRef = useRef<SettingsInputHandle>(null);
   const lastSyncedNameRef = useRef(brain.name);
@@ -156,6 +159,7 @@ export function BrainDetailView({
   const [confirmFullPolicy, setConfirmFullPolicy] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
 
+  const [savingModels, setSavingModels] = useState(false);
   const [revokingRoots, setRevokingRoots] = useState<Record<string, boolean>>({});
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -296,6 +300,21 @@ export function BrainDetailView({
     [brain.brainId, revokeProject, t, toast],
   );
 
+  // 每次勾选立即保存，和权限档一致。
+  const saveAllowedModels = useCallback(
+    async (allowedModels: string[] | null) => {
+      setSavingModels(true);
+      try {
+        await setAllowedModels({ brainId: brain.brainId, allowedModels });
+      } catch (err) {
+        toast.error(errorMessage(err));
+      } finally {
+        setSavingModels(false);
+      }
+    },
+    [brain.brainId, setAllowedModels, toast],
+  );
+
   const handleConfirmRemove = useCallback(async () => {
     setRemoveError(null);
     setRemoving(true);
@@ -322,6 +341,15 @@ export function BrainDetailView({
   const relayHasChanges = relayDraft.trim() !== brain.relay;
 
   const models = brain.models ?? [];
+  const allowedModels = brain.allowedModels;
+  // 已勾选但 brain 当前没有上报的模型也列出，方便取消。
+  const modelChoices = useMemo(() => {
+    const known = new Set(models.map(({ id }) => id));
+    return [
+      ...models,
+      ...(allowedModels ?? []).filter((id) => !known.has(id)).map((id) => ({ id, label: id })),
+    ];
+  }, [models, allowedModels]);
 
   return (
     <View style={styles.root}>
@@ -467,6 +495,7 @@ export function BrainDetailView({
           />
           <SettingsAction
             label={t("remoteMachines.renameAction")}
+            hint={t("remoteMachines.renameHint")}
             actionLabel={savingName ? t("common.saving") : t("common.save")}
             disabled={savingName || !nameDraft.trim() || nameDraft.trim() === brain.name}
             onPress={() => void handleRename()}
@@ -515,13 +544,49 @@ export function BrainDetailView({
 
       <SettingsSection title={t("remoteMachines.modelsSection")}>
         <SettingsCard>
-          {models.length === 0 ? (
-            <SettingsRow label={t("remoteMachines.modelsEmpty")} />
-          ) : (
-            models.map((model) => (
-              <SettingsRow key={model.id} label={model.label} hint={model.id} />
-            ))
+          <SettingsSwitch
+            label={t("remoteMachines.allowAllModelsLabel")}
+            hint={t("remoteMachines.allowAllModelsHint")}
+            value={allowedModels === null}
+            disabled={savingModels}
+            onValueChange={(all) =>
+              void saveAllowedModels(all ? null : models.map(({ id }) => id))
+            }
+          />
+          {allowedModels === null ? null : (
+            <View style={styles.modelsBlock}>
+              <Text style={[styles.blockTitle, { color: theme.colors.foreground }]}>
+                {t("remoteMachines.allowedModelsLabel")}
+              </Text>
+              <Text style={[styles.blockHint, { color: theme.colors.foregroundMuted }]}>
+                {t("remoteMachines.allowedModelsHint")}
+              </Text>
+              <View style={styles.chipWrap}>
+                {modelChoices.map((model) => {
+                  const selected = allowedModels.includes(model.id);
+                  return (
+                    <CheckChip
+                      key={model.id}
+                      label={model.label}
+                      selected={selected}
+                      disabled={savingModels}
+                      onPress={() =>
+                        void saveAllowedModels(
+                          selected
+                            ? allowedModels.filter((id) => id !== model.id)
+                            : [...allowedModels, model.id],
+                        )
+                      }
+                      theme={theme}
+                    />
+                  );
+                })}
+              </View>
+            </View>
           )}
+          {allowedModels === null && models.length === 0 ? (
+            <SettingsRow label={t("remoteMachines.modelsEmpty")} />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 
@@ -620,6 +685,24 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "flex-start",
     marginTop: 2,
+  },
+  modelsBlock: {
+    gap: 10,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
+  },
+  blockTitle: {
+    fontSize: 14,
+    fontWeight: "500",
+  },
+  blockHint: {
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  chipWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
   },
   inlineActions: {
     flexDirection: "row",

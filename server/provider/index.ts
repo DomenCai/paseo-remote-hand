@@ -6,6 +6,7 @@ import {
   remoteAgentStreams, remoteToolEvents,
   type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
 } from "../../shared/remote-agent.ts";
+import { handProviderId } from "../../shared/settings.ts";
 import { DirectLinkLost } from "../direct/selected-port.ts";
 import { ProtocolError } from "../frames.ts";
 import { executeHandTool } from "../hand-tools/index.ts";
@@ -14,7 +15,8 @@ import { errorMessage, RemoteEventQueue, remoteRequest, toRemoteJson } from "../
 
 export interface HandBrain {
   id: string;
-  name: string;
+  /** hand 端选中的模型（<provider>/<model>）；null 表示全部。 */
+  allowedModels: readonly string[] | null;
   /** 已完成认证、可以收发请求的本代端口。离线时省略。 */
   port?: RemoteAgentPort;
 }
@@ -65,9 +67,9 @@ const notices = {
 };
 
 function parseModel(model: string | undefined) {
-  const parts = model?.match(/^([^/]+)\/([^/]+)\/(.+)$/s);
-  if (!parts) throw new Error("Select a remote model in <brainId>/<provider>/<model> format.");
-  return { brainId: parts[1], provider: parts[2], model: parts[3] };
+  const parts = model?.match(/^([^/]+)\/(.+)$/s);
+  if (!parts) throw new Error("Select a remote model in <provider>/<model> format.");
+  return { provider: parts[1], model: parts[2] };
 }
 
 function notice(session: Session, key: keyof typeof notices, description?: string) {
@@ -288,12 +290,15 @@ export function createHandProvider(directory: HandBrainDirectory) {
     for (const session of sessions) drive(session);
   }
 
-  // 最近一次目录里各模型提供的档位。新建时只发送所选模型确实提供的档位，旧版 brain 的模型因此永远不带档位。
-  let thinkingByModel = new Map<string, Set<string>>();
+  // 各 brain 最近一次目录里每个模型提供的档位。新建时只发送所选模型确实提供的档位，旧版 brain 的模型因此永远不带档位。
+  const thinkingByModel = new Map<string, Map<string, Set<string>>>();
 
-  async function getCatalog() {
-    const results = await Promise.allSettled(directory.listBrains().map(async ({ id, name, port }) => {
-      if (!port || port.signal.aborted) return [];
+  async function getCatalog(brainId: string) {
+    const brain = directory.listBrains().find(({ id }) => id === brainId);
+    const port = brain?.port && !brain.port.signal.aborted ? brain.port : undefined;
+    const models: ProviderModel[] = [];
+    const modes = new Map<string, ProviderMode>();
+    if (brain && port) {
       const [result, levels] = await Promise.all([
         remoteRequest(port, "agent.catalog", {}, lifetime.signal),
         // 旧版 brain 没有 agent.thinking，回 invalid；这时该 brain 的模型不显示档位。
@@ -302,30 +307,23 @@ export function createHandProvider(directory: HandBrainDirectory) {
           throw error;
         }),
       ]);
-      return result.providers.map((provider) => {
+      for (const provider of result.providers) {
         const thinking = new Map(levels.providers.find(({ id }) => id === provider.id)?.models.map((model) => [model.id, model]));
-        return {
-          brainId: id, brainName: name, ...provider,
-          models: provider.models.map((model) => {
-            const level = thinking.get(model.id);
-            return level ? { ...model, thinkingOptions: level.options, defaultThinkingOptionId: level.defaultOptionId } : model;
-          }),
-        };
-      });
-    }));
-    const models: ProviderModel[] = [];
-    const modes = new Map<string, ProviderMode>();
-    for (const result of results) {
-      if (result.status !== "fulfilled") continue;
-      for (const provider of result.value) {
-        for (const model of provider.models) models.push({
-          ...model, id: `${provider.brainId}/${provider.id}/${model.id}`,
-          label: `${provider.brainName} · ${provider.label} · ${model.label}`,
-        });
-        for (const mode of provider.modes) if (!modes.has(mode.id)) modes.set(mode.id, mode);
+        let offered = false;
+        for (const model of provider.models) {
+          const id = `${provider.id}/${model.id}`;
+          if (brain.allowedModels && !brain.allowedModels.includes(id)) continue;
+          offered = true;
+          const level = thinking.get(model.id);
+          models.push({
+            ...model, id, label: `${provider.label} · ${model.label}`,
+            ...(level && { thinkingOptions: level.options, defaultThinkingOptionId: level.defaultOptionId }),
+          });
+        }
+        if (offered) for (const mode of provider.modes) if (!modes.has(mode.id)) modes.set(mode.id, mode);
       }
     }
-    thinkingByModel = new Map(models.map(({ id, thinkingOptions }) => [id, new Set(thinkingOptions?.map((option) => option.id))]));
+    thinkingByModel.set(brainId, new Map(models.map(({ id, thinkingOptions }) => [id, new Set(thinkingOptions?.map((option) => option.id))])));
     const defaultModel = models.find(({ isDefault }) => isDefault)?.id ?? models[0]?.id;
     // Paseo 0.17.3 会为整个 provider 自动选一个 mode；代理的默认项把决定留给选中模型所在的 brain。
     const automatic = { id: brainDefaultMode, label: "Use brain default" };
@@ -337,8 +335,9 @@ export function createHandProvider(directory: HandBrainDirectory) {
     };
   }
 
-  const registration: ProviderRegistration = {
-    id: "remote-hand", label: "Remote Hand",
+  // Paseo 只在插件启动时读取 provider 列表，所以由调用方在启动时为每个已配对的 brain 各取一个。
+  const registration = (brainId: string, name: string): ProviderRegistration => ({
+    id: handProviderId(brainId), label: name,
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("Remote Hand requires provider protocol version 1.");
       lifetime.signal.throwIfAborted();
@@ -367,7 +366,7 @@ export function createHandProvider(directory: HandBrainDirectory) {
         async send(input) {
           signal.throwIfAborted();
           if (input.type === "catalog") {
-            emit({ type: "catalog", requestId: input.requestId, catalog: await getCatalog() });
+            emit({ type: "catalog", requestId: input.requestId, catalog: await getCatalog(brainId) });
             return;
           }
           if (input.type === "session.open") {
@@ -385,13 +384,15 @@ export function createHandProvider(directory: HandBrainDirectory) {
                 data = persistenceSchema.parse(input.persistence.data);
                 if (!await sameCanonicalPath(data.cwd, cwd)) throw new Error("This remote session belongs to a different hand workspace.");
                 data.cwd = cwd;
-                if (!directory.listBrains().some(({ id }) => id === data.brainId)) throw new Error("This brain is no longer paired.");
+                if (data.brainId !== brainId) throw new Error("This remote session belongs to a different brain.");
+                if (!directory.listBrains().some(({ id }) => id === brainId)) throw new Error("This brain is no longer paired.");
               } else {
-                const target = parseModel(input.config.model ?? (await getCatalog()).defaultModel);
+                const target = parseModel(input.config.model ?? (await getCatalog(brainId)).defaultModel);
+                const model = `${target.provider}/${target.model}`;
                 const thinkingOptionId = input.config.thinkingOption !== undefined &&
-                  thinkingByModel.get(`${target.brainId}/${target.provider}/${target.model}`)?.has(input.config.thinkingOption)
+                  thinkingByModel.get(brainId)?.get(model)?.has(input.config.thinkingOption)
                   ? input.config.thinkingOption : undefined;
-                const port = bindings.get(target.brainId)?.port;
+                const port = bindings.get(brainId)?.port;
                 if (!port) throw new Error("Wait for the selected brain to reconnect before creating a session.");
                 const handPlatform = z.enum(["darwin", "linux", "win32"]).parse(process.platform) satisfies RemoteAgentPlatform;
                 signal.throwIfAborted();
@@ -401,10 +402,9 @@ export function createHandProvider(directory: HandBrainDirectory) {
                   thinkingOptionId, title: input.config.title,
                 }, signal);
                 signal.throwIfAborted();
-                await directory.authorizeProject(target.brainId, cwd);
+                await directory.authorizeProject(brainId, cwd);
                 data = {
-                  brainId: target.brainId, agentId: created.agentId, cwd,
-                  model: `${target.brainId}/${target.provider}/${target.model}`,
+                  brainId, agentId: created.agentId, cwd, model,
                   ...(created.modeId !== undefined && { modeId: created.modeId }),
                   ...(thinkingOptionId !== undefined && { thinkingOptionId }),
                 };
@@ -466,7 +466,7 @@ export function createHandProvider(directory: HandBrainDirectory) {
       connections.add(providerConnection);
       return providerConnection;
     },
-  };
+  });
 
   async function sendPrompt(session: Session, prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"]) {
     const emit = (result: Extract<ProviderEvent, { type: "session.prompt_result" }>["result"]) => {

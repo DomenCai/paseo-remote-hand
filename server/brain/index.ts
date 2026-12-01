@@ -10,6 +10,7 @@ import {
   type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
   type RemoteAgentRequest, type RemoteBrainCatalog, type RemoteBrainThinking,
 } from "../../shared/remote-agent.ts";
+import { isHandProviderId } from "../../shared/settings.ts";
 import { ProtocolError } from "../frames.ts";
 import { absolutePath } from "../hand-tools/paths.ts";
 import { errorMessage, toRemoteJson } from "../remote-agent-stream.ts";
@@ -33,7 +34,7 @@ type Owner = z.infer<typeof ownerSchema>;
 type BrainApi = Pick<PaseoApi, "agents" | "config" | "providers" | "workspaces">;
 
 function allowsProvider(access: BrainAccess, id: string) {
-  return id !== "remote-hand" && (access.providers.length === 0 || access.providers.includes(id));
+  return !isHandProviderId(id) && (access.providers.length === 0 || access.providers.includes(id));
 }
 
 function placement(home: string, owner: Owner) {
@@ -212,7 +213,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
 
   async function openHook({ request }: PluginHookPayload<"agent.open.before">): Promise<PluginSessionOpenRequest | undefined> {
     const owner = ownerSchema.safeParse(request.metadata[ownerKey]);
-    if (!owner.success || request.purpose !== "interactive" || request.provider === "remote-hand") return;
+    if (!owner.success || request.purpose !== "interactive" || isHandProviderId(request.provider)) return;
     if (await realpath(placement(paseoHome, owner.data).cwd) !== await realpath(request.cwd)) return;
     const lease = await mcp.issue(request.agentId, owner.data.deviceId, owner.data.delivery ? "stdio" : "http");
     return {

@@ -160,16 +160,18 @@ EOF
 
 ```sh
 node dev/watch.mjs brains.watch --once
-paseo provider models remote-hand
+paseo provider ls
+paseo provider models 'remote-hand-<brainId 前 12 位>'
 ```
 
 - `brains.watch` 里对应 brain 的 `status` 应为 `connected`，`transport` 为 `relay` 或 `direct`。
-- `provider models` 应列出形如 `<brainId>/<provider>/<model>` 的模型，显示名是「<brain 名> · <provider> · <模型>」。
+- `provider ls` 应有一个 id 为 `remote-hand-<brainId 前 12 位>`、名称为 brain 显示名称的 provider。添加 brain 后插件会自动重载，若没看到就等几秒再查。
+- `provider models` 应列出形如 `<provider>/<model>` 的模型，显示名是「<provider> · <模型>」。
 
 最后告诉用户怎么用：
 
 1. 在 Paseo App 打开一个项目 workspace，新建 agent。
-2. 点输入框下方的模型按钮，在列表里展开 **Remote Hand**，选「<brain 名> · <provider> · <模型>」；模式保持「Use brain default」。
+2. 点输入框下方的模型按钮，在列表里展开以 brain 显示名称命名的 provider，选「<provider> · <模型>」；模式保持「Use brain default」。
 3. 默认是「受限」权限：只能读写已授权的项目，不能执行命令。需要执行命令时，用户自己到 插件页 → Remote hand →「远端机器」→ 点进该机器 →「权限设置」切到「完全」。
 4. 建议验证：让新会话"看一下这个项目里面有什么东西"，确认读到的是 hand 上的文件。
 

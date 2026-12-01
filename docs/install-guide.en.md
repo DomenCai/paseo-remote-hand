@@ -164,7 +164,7 @@ Paste the pairing code you copied into the box and click **Continue**.
 
 The dialog shows **Machine details**: the machine name, system, and relay. Make sure this is your own brain.
 
-**Display name** is the name shown later in the model list. You can change it to something easy to recognize, such as "Mac mini".
+**Display name** becomes this machine's provider name in the model list. You can change it to something easy to recognize, such as "Mac mini". Adding, renaming or removing a remote machine reloads the plugin automatically, which disconnects remote sessions running on this computer.
 
 If you see "Confirm risks before continuing", read each item and check all of them.
 
@@ -188,11 +188,11 @@ Back on the brain's **Connected devices** tab, the hand also appears under **Pai
 
 ### 1. Pick a remote model
 
-On the hand, open a project workspace and create a new agent. Click the model button below the input box, find **Remote Hand** in the list, expand it, and pick a model. Model names look like "brain name · provider · model", for example "Mac mini · Claude · Opus 5.5".
+On the hand, open a project workspace and create a new agent. Click the model button below the input box, find the provider named after the brain (for example "Mac mini"), expand it, and pick a model. Model names look like "provider · model", for example "Claude · Opus 5.5". Each brain is its own provider.
 
 Leave the mode next to it at **Use brain default** to use the default mode the brain has for that provider.
 
-![Remote Hand in the model list](images/install-en/14-pick-model.png)
+![The remote machine in the model list](images/install-en/14-pick-model.png)
 
 ### 2. Try it
 
@@ -227,7 +227,7 @@ This page also shows:
 
   ![Authorized projects on the remote machine details page](images/install-en/17-remote-machine-detail.png)
 
-- **Available models**: the models the brain offers you.
+- **Available models**: **Allow all models** is on by default, so every model the brain offers appears in the model list. Turn it off to check only the models you want; models the brain adds later stay unchecked.
 
 To check that **Full** works, start a new session and ask it to run `hostname`. It should return the **hand's** machine name.
 
@@ -286,9 +286,11 @@ The pairing code has expired (more than 5 minutes) or was already used. Go back 
 - Click the machine and check **Last error** for the specific reason.
 - If the brain changed its relay address, follow the hint on the page and paste the new address into **Update relay address**. You don't need to pair again.
 
-### Remote Hand or the remote models are missing from the model list
+### The remote machine or its models are missing from the model list
 
+- A machine you just added or renamed appears after the plugin finishes reloading; reopen the model list after a few seconds.
 - Make sure the remote machine shows "Connected".
+- On the hand, check **Available models** on the machine's page: the model must be checked, or **Allow all models** must be on.
 - On the brain, check **Connected devices** → **Access control** to see whether the provider you want is offered.
 - Make sure the model works in the brain's own Paseo.
 
