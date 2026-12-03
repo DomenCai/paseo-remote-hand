@@ -3,7 +3,7 @@ import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderModel, P
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 import {
-  remoteAgentStreams, remoteToolEvents,
+  remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
   type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
 } from "../../shared/remote-agent.ts";
 import { handProviderId } from "../../shared/settings.ts";
@@ -34,7 +34,12 @@ const persistenceSchema = z.strictObject({
   brainId: z.string().min(1), agentId: z.string().min(1), cwd: z.string().min(1), model: z.string().min(1), modeId: z.string().min(1).optional(),
   thinkingOptionId: z.string().min(1).optional(),
 });
-type Session = z.infer<typeof persistenceSchema> & {
+type CreateRequest = z.input<(typeof remoteAgentRequests)["agent.create"]["input"]>;
+type Session = Omit<z.infer<typeof persistenceSchema>, "agentId"> & {
+  /** brain 上的 agent。新会话在第一次发送提示时才创建，之前为空。 */
+  agentId?: string;
+  /** 尚未创建时，第一次发送提示要用的 agent.create 参数。 */
+  create?: CreateRequest;
   id: string;
   // Paseo 每次打开会话都会给出，只在 hand 本机给 hand_bash 用，不持久化，也不发给 brain。
   env: Readonly<Record<string, string>>;
@@ -61,8 +66,6 @@ const notices = {
   waiting: { id: "remote-hand.waiting", title: "等待本机", severity: "warning" as const },
   unknown: { id: "remote-hand.unknown", title: "执行结果未知", severity: "warning" as const, description: "连接中断时有命令或文件修改正在执行。请先核对再决定是否重试。" },
   reconnected: { id: "remote-hand.reconnected", title: "本机已重新连接", severity: "info" as const },
-  stopped: { id: "remote-hand.stopped", title: "已停止", severity: "info" as const },
-  stop: { id: "remote-hand.stop", title: "已请求停止", severity: "info" as const },
   history: { id: "remote-hand.history", title: "部分历史无法接续", severity: "warning" as const },
 };
 
@@ -74,6 +77,12 @@ function parseModel(model: string | undefined) {
 
 function notice(session: Session, key: keyof typeof notices, description?: string) {
   session.emit({ type: "session.notice", sessionId: session.id, notice: { ...notices[key], ...(description && { description }) } });
+}
+
+function emitConfig(session: Session) {
+  session.emit({ type: "session.config", sessionId: session.id, config: {
+    model: session.model, mode: session.modeId, thinkingOption: session.thinkingOptionId, models: [], modes: [], thinkingOptions: [],
+  } });
 }
 
 function waitForHand(session: Session, reason?: string) {
@@ -121,12 +130,12 @@ export function createHandProvider(directory: HandBrainDirectory) {
 
   async function flushStops(session: Session) {
     const current = session.source;
-    if (session.stopping || session.stopRequests.size === 0 || !current?.ready) return;
+    const { agentId } = session;
+    if (session.stopping || session.stopRequests.size === 0 || !current?.ready || !agentId) return;
     session.stopping = true;
     try {
-      await remoteRequest(current.port, "agent.cancel", { agentId: session.agentId }, current.lifetime.signal);
+      await remoteRequest(current.port, "agent.cancel", { agentId }, current.lifetime.signal);
       if (current.lifetime.signal.aborted) return;
-      notice(session, "stopped");
       for (const requestId of session.stopRequests) session.emit({ type: "request.completed", requestId });
       session.stopRequests.clear();
     } catch (error) {
@@ -193,6 +202,8 @@ export function createHandProvider(directory: HandBrainDirectory) {
   }
 
   function drive(session: Session) {
+    const { agentId } = session;
+    if (!agentId) return;
     const port = bindings.get(session.brainId)?.port;
     const previous = session.source;
     if (session.lifetime.signal.aborted || (port && previous?.port === port)) return;
@@ -212,7 +223,7 @@ export function createHandProvider(directory: HandBrainDirectory) {
     void (async () => {
       try {
         for await (const message of port.open("agent.events", toRemoteJson({
-          agentId: session.agentId, cursor: session.cursor, history: session.history,
+          agentId, cursor: session.cursor, history: session.history,
         }), signal)) {
           if (session.promptGate) await session.promptGate;
           signal.throwIfAborted();
@@ -378,7 +389,8 @@ export function createHandProvider(directory: HandBrainDirectory) {
             try {
               const cwd = await realpath(absolutePath(input.config.cwd));
               if (!(await stat(cwd)).isDirectory()) throw new Error("Hand workspace must be a directory.");
-              let data: z.infer<typeof persistenceSchema>;
+              let data: Omit<z.infer<typeof persistenceSchema>, "agentId"> & { agentId?: string };
+              let create: CreateRequest | undefined;
               if (input.persistence) {
                 if (input.persistence.version !== 1) throw new Error("Unrecognized Remote Hand persistence version.");
                 data = persistenceSchema.parse(input.persistence.data);
@@ -395,23 +407,22 @@ export function createHandProvider(directory: HandBrainDirectory) {
                 const port = bindings.get(brainId)?.port;
                 if (!port) throw new Error("Wait for the selected brain to reconnect before creating a session.");
                 const handPlatform = z.enum(["darwin", "linux", "win32"]).parse(process.platform) satisfies RemoteAgentPlatform;
-                signal.throwIfAborted();
-                const created = await remoteRequest(port, "agent.create", {
+                const modeId = input.config.mode === brainDefaultMode ? undefined : input.config.mode;
+                // Paseo 在新建界面列命令和选项时也会临时打开会话，随即关闭。brain 上的 agent 和项目授权
+                // 都等第一次发送提示再做，否则每次临时打开都会在 brain 上留下一个空会话。
+                create = {
                   provider: target.provider, model: target.model, handPlatform, handCwd: cwd,
-                  modeId: input.config.mode === brainDefaultMode ? undefined : input.config.mode,
-                  thinkingOptionId, title: input.config.title,
-                }, signal);
-                signal.throwIfAborted();
-                await directory.authorizeProject(brainId, cwd);
+                  modeId, thinkingOptionId, title: input.config.title,
+                };
                 data = {
-                  brainId, agentId: created.agentId, cwd, model,
-                  ...(created.modeId !== undefined && { modeId: created.modeId }),
+                  brainId, cwd, model,
+                  ...(modeId !== undefined && { modeId }),
                   ...(thinkingOptionId !== undefined && { thinkingOptionId }),
                 };
               }
               signal.throwIfAborted();
               const session: Session = {
-                ...data, id: input.sessionId, env: input.config.env, emit, lifetime: new AbortController(), opened: input.requestId,
+                ...data, create, id: input.sessionId, env: input.config.env, emit, lifetime: new AbortController(), opened: input.requestId,
                 history: input.history, endedTurns: new Set(), itemRevisions: new Map(), pendingPermissions: new Set(),
                 stopRequests: new Set(), stopping: false, waiting: false, inFlightMutations: new Set(),
               };
@@ -420,12 +431,11 @@ export function createHandProvider(directory: HandBrainDirectory) {
               emit({
                 type: "session.opened", requestId: input.requestId, sessionId: session.id, cwd,
                 capabilities, restoration: "core", title: input.config.title,
-                ...(capabilities.includes("session.persistence") && { persistence: { version: 1, data } }),
+                ...(capabilities.includes("session.persistence") && data.agentId && { persistence: { version: 1, data } }),
               });
-              emit({ type: "session.config", sessionId: session.id, config: {
-                model: data.model, mode: data.modeId, thinkingOption: data.thinkingOptionId, models: [], modes: [], thinkingOptions: [],
-              } });
-              drive(session);
+              emitConfig(session);
+              if (session.agentId) drive(session);
+              else ready(session);
             } catch (error) {
               emit({ type: "request.failed", requestId: input.requestId, error: { message: errorMessage(error) } });
             } finally {
@@ -440,16 +450,20 @@ export function createHandProvider(directory: HandBrainDirectory) {
             case "session.prompt":
               return sendPrompt(session, input.prompt);
             case "session.permission": {
-              const source = session.source;
-              if (!source?.ready) throw new Error("Wait for the brain to reconnect before answering this permission request.");
+              const { source, agentId } = session;
+              if (!source?.ready || !agentId) throw new Error("Wait for the brain to reconnect before answering this permission request.");
               await remoteRequest(source.port, "agent.permission", {
-                agentId: session.agentId, permissionId: input.permissionId, response: input.response,
+                agentId, permissionId: input.permissionId, response: input.response,
               }, source.lifetime.signal);
               break;
             }
             case "session.interrupt":
+              // brain 上还没有 agent，也没有正在创建：没有可停止的轮次。
+              if (!session.agentId && !session.promptGate) {
+                emit({ type: "request.completed", requestId: input.requestId });
+                break;
+              }
               session.stopRequests.add(input.requestId);
-              notice(session, "stop");
               void flushStops(session);
               break;
             case "session.close":
@@ -468,14 +482,38 @@ export function createHandProvider(directory: HandBrainDirectory) {
     },
   });
 
+  /** 第一次发送提示时在 brain 上创建 agent，补交持久化数据并开始订阅它的事件。 */
+  async function createRemoteAgent(session: Session, create: CreateRequest) {
+    const port = bindings.get(session.brainId)?.port;
+    if (!port) throw new Error("等待本机：请在连接恢复后再发送提示。");
+    const created = await remoteRequest(port, "agent.create", create, session.lifetime.signal);
+    session.lifetime.signal.throwIfAborted();
+    await directory.authorizeProject(session.brainId, session.cwd);
+    session.agentId = created.agentId;
+    session.modeId = created.modeId;
+    session.create = undefined;
+    const { brainId, agentId, cwd, model, modeId, thinkingOptionId } = session;
+    session.emit({ type: "session.persistence", sessionId: session.id, persistence: { version: 1, data: {
+      brainId, agentId, cwd, model,
+      ...(modeId !== undefined && { modeId }),
+      ...(thinkingOptionId !== undefined && { thinkingOptionId }),
+    } } });
+    emitConfig(session);
+    // 事件流的 ready 也被 promptGate 挡住，所以这里不等它，直接用刚建立的连接发送提示。
+    drive(session);
+    if (!session.source) throw new Error("等待本机：请在连接恢复后再发送提示。");
+    return { source: session.source, agentId: created.agentId };
+  }
+
   async function sendPrompt(session: Session, prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"]) {
     const emit = (result: Extract<ProviderEvent, { type: "session.prompt_result" }>["result"]) => {
       session.emit({ type: "session.prompt_result", sessionId: session.id, clientMessageId: prompt.clientMessageId, result });
     };
-    const source = session.source;
+    let source = session.source;
     let release: (() => void) | undefined;
     try {
-      if (!source?.ready) throw new Error("等待本机：请在连接恢复后再发送提示。");
+      const existing = session.agentId;
+      if (existing && !source?.ready) throw new Error("等待本机：请在连接恢复后再发送提示。");
       if (prompt.input.type !== "message" || prompt.delivery !== "auto" || prompt.outputSchema !== undefined ||
           prompt.input.content.some(({ type }) => type !== "text" && type !== "image")) {
         throw new Error("Remote Hand currently supports text and image messages.");
@@ -483,9 +521,11 @@ export function createHandProvider(directory: HandBrainDirectory) {
       if (session.promptGate) throw new Error("A prompt is already being accepted for this session.");
       // 等 prompt_result 后再交付同一轮的事件，避免很短的 turn 先结束再被宿主标记为运行。
       session.promptGate = new Promise<void>((resolve) => { release = resolve; });
+      const target = existing && source ? { source, agentId: existing } : await createRemoteAgent(session, session.create!);
+      source = target.source;
       const content = prompt.input.content;
       const result = await remoteRequest(source.port, "agent.prompt", {
-        agentId: session.agentId, clientMessageId: prompt.clientMessageId,
+        agentId: target.agentId, clientMessageId: prompt.clientMessageId,
         text: content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"),
         images: content.flatMap((part) => part.type === "image" ? [{ data: part.data, mimeType: part.mimeType }] : []),
       }, source.lifetime.signal);

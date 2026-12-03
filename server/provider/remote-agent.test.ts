@@ -69,6 +69,8 @@ function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Record<st
   const hooks = new Map<string, OpenHook | AgentHook>();
   const agentHook = (name: string, agent: { id: string; metadata?: unknown }) => (hooks.get(name) as AgentHook | undefined)?.({ agent });
   const records = new Map<string, ReturnType<typeof record>>();
+  // 新建的 agent 是否一开始就返回过期快照（agent 在第一次发送提示时才创建，来不及在创建后再打开）。
+  let staleSnapshotForNewAgents = false;
   const titles = new Map<string, string>();
   const responses: unknown[] = [];
 
@@ -76,7 +78,7 @@ function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Record<st
     const id = opts.agentId!;
     const provider = opts.config.provider.split("/")[0];
     let metadata = opts.metadata;
-    let staleTimelineSnapshot = false;
+    let staleTimelineSnapshot = staleSnapshotForNewAgents;
     const listeners = new Set<(event: PaseoAgentTimelineEvent) => void>();
     const epoch = "timeline-epoch";
     const rows: Array<{ item: Item; turnId?: string; seqStart: number; seqEnd: number; timestamp: string }> = [];
@@ -223,6 +225,7 @@ function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Record<st
 
   return {
     api, records, titles, responses,
+    useStaleSnapshotForNewAgents(value: boolean) { staleSnapshotForNewAgents = value; },
     closeAgent: (agent: PluginHookPayload<"agent.close.after">["agent"]) => agentHook("agent.close.after", agent),
     hook: { addHook(name: string, hook: OpenHook | AgentHook) {
       hooks.set(name, hook);
@@ -309,7 +312,17 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   await connection.send({ type: "session.open", requestId: "open", sessionId: "local-session", config, history: "skip" });
   const opened = get("session.opened", (event) => event.requestId === "open")!;
   await eventually(() => get("session.ready", (event) => event.requestId === "open"), JSON.stringify(events));
-  const agentId = (opened.persistence!.data as { agentId: string }).agentId;
+  // Paseo 列命令和选项时也会临时打开会话：发送提示前 brain 上不建 agent，也不授权项目。
+  assert.equal(opened.persistence, undefined);
+  assert.equal(fake.records.size, 0);
+  assert.equal(grants, 0);
+
+  await connection.send({ type: "session.prompt", sessionId: "local-session", prompt: {
+    clientMessageId: "message-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "hello from hand" }] },
+  } });
+  assert.deepEqual(get("session.prompt_result", (event) => event.clientMessageId === "message-1")?.result, { type: "turn", turnId: "turn-1" });
+  const persisted = get("session.persistence", (event) => event.sessionId === "local-session")!.persistence;
+  const agentId = (persisted.data as { agentId: string }).agentId;
   const agent = fake.records.get(agentId)!;
   const [workspace] = fake.titles.keys();
   assert.equal(fake.titles.get(workspace), "hand project");
@@ -322,11 +335,6 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   assert.equal(agent.opts.config.mcpServers, undefined);
   assert.equal(grants, 1);
   assert.deepEqual([...projects], [cwd]);
-
-  await connection.send({ type: "session.prompt", sessionId: "local-session", prompt: {
-    clientMessageId: "message-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "hello from hand" }] },
-  } });
-  assert.deepEqual(get("session.prompt_result", (event) => event.clientMessageId === "message-1")?.result, { type: "turn", turnId: "turn-1" });
   const prefix = agent.row({ type: "assistant_message", text: "before", messageId: "assistant" });
   const before = await eventually(() => get("timeline.item", ({ item }) => item.type === "assistant_message" && item.text === "before"), "first assistant timeline item");
   await eventually(() => get("session.turn", ({ state }) => state === "started"), "turn started");
@@ -420,8 +428,7 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   assert.ok(seesNotice("执行结果未知"));
 
   await connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "local-session" });
-  assert.ok(seesNotice("已请求停止"));
-  assert.equal(seesNotice("已停止"), undefined);
+  assert.equal(get("request.completed", (event) => event.requestId === "stop"), undefined);
   assert.deepEqual(cancelled, []);
   agent.row({ type: "assistant_message", text: "before and after", messageId: "assistant" }, prefix);
   for (let i = 0; i < 105; i++) agent.row({ type: "notification", level: "info", message: `offline ${i}` });
@@ -435,11 +442,10 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   await eventually(() => get("timeline.item", ({ item }) => item.type === "notification" && item.message === "offline 104"), "next history page");
   assert.ok(seesNotice("本机已重新连接"));
   await eventually(() => cancelled.length === 1 && true, "queued stop reaches brain");
-  assert.equal(seesNotice("已停止"), undefined);
+  assert.equal(get("request.completed", (event) => event.requestId === "stop"), undefined);
   releaseCancel();
   await eventually(() => get("request.completed", (event) => event.requestId === "stop"), "stop acknowledged by brain");
   await eventually(() => get("session.turn", ({ state }) => state === "canceled"), "turn canceled");
-  assert.ok(seesNotice("已停止"));
   assert.equal(await readFile(started, "utf8"), startedText);
   assert.deepEqual(pair.opened, ["agent.events"]);
   assert.equal(grants, 1);
@@ -459,7 +465,7 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   await connection.send({ type: "session.close", requestId: "close", sessionId: "local-session" });
   await connection.send({
     type: "session.open", requestId: "restore", sessionId: "restored-session", config,
-    persistence: opened.persistence, history: "skip",
+    persistence: persisted, history: "skip",
   });
   await eventually(() => get("session.ready", (event) => event.requestId === "restore"), "restore from persistence");
   assert.equal(grants, 1, "restoring a session must not reauthorize a revoked project");
@@ -540,8 +546,17 @@ test("brain ↔ hand loopback: ACP prefixes only the first prompt and uses authe
   };
   await connection.send({ type: "session.open", requestId: "open", sessionId, history: "skip", config });
   await eventually(() => events.some((event) => event.type === "session.ready" && event.sessionId === sessionId), JSON.stringify(events));
-  const opened = events.find((event) => event.type === "session.opened" && event.sessionId === sessionId)!;
-  const { agentId, modeId } = opened.persistence!.data as { agentId: string; modeId?: string };
+
+  const original = "User request:\nread the file";
+  // 模拟 Paseo 先读 agent 快照、后读包含新用户消息的时间线页。
+  fake.useStaleSnapshotForNewAgents(true);
+  await connection.send({ type: "session.prompt", sessionId, prompt: {
+    clientMessageId: "first", delivery: "auto", input: { type: "message", content: [{ type: "text", text: original }] },
+  } });
+  fake.useStaleSnapshotForNewAgents(false);
+  const persisted = events.find((event): event is Extract<ProviderEvent, { type: "session.persistence" }> =>
+    event.type === "session.persistence" && event.sessionId === sessionId)!.persistence;
+  const { agentId, modeId } = persisted.data as { agentId: string; modeId?: string };
   const agent = fake.records.get(agentId)!;
   assert.equal(modeId, undefined);
   assert.equal(agent.opts.config.modeId, undefined);
@@ -552,13 +567,6 @@ test("brain ↔ hand loopback: ACP prefixes only the first prompt and uses authe
   const client = new Client({ name: "test", version: "0.0.0" });
   t.after(() => client.close());
   await client.connect(new StdioClientTransport(mcp));
-
-  const original = "User request:\nread the file";
-  // 模拟 Paseo 先读 agent 快照、后读包含新用户消息的时间线页。
-  agent.useStaleTimelineSnapshot(true);
-  await connection.send({ type: "session.prompt", sessionId, prompt: {
-    clientMessageId: "first", delivery: "auto", input: { type: "message", content: [{ type: "text", text: original }] },
-  } });
   const first = (await agent.handle.timeline.refetch({ direction: "tail", limit: 1 })).entries[0].item;
   assert.ok(first.type === "user_message");
   assert.ok(first.text.includes(JSON.stringify(cwd)));
@@ -590,7 +598,7 @@ test("brain ↔ hand loopback: ACP prefixes only the first prompt and uses authe
 
   await connection.send({ type: "session.close", sessionId, requestId: "close" });
   await connection.send({ type: "session.open", requestId: "restore", sessionId: "replay-acp", history: "replay", config,
-    persistence: opened.persistence });
+    persistence: persisted });
   assert.equal(await userText("replay-acp", "first"), original);
   assert.equal(await userText("replay-acp", "next"), next.text);
 });
@@ -717,14 +725,21 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
   await connection.send({ type: "session.open", requestId: "open", sessionId: "s1", history: "skip", config: config("codex-sub/gpt-6.2", "low") });
   const configured = await eventually(() => events.find((event) => event.type === "session.config" && event.sessionId === "s1"), JSON.stringify(events));
   assert.equal(configured.type === "session.config" && configured.config.thinkingOption, "low");
-  const opened = events.find((event) => event.type === "session.opened" && event.sessionId === "s1")!;
-  const { agentId, thinkingOptionId } = opened.persistence!.data as { agentId: string; thinkingOptionId?: string };
+  const prompt = (clientMessageId: string) => ({
+    clientMessageId, delivery: "auto" as const, input: { type: "message" as const, content: [{ type: "text" as const, text: "hi" }] },
+  });
+  await connection.send({ type: "session.prompt", sessionId: "s1", prompt: prompt("s1-first") });
+  const persisted = events.find((event): event is Extract<ProviderEvent, { type: "session.persistence" }> =>
+    event.type === "session.persistence" && event.sessionId === "s1")!.persistence;
+  const { agentId, thinkingOptionId } = persisted.data as { agentId: string; thinkingOptionId?: string };
   assert.equal(thinkingOptionId, "low");
   assert.equal(fake.records.get(agentId)!.opts.config.thinkingOptionId, "low");
 
   // 模型没有提供的档位不发送，旧版 brain 不会因为多出的字段拒绝新建。
   await oldConnection.send({ type: "session.open", requestId: "open-old", sessionId: "s2", history: "skip", config: config("claude/opus", "low") });
-  await eventually(() => events.some((event) => event.type === "request.failed" && event.requestId === "open-old"), JSON.stringify(events));
+  await eventually(() => events.some((event) => event.type === "session.ready" && event.requestId === "open-old"), JSON.stringify(events));
+  await oldConnection.send({ type: "session.prompt", sessionId: "s2", prompt: prompt("s2-first") });
+  assert.ok(events.some((event) => event.type === "session.prompt_result" && event.clientMessageId === "s2-first" && event.result.type === "failed"));
   assert.equal(oldCreates.length, 1);
   assert.equal((oldCreates[0] as { thinkingOptionId?: string }).thinkingOptionId, undefined);
 

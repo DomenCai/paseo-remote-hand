@@ -94,7 +94,7 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
 通用 ACP provider 在 brain 收到的首条用户消息包含项目说明。hand 的实时和历史时间线显示用户原话。
 
-受限档是默认值。新会话会授权该项目的真实路径，文件工具只可访问已授权项目，`hand_bash` 被拒绝。需要在 hand 运行命令时，可以把该 brain 切为完全档：
+受限档是默认值。新会话第一次发送消息时会授权该项目的真实路径，文件工具只可访问已授权项目，`hand_bash` 被拒绝。需要在 hand 运行命令时，可以把该 brain 切为完全档：
 
 ```sh
 node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
@@ -120,7 +120,7 @@ node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
 - Brain 的原生工具仍可用。插件通过系统提示或首条用户消息说明项目位置和 `hand_*` 工具；模型可能仍调用 brain 的原生工具。时间线里的工具前缀由所选 provider 决定。受限档约束的是 hand 的工具。
 - 目录和工具输出走 relay；普通请求和开流参数有 128 KiB 帧上限。断线时正在执行的写入或命令可能结果未知，先核对项目和时间线再重试。
 - 思考档位只能在新建会话时选，会话开始后不能切换。可选档位来自 brain 上该模型的设置；brain 的插件版本较旧时，它的模型不显示档位，按 brain 的默认档位运行。
-- 「每台设备同时运行的会话上限」只计正在启动或执行任务的会话，Linux 上的 brain 最多设为 2。达到上限时，该设备新建会话或给空闲会话发消息会被拒绝；给正在运行的会话追加消息不受影响。Claude 已通过跨机验收；Codex、Antigravity、Grok、Kimi、Pi 已通过跨机 hand 文件读取验证。
+- 「每台设备同时运行的会话上限」只计正在启动或执行任务的会话，Linux 上的 brain 最多设为 2。达到上限时，该设备给新会话或空闲会话发消息会被拒绝；给正在运行的会话追加消息不受影响。Claude 已通过跨机验收；Codex、Antigravity、Grok、Kimi、Pi 已通过跨机 hand 文件读取验证。
 
 ## 状态与开发
 
