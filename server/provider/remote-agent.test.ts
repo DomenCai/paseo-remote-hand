@@ -185,7 +185,7 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   const previous = pair;
   previous.disconnect();
   assert.match((await inFlight).text!, /result is unknown/);
-  assert.ok(seesNotice("等待本机"));
+  assert.equal(seesNotice("等待本机"), undefined);
   assert.ok(seesNotice("执行结果未知"));
 
   await connection.send({ type: "session.interrupt", requestId: "stop", sessionId: "local-session" });
@@ -201,7 +201,8 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   const merged = await eventually(() => get("timeline.item", ({ item }) => item.type === "assistant_message" && item.text === "before and after"), "catch-up using stable message identity");
   assert.equal(merged.item.id, before.item.id);
   await eventually(() => get("timeline.item", ({ item }) => item.type === "notification" && item.message === "offline 104"), "next history page");
-  assert.ok(seesNotice("本机已重新连接"));
+  assert.equal(seesNotice("本机已重新连接"), undefined);
+  assert.equal(seesNotice("等待本机"), undefined);
   await eventually(() => cancelled.length === 1 && true, "queued stop reaches brain");
   assert.equal(get("request.completed", (event) => event.requestId === "stop"), undefined);
   releaseCancel();

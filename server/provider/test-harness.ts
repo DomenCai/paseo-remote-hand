@@ -5,7 +5,9 @@ import { readFile } from "node:fs/promises";
 import type { PaseoAgentHandle, PaseoAgentTimelineEvent, PaseoApi, PaseoWorkspaceAgentCreateOptions } from "@getpaseo/client";
 import type { PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import type { RemoteAgentPort, RemoteAgentStream } from "../../shared/remote-agent.ts";
+import { sessionConnectionWatch, type SessionConnectionSnapshot, type SessionConnectionStatus } from "../../shared/session-connection.ts";
 import { toRemoteJson } from "../remote-agent-stream.ts";
+import type { createHandProvider } from "./index.ts";
 
 type Handler = Parameters<RemoteAgentPort["handle"]>[1];
 
@@ -233,6 +235,20 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       hooks.set(name, hook);
       return () => { if (hooks.get(name) === hook) hooks.delete(name); };
     } } as unknown as Pick<PluginServerContext, "addHook">,
+  };
+}
+
+export function watchSessionConnection(hand: ReturnType<typeof createHandProvider>, paseo: PaseoApi, agentId: string) {
+  const stop = new AbortController();
+  const snapshots: SessionConnectionSnapshot[] = [];
+  hand.watchConnection(sessionConnectionWatch.input.parse({ agentId }).agentId, {
+    paseo, signal: stop.signal,
+    async push(event) { snapshots.push(sessionConnectionWatch.event.parse(event)); },
+  });
+  const latest = () => snapshots.at(-1);
+  return {
+    snapshots, latest, close: () => stop.abort(),
+    waitFor: (status: SessionConnectionStatus) => eventually(() => latest()?.status === status && latest(), `${agentId}: ${status}`),
   };
 }
 

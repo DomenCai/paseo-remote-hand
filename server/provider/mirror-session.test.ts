@@ -15,7 +15,7 @@ import { brainMirrorJournal, createBrainSyncBarrier } from "../mirror/brain-barr
 import { createHandMirrorSessions } from "../mirror/session.ts";
 import { remoteRequest } from "../remote-agent-stream.ts";
 import { createHandProvider } from "./index.ts";
-import { awaitFile, eventually, fakePaseo, loopback } from "./test-harness.ts";
+import { awaitFile, eventually, fakePaseo, loopback, watchSessionConnection } from "./test-harness.ts";
 
 const caps = ["mirror-v1", "hand-paseo", "hand-view"];
 const never = new AbortController().signal;
@@ -94,8 +94,10 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
       const find = <K extends ProviderEvent["type"]>(type: K) => events.filter((e): e is Extract<ProviderEvent, { type: K }> => e.type === type);
       await connection.send({ type: "session.open", requestId: "open", sessionId: id, history: "skip", config: { cwd: root, model: "claude-sub/claude/sonnet", env: { PASEO_AGENT_ID: agentId } }, persistence });
       await eventually(() => find("session.ready")[0] ?? find("request.failed")[0], "Open ready").then((e) => assert.equal(e.type, "session.ready"));
+      const status = watchSessionConnection(hand, fake.api, agentId);
+      t.after(status.close);
       return {
-        connection, events, find, id,
+        connection, events, find, id, status,
         async prompt(clientMessageId: string, text = "test", delivery: "auto" | "steer" = "auto") {
           await connection.send({ type: "session.prompt", sessionId: id, prompt: { clientMessageId, delivery, input: { type: "message", content: [{ type: "text", text }] } } });
           return (await eventually(() => find("session.prompt_result").find((e) => e.clientMessageId === clientMessageId), `prompt ${clientMessageId}`)).result;
@@ -318,7 +320,7 @@ test("重复请求返回原受理轮次、未知不重发、拒绝记录跨重�
   c.initial.disconnect();
   await c.restartBrain();
   c.pair();
-  await eventually(() => s.find("session.notice").find((e) => e.notice.id === "remote-hand.reconnected"), "recovered duplicate fixture");
+  await s.status.waitFor("connected");
   assert.deepEqual(await call("accepted", 1), { type: "turn", turnId: turn });
   const check = (clientMessageId: string) => remoteRequest(c.port(), "mirror.turn-status", { agentId: p.agentId, clientMessageId }, never);
   assert.deepEqual(await check("accepted"), { state: "active", turnId: turn });
@@ -355,7 +357,7 @@ test("not_sent 收尾落盘失败，断线仍重试，不查远端或重发该�
   assert.equal(state.mirrors[0].writer, undefined);
   assert.equal(attempts, 1);
   c.pair();
-  await eventually(() => s.find("session.notice").find((e) => e.notice.id === "remote-hand.reconnected"), "reconnect");
+  await s.status.waitFor("connected");
   turnId(await s.prompt("next"));
 });
 
@@ -558,7 +560,7 @@ test("宿主未提供轮次终态时保留 pending，不覆盖 hand 或重发提
   await writeFile(c.brainPath("base"), "unconfirmed final change");
   await c.record().finish("completed", { silent: true, notify: false });
   c.pair();
-  await eventually(() => s.find("session.notice").find((e) => e.notice.id === "remote-hand.reconnected"), "snapshot without terminal outcome");
+  await s.status.waitFor("connected");
   failed(await s.prompt("new"), /confirmed writeback/);
   const [pending] = (await h.mirrors.list(s.id)).turns;
   assert.equal(pending.turnId, id);

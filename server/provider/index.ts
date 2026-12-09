@@ -1,5 +1,6 @@
 import { realpath, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderModel, ProviderMode, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
@@ -10,7 +11,8 @@ import {
   remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
   type MirrorPromptIntent, type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
 } from "../../shared/remote-agent.ts";
-import { handProviderId, mirrorProviderId } from "../../shared/settings.ts";
+import type { SessionConnectionSnapshot, SessionConnectionStatus } from "../../shared/session-connection.ts";
+import { handProviderId, mirrorProviderId, type BrainStatus } from "../../shared/settings.ts";
 import { DirectLinkLost } from "../direct/selected-port.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
 import { executeHandTool } from "../hand-tools/index.ts";
@@ -19,10 +21,14 @@ import { noopHandSyncBarrier, type HandSessionContext, type HandSyncBarrier, typ
 import { boundedSyncReport } from "../mirror/errors.ts";
 import type { HandMirrorSessions } from "../mirror/session.ts";
 import { errorMessage, RemoteEventQueue, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
+import { Snapshots } from "../snapshots.ts";
 import { toolResultEvents } from "../tool-result.ts";
 
 export interface HandBrain {
   id: string;
+  /** Brain 原名，不带镜像 provider 的标签后缀。 */
+  name?: string;
+  status?: BrainStatus;
   /** hand 端选中的模型（<provider>/<model>）；null 表示全部。 */
   allowedModels: readonly string[] | null;
   /** 已完成认证、可以收发请求的本代端口。离线时省略。 */
@@ -56,6 +62,8 @@ type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
   id: string;
   /** provider handle 会在重开时变化；日志和面板要用宿主的 agent ID。 */
   handAgentId: string;
+  brainLabel: string;
+  connectionStatus?: SessionConnectionStatus;
   // Paseo 每次打开会话都会给出，只在 hand 本机给 hand_bash 用，不持久化，也不发给 brain。
   env: Readonly<Record<string, string>>;
   lifetime: AbortController;
@@ -68,7 +76,6 @@ type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
   localFinalizing?: Promise<void>;
   activeTurn?: string;
   lastAcceptedTurn?: string;
-  waiting: boolean;
   endedTurns: Set<string>;
   itemRevisions: Map<string, number>;
   pendingPermissions: Set<string>;
@@ -84,9 +91,7 @@ const brainDefaultMode = "remote-hand:brain-default";
 const mirrorUnsupported = () => formatMirrorError("unsupported", "This brain does not support mirror sessions. Update Remote Hand on the brain; pending writeback is kept.");
 
 const notices = {
-  waiting: { id: "remote-hand.waiting", title: "等待本机", severity: "warning" as const },
   unknown: { id: "remote-hand.unknown", title: "执行结果未知", severity: "warning" as const, description: "连接中断时有命令或文件修改正在执行。请先核对再决定是否重试。" },
-  reconnected: { id: "remote-hand.reconnected", title: "本机已重新连接", severity: "info" as const },
   history: { id: "remote-hand.history", title: "部分历史无法接续", severity: "warning" as const },
 };
 
@@ -96,19 +101,14 @@ function parseModel(model: string | undefined) {
   return { provider: parts[1], model: parts[2] };
 }
 
-function notice(session: Session, key: keyof typeof notices, description?: string) {
-  session.emit({ type: "session.notice", sessionId: session.id, notice: { ...notices[key], ...(description && { description }) } });
+function notice(session: Session, key: keyof typeof notices) {
+  session.emit({ type: "session.notice", sessionId: session.id, notice: notices[key] });
 }
 
 function emitConfig(session: Session) {
   session.emit({ type: "session.config", sessionId: session.id, config: {
     model: session.model, mode: session.modeId, thinkingOption: session.thinkingOptionId, models: [], modes: [], thinkingOptions: [],
   } });
-}
-
-function waitForHand(session: Session, reason?: string) {
-  if (!session.waiting) notice(session, "waiting", reason);
-  session.waiting = true;
 }
 
 function turn(session: Session, event: Extract<RemoteAgentEvent, { type: "turn" }>) {
@@ -162,6 +162,34 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
   const connections = new Set<ProviderConnection>();
   const bindings = new Map<string, { port: RemoteAgentPort; remove: () => void }>();
   const lifetime = new AbortController();
+  let brains = new Map<string, HandBrain>();
+  const connectionStates = new Map<string, { owner: Session; snapshot: SessionConnectionSnapshot }>();
+  const connectionSnapshots = new Snapshots(() => connectionStates);
+
+  function setConnectionStatus(session: Session, status: SessionConnectionStatus) {
+    // 没有宿主 ID 时不发布，不能把镜像日志用的 sessionId 兜底当作客户端 agentId。
+    const agentId = session.env.PASEO_AGENT_ID;
+    if (!agentId || session.lifetime.signal.aborted) return;
+    const current = connectionStates.get(agentId);
+    // 同一个 hand agent 重开后，旧 provider handle 的回调不能覆盖新会话的快照。
+    if (session.connectionStatus && current?.owner !== session) return;
+    session.connectionStatus = status;
+    const brainName = brains.get(session.brainId)?.name ?? session.brainLabel;
+    if (current?.owner === session && current.snapshot.status === status && current.snapshot.brainName === brainName) return;
+    connectionStates.set(agentId, { owner: session, snapshot: { agentId, brainName, status } });
+    connectionSnapshots.changed();
+  }
+
+  function watchConnection(agentId: string, context: PluginSubscriptionContext<SessionConnectionSnapshot>) {
+    const empty: SessionConnectionSnapshot = { agentId, brainName: null, status: null };
+    let last: SessionConnectionSnapshot | undefined;
+    connectionSnapshots.watch({ ...context, push(states) {
+      const snapshot = states.get(agentId)?.snapshot ?? empty;
+      if (snapshot === last) return Promise.resolve();
+      last = snapshot;
+      return context.push(snapshot);
+    } });
+  }
 
   function hookContext(session: Session, port: RemoteAgentPort, signal: AbortSignal): HandSessionContext {
     return { brainId: session.brainId, sessionId: session.handAgentId, cwd: session.cwd, env: session.env, port, signal };
@@ -188,6 +216,11 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     sessions.delete(session);
     session.lifetime.abort();
     session.source?.lifetime.abort();
+    const agentId = session.env.PASEO_AGENT_ID;
+    if (agentId && connectionStates.get(agentId)?.owner === session) {
+      connectionStates.delete(agentId);
+      connectionSnapshots.changed();
+    }
     for (const requestId of session.stopRequests) {
       session.emit({ type: "request.failed", requestId, error: { message: "The hand session closed before the brain confirmed stop." } });
     }
@@ -259,8 +292,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
         }
         if (event.activeTurnId) turn(session, { type: "turn", turnId: event.activeTurnId, state: "started" });
         if (session.source) session.source.ready = true;
-        if (session.waiting) notice(session, "reconnected");
-        session.waiting = false;
+        setConnectionStatus(session, "connected");
         ready(session);
         void flushStops(session);
         break;
@@ -273,26 +305,32 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     if (!agentId) return;
     const port = bindings.get(session.brainId)?.port;
     const previous = session.source;
-    if (session.lifetime.signal.aborted || (port && previous?.port === port)) return;
+    if (session.lifetime.signal.aborted) return;
+    if (port && previous?.port === port) {
+      if (session.connectionStatus) setConnectionStatus(session, session.connectionStatus);
+      return;
+    }
     if (previous) {
       if (session.inFlightMutations.size) notice(session, "unknown");
       previous.lifetime.abort();
     }
     session.source = undefined;
     if (!port) {
+      const brain = brains.get(session.brainId);
+      // HandService 会重试普通掉线（包括 unverified），但不会重试已移除或撤销的 Brain。
+      setConnectionStatus(session, brain && brain.status !== "revoked" ? "reconnecting" : "disconnected");
       ready(session);
-      waitForHand(session);
       return;
     }
     if (session.mode === "mirror" && !peerSupports(port, "mirror-v1")) {
       // 恢复和重连都停住：不订阅、不触碰待写回记录，等支持镜像的端口回来。
+      setConnectionStatus(session, "disconnected");
       ready(session);
-      notice(session, "waiting", mirrorUnsupported());
-      session.waiting = true;
       return;
     }
     const source: NonNullable<Session["source"]> = { port, lifetime: new AbortController(), ready: false };
     session.source = source;
+    setConnectionStatus(session, "reconnecting");
     const signal = AbortSignal.any([source.lifetime.signal, session.lifetime.signal, port.signal]);
     void (async () => {
       let handlingMirrorEvent = false;
@@ -337,7 +375,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
         source.ready = false;
         if (handlingMirrorEvent && !(error instanceof DirectLinkLost)) {
           // 可重试的写回错误即使未断开 relay，也重新订阅并按持久记录恢复，不重发 prompt。
-          waitForHand(session, errorMessage(error));
+          setConnectionStatus(session, "reconnecting");
           try { await delay(1000, undefined, { signal }); } catch { return; }
           if (signal.aborted || session.source !== source) return;
           session.source = undefined;
@@ -356,7 +394,8 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
           session.emit({ type: "request.failed", requestId: session.opened, error: { message: errorMessage(error) } });
           closeSession(session);
         } else {
-          waitForHand(session, errorMessage(error));
+          // 保留本代 source，不在同一个端口上自动重订阅终止的事件流。
+          setConnectionStatus(session, "disconnected");
         }
       }
     })();
@@ -418,7 +457,8 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
   }
 
   function reconcileDirectory() {
-    const available = new Map(directory.listBrains().flatMap(({ id, port }) =>
+    brains = new Map(directory.listBrains().map((brain) => [brain.id, brain]));
+    const available = new Map([...brains.values()].flatMap(({ id, port }) =>
       port && !port.signal.aborted ? [[id, port] as const] : []));
     for (const [id, binding] of bindings) {
       if (available.get(id) === binding.port) continue;
@@ -574,9 +614,9 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
               signal.throwIfAborted();
               const session: Session = {
                 ...data, mode, create, id: input.sessionId, handAgentId: input.config.env.PASEO_AGENT_ID || input.sessionId,
-                env: input.config.env, emit, lifetime: new AbortController(), opened: input.requestId,
+                brainLabel: name, env: input.config.env, emit, lifetime: new AbortController(), opened: input.requestId,
                 history: input.history, endedTurns: new Set(), itemRevisions: new Map(), pendingPermissions: new Set(),
-                stopRequests: new Set(), stopping: false, waiting: false, inFlightMutations: new Set(), mirrorToolCalls: new Set(),
+                stopRequests: new Set(), stopping: false, inFlightMutations: new Set(), mirrorToolCalls: new Set(),
               };
               owned.set(session.id, session);
               sessions.add(session);
@@ -795,6 +835,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
   reconcileDirectory();
   return {
     registration,
+    watchConnection,
     async dispose() {
       if (lifetime.signal.aborted) return;
       lifetime.abort();

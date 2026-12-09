@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { access, brains, devices, direct, easyTier, endpoint, handProviderId, mirrorProviderId, writebacks } from "./shared/settings.ts";
 import { ANNOUNCED_CAPABILITIES } from "./shared/capabilities.ts";
+import { sessionConnectionWatch } from "./shared/session-connection.ts";
+import { access, brains, devices, direct, easyTier, endpoint, handProviderId, mirrorProviderId, writebacks } from "./shared/settings.ts";
 import { BrainService } from "./server/brain.ts";
 import { createBrainAgentService } from "./server/brain/index.ts";
 import { resolvePaseoHome } from "./server/daemon-location.mjs";
@@ -38,7 +39,7 @@ export default function contribute(server: PluginServerContext) {
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
   });
   const provider = createHandProvider({
-    listBrains: () => hand.brains().map(({ brainId, allowedModels }) => ({ id: brainId, allowedModels, port: hand.port(brainId) })),
+    listBrains: () => hand.brains().map(({ brainId, name, status, allowedModels }) => ({ id: brainId, name, status, allowedModels, port: hand.port(brainId) })),
     subscribe: (listener) => hand.snapshots.subscribe(listener),
     readPolicy: async (brainId) => hand.readPolicy(brainId),
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
@@ -126,6 +127,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(brains.retryDirect, ({ brainId }) => { hand.retryDirect(brainId); return null; });
   server.handle(brains.revokeProject, ({ brainId, root }) => { hand.revokeProject(brainId, root); return null; });
   server.handle(brains.watch, (_, context) => hand.snapshots.watch(context));
+  server.handle(sessionConnectionWatch, ({ agentId }, context) => provider.watchConnection(agentId, context));
   server.handle(writebacks.list, ({ agentId, cursor }) => mirrors.list(agentId, cursor));
 
   brain.start();

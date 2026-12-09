@@ -17,7 +17,9 @@ import { noopBrainSyncBarrier, noopHandSyncBarrier, type BrainSyncBarrier, type 
 import { remoteAgentRequests, type MirrorPromptRejection, type RemoteAgentPort, type RemoteAgentStream, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
 import type { ViewCache } from "../brain/view-cache.ts";
 import { createHandProvider, type HandBrainDirectory } from "./index.ts";
-import { eventually, fakePaseo, loopback } from "./test-harness.ts";
+import { eventually, fakePaseo, loopback, watchSessionConnection } from "./test-harness.ts";
+
+const handAgentId = "hand-host-agent";
 
 // 公共框架的挂载点：镜像会话在真实调用位置依次经过各个钩子；远程会话不经过它们，元数据也不变。
 
@@ -113,7 +115,7 @@ async function setup(t: TestContext, options: {
       event.type === type && predicate(event as Extract<ProviderEvent, { type: K }>));
   const open = (target = connection, persistence?: Extract<ProviderInput, { type: "session.open" }>["persistence"]) => target.send({
     type: "session.open", requestId: "open", sessionId: "s1", history: "skip", persistence,
-    config: { cwd, model: "claude-sub/claude/sonnet", env: {}, mcpServers: {}, settings: {}, persist: true },
+    config: { cwd, model: "claude-sub/claude/sonnet", env: { PASEO_AGENT_ID: handAgentId }, mcpServers: {}, settings: {}, persist: true },
   });
   await open();
   await eventually(() => get("session.ready"), JSON.stringify(events));
@@ -364,22 +366,39 @@ test("镜像会话：第二轮重拿锁后，同一个 MCP 使用新代次，迟
 
 test("镜像会话：在线写回失败后重订阅，从待写回记录补推而不等结束事件重放", { timeout: 10_000 }, async (t) => {
   let pending: RemoteTurnEnd | undefined;
+  let recovering = false;
+  let releaseRecovery!: () => void;
+  const allowRecovery = new Promise<void>((resolve) => { releaseRecovery = resolve; });
+  t.after(releaseRecovery);
   const ctx = await setup(t, {
     mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
     brainBarrier: mirrorBrain(() => ctx.dir),
     handBarrier: {
       ...mirrorHand,
       async beforeTurnEnd({ ending }) { pending = ending; throw new Error("retry on this relay"); },
-      async recover() { if (!pending) return []; const saved = pending; pending = undefined; return [saved]; },
+      async recover() {
+        if (!pending) return [];
+        const saved = pending;
+        recovering = true;
+        await allowRecovery;
+        pending = undefined;
+        return [saved];
+      },
     },
   });
+  const status = watchSessionConnection(ctx.hand, ctx.fake.api, handAgentId);
+  t.after(status.close);
   assert.equal((await ctx.prompt("m1", "hi")).type, "turn");
   const [record] = ctx.fake.records.values();
-  await eventually(() => ctx.get("session.turn", (event) => event.state === "started"), "turn started");
+  await status.waitFor("connected");
   record.finish("completed");
-  await eventually(() => pending, "writeback persisted");
+  await status.waitFor("reconnecting");
+  await eventually(() => recovering, "ready received, writeback recovery still in progress");
+  assert.equal(status.latest()?.status, "reconnecting");
   assert.equal(ctx.get("session.turn", (event) => event.state === "completed"), undefined);
-  await eventually(() => ctx.get("session.turn", (event) => event.state === "completed"), "recovered ending");
+  releaseRecovery();
+  await status.waitFor("connected");
+  assert.ok(ctx.get("session.turn", (event) => event.state === "completed"));
   assert.equal(ctx.pair.hand.signal.aborted, false);
   assert.equal(ctx.pair.opened.filter((method) => method === "agent.events").length, 2);
 });
@@ -422,8 +441,11 @@ test("镜像会话：重启后遇到降级端不订阅；支持镜像的端口�
   connection.onEvent((event) => events.push(event));
   const before = calls;
   await ctx.open(connection, persistence);
+  const status = watchSessionConnection(restarted, ctx.fake.api, handAgentId);
+  t.after(status.close);
+  assert.equal(status.latest()?.status, "disconnected");
   assert.equal(downgrade.opened.length, 0);
-  assert.ok(events.some((event) => event.type === "session.notice" && event.notice.description?.startsWith("mirror.unsupported:")));
+  assert.ok(!events.some((event) => event.type === "session.notice"));
   assert.equal(calls, before);
   await readFile(path.join(ctx.dir, "pending.json"));
   const upgraded = await ctx.connectPair();
@@ -517,7 +539,9 @@ test("ready 没有轮次终态证据时不启动写回，也不报告已完成",
   ctx.pair.disconnect();
   record.finish("completed", { silent: true });
   const resume = await ctx.connectPair();
-  await eventually(() => ctx.get("session.notice", ({ notice }) => notice.id === "remote-hand.reconnected"), "snapshot handled");
+  const status = watchSessionConnection(ctx.hand, ctx.fake.api, handAgentId);
+  t.after(status.close);
+  await status.waitFor("connected");
   assert.equal(observations.at(-1), null);
   assert.equal(ctx.get("session.turn", ({ state }) => state !== "started"), undefined);
   assert.equal(writebacks, 0);
