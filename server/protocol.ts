@@ -312,8 +312,12 @@ export class Peer {
         response = { type: "response", id: frame.id, payload };
       } catch (error) {
         // ProtocolError 的文字由插件自己写，可以给对端看；其他异常可能带本机路径等细节，只回 failure。
+        // 协议帧限制 message 最多 500 字符，超长时截断，避免对端按非法帧断开连接。
         response = error instanceof ProtocolError
-          ? { type: "error", id: frame.id, code: error.code, message: error.message }
+          ? {
+            type: "error", id: frame.id, code: error.code,
+            message: error.message.length > 500 ? `${error.message.slice(0, 497)}...` : error.message,
+          }
           : { type: "error", id: frame.id, code: "failure" };
       }
       if (!this.#failure && !stop.signal.aborted) {

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createPaseoApi } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
 import { localDaemonAddress } from "./daemon-location.mjs";
+import { ProtocolError } from "./frames.ts";
 
 export function createLocalDaemon(home: string) {
   let client: ReturnType<typeof createHostClient> | undefined;
@@ -53,6 +54,17 @@ export function createLocalDaemon(home: string) {
   return {
     async api() { return (await get()).paseo; },
     async cancelAgent(agentId: string) { await (await get()).client.cancelAgent(agentId); },
+    async configureAgent(agentId: string, changes: { model?: string; modeId?: string; thinkingOptionId?: string | null }) {
+      let client: ReturnType<typeof createHostClient>;
+      try {
+        ({ client } = await get());
+      } catch {
+        throw new ProtocolError("failure", "Brain could not reach its local Paseo daemon.");
+      }
+      if (changes.model !== undefined) await client.setAgentModel(agentId, changes.model);
+      if (changes.modeId !== undefined) await client.setAgentMode(agentId, changes.modeId);
+      if (changes.thinkingOptionId !== undefined) await client.setAgentThinkingOption(agentId, changes.thinkingOptionId);
+    },
     async reloadSelf() { await (await get()).client.reloadPlugin("remote-hand"); },
     async close() {
       stopped = true;

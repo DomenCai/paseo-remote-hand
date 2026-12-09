@@ -6,7 +6,7 @@ import type { PluginHookPayload, PluginServerContext, PluginSessionOpenRequest }
 import { z } from "zod";
 import { handTools, type HandToolResult } from "../../shared/hand-tools.ts";
 import {
-  remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
+  remoteAgentRequests, remoteAgentStreams, remoteToolEvents, resolveModeId,
   type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
   type RemoteAgentRequest, type RemoteBrainCatalog, type RemoteBrainThinking,
 } from "../../shared/remote-agent.ts";
@@ -142,9 +142,20 @@ async function runningSessions(paseo: BrainApi) {
   return running;
 }
 
-export function createBrainAgentService({ paseoHome, cancelAgent }: {
+function nonEmpty(value: string | null | undefined) {
+  return value && value.length > 0 ? value : undefined;
+}
+
+function peerErrorMessage(error: unknown, fallback: string) {
+  const text = errorMessage(error).replace(/\s+/g, " ").trim();
+  if (!text) return fallback;
+  return text.length > 480 ? `${text.slice(0, 477)}...` : text;
+}
+
+export function createBrainAgentService({ paseoHome, cancelAgent, configureAgent }: {
   paseoHome: string;
   cancelAgent: (agentId: string) => Promise<void>;
+  configureAgent?: (agentId: string, changes: { model?: string; modeId?: string; thinkingOptionId?: string | null }) => Promise<void>;
 }) {
   if (!path.isAbsolute(paseoHome)) throw new Error("paseoHome must be an absolute brain path.");
   const links = new Map<string, { port: RemoteAgentPort; signal: AbortSignal; close: () => void }>();
@@ -285,14 +296,23 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
         const paseo = await getPaseo();
         const provider = (await providerEntries(paseo, access)).find(({ id }) => id === input.provider);
         const model = provider?.models.find(({ id }) => id === input.model);
-        if (!provider || !model) throw new Error("The requested provider and model are not available to this device.");
+        if (!provider || !model) {
+          throw new ProtocolError("failure", "The requested provider and model are not available to this device.");
+        }
         if (input.thinkingOptionId !== undefined && !model.thinking.options.some(({ id }) => id === input.thinkingOptionId))
           throw new ProtocolError("failure", "The requested thinking level is not available for this model on this brain.");
-        // 目录已按 allowDeviceModes 过滤；不在其中的 mode 一律拒绝，不替设备改选。
-        if (input.modeId !== undefined && !provider.modes.some(({ id }) => id === input.modeId)) {
-          throw new Error(access.allowDeviceModes
-            ? "The requested mode is not available on this brain."
-            : "This brain only lets paired devices use its default mode.");
+        // 目录已按 allowDeviceModes 过滤；支持跨 provider 同义 modeId 归一化（如 full-access ↔ fullAccess），不在合法列表中一律拒绝。
+        let resolvedModeId: string | undefined;
+        if (input.modeId !== undefined) {
+          resolvedModeId = resolveModeId(input.modeId, provider.modes);
+          if (!resolvedModeId) {
+            throw new ProtocolError(
+              "failure",
+              access.allowDeviceModes
+                ? "The requested mode is not available on this brain."
+                : "This brain only lets paired devices use its default mode.",
+            );
+          }
         }
         await checkConcurrency(paseo);
         const { config } = await paseo.config.get();
@@ -302,7 +322,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
         // Antigravity 的专用插件不属于这一路径，它通过 ACP 扩展发送追加指令。
         const promptPrefix = family === "acp" || family === "cursor" || family === "copilot";
         // 没有默认 mode 时省略，让 provider 自己决定，例如 Grok 和 Pi。
-        const modeId = input.modeId ?? provider.defaultMode;
+        const modeId = resolvedModeId ?? provider.defaultMode;
         const owner = ownerSchema.parse({
           deviceId, handCwd: input.handCwd, handPlatform: input.handPlatform,
           ...(family !== "claude" && { delivery: promptPrefix ? "stdio-prompt" : "stdio-system" }),
@@ -313,24 +333,36 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
         const workspace = await paseo.workspaces.open(cwd);
         if (workspace.name !== project) await workspace.setTitle(project);
         callSignal.throwIfAborted();
-        if (!allowsProvider(access, input.provider)) throw new Error("This brain provider is no longer allowed.");
-        const agent = await workspace.agents.create({
-          agentId: randomUUID(), title: input.title, metadata: { [ownerKey]: owner },
-          config: {
-            provider: `${input.provider}/${input.model}`, modeId, thinkingOptionId: input.thinkingOptionId,
-            ...(!promptPrefix && { systemPrompt: `${projectContext(input.handCwd, input.handPlatform)}\n${toolInstructions}` }),
-          },
-        });
+        if (!allowsProvider(access, input.provider)) {
+          throw new ProtocolError("failure", "This brain provider is no longer allowed.");
+        }
+        let agent: PaseoAgentHandle;
+        try {
+          agent = await workspace.agents.create({
+            agentId: randomUUID(), title: input.title, metadata: { [ownerKey]: owner },
+            config: {
+              provider: `${input.provider}/${input.model}`, modeId, thinkingOptionId: input.thinkingOptionId,
+              ...(!promptPrefix && { systemPrompt: `${projectContext(input.handCwd, input.handPlatform)}\n${toolInstructions}` }),
+            },
+          });
+        } catch (error) {
+          if (callSignal.aborted || error instanceof ProtocolError) throw error;
+          throw new ProtocolError("failure", peerErrorMessage(error, "The brain could not create the remote session."));
+        }
         return { agentId: agent.id, modeId };
       }));
       handle("agent.prompt", async (input, callSignal) => {
         const { agentId } = input;
         const promptKey = JSON.stringify([deviceId, agentId]);
-        if (acceptingPrompts.has(promptKey)) throw new Error("A prompt is already being accepted for this session.");
+        if (acceptingPrompts.has(promptKey)) {
+          throw new ProtocolError("failure", "A prompt is already being accepted for this session.");
+        }
         acceptingPrompts.add(promptKey);
         try {
           const { agent, state, owner } = await owned(agentId, callSignal);
-          if (!allowsProvider(access, state.provider)) throw new Error("This brain provider is no longer allowed.");
+          if (!allowsProvider(access, state.provider)) {
+            throw new ProtocolError("failure", "This brain provider is no longer allowed.");
+          }
           return await queued(deviceId, async () => {
             // 已在运行的会话追加消息不占新名额，所以计数时排除它自己。
             await checkConcurrency(await getPaseo(), agentId);
@@ -362,6 +394,75 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
         const { agent } = await owned(agentId, callSignal);
         await agent.respondToPermission({ requestId: permissionId, response });
         return {};
+      });
+      handle("agent.configure", async (input, callSignal) => {
+        if (!configureAgent) throw new ProtocolError("failure", "This brain does not support dynamic session configuration.");
+        const { agent, state } = await owned(input.agentId, callSignal);
+        if (!allowsProvider(access, state.provider)) {
+          throw new ProtocolError("failure", "This brain provider is no longer allowed.");
+        }
+        if (input.provider !== undefined && input.provider !== state.provider) {
+          throw new ProtocolError(
+            "failure",
+            `Cannot switch provider from ${state.provider} to ${input.provider} in an active session. Open a new session to switch providers.`,
+          );
+        }
+        const paseo = await getPaseo();
+        const provider = (await providerEntries(paseo, access)).find(({ id }) => id === state.provider);
+        if (!provider) {
+          throw new ProtocolError("failure", "The active brain provider is no longer available to this device.");
+        }
+        const currentModelId = nonEmpty(state.model);
+        const targetModelId = input.model ?? currentModelId;
+        const targetModel = targetModelId ? provider.models.find(({ id }) => id === targetModelId) : undefined;
+        if (input.model !== undefined && !targetModel) {
+          throw new ProtocolError("failure", "The requested model is not available for this provider on this brain.");
+        }
+        let resolvedModeId: string | undefined;
+        if (input.modeId === null) {
+          resolvedModeId = provider.defaultMode;
+        } else if (input.modeId !== undefined) {
+          const matched = resolveModeId(input.modeId, provider.modes);
+          if (!matched) {
+            throw new ProtocolError(
+              "failure",
+              access.allowDeviceModes
+                ? "The requested mode is not available for this provider on this brain."
+                : "This brain only lets paired devices use its default mode.",
+            );
+          }
+          resolvedModeId = matched;
+        }
+        if (typeof input.thinkingOptionId === "string") {
+          const allowedThinking = targetModel?.thinking.options ?? [];
+          if (!allowedThinking.some(({ id }) => id === input.thinkingOptionId)) {
+            throw new ProtocolError("failure", "The requested thinking level is not available for this model on this brain.");
+          }
+        }
+        callSignal.throwIfAborted();
+        try {
+          await configureAgent(input.agentId, {
+            ...(input.model !== undefined && { model: input.model }),
+            ...(resolvedModeId !== undefined && { modeId: resolvedModeId }),
+            ...(input.thinkingOptionId !== undefined && { thinkingOptionId: input.thinkingOptionId }),
+          });
+        } catch (error) {
+          if (callSignal.aborted || error instanceof ProtocolError) throw error;
+          throw new ProtocolError("failure", peerErrorMessage(error, "The brain rejected the session configuration change."));
+        }
+        callSignal.throwIfAborted();
+        const refreshed = (await agent.refresh())?.agent ?? state;
+        const effectiveModel = nonEmpty(refreshed.model) ?? targetModelId;
+        const effectiveMode = nonEmpty(refreshed.currentModeId) ?? resolvedModeId ?? nonEmpty(state.currentModeId);
+        const effectiveThinking = input.thinkingOptionId === null
+          ? undefined
+          : (nonEmpty(refreshed.thinkingOptionId) ?? input.thinkingOptionId ?? nonEmpty(state.thinkingOptionId));
+        return {
+          provider: state.provider,
+          ...(effectiveModel !== undefined && { model: effectiveModel }),
+          ...(effectiveMode !== undefined && { modeId: effectiveMode }),
+          ...(effectiveThinking !== undefined && { thinkingOptionId: effectiveThinking }),
+        };
       });
       removers.push(port.handle("agent.events", async function* (params, incoming): AsyncGenerator<RemoteAgentJson> {
         const input = remoteAgentStreams["agent.events"].input.parse(params);
