@@ -52,13 +52,22 @@ export const BrainPreviewSchema = z.object({
   risks: z.array(RiskSchema),
 });
 
+export const TunnelPortSchema = z.int().min(1).max(65535);
+export const TunnelSettingsSchema = z.object({
+  enabled: z.boolean(),
+  port: TunnelPortSchema,
+});
+export type TunnelSettings = z.infer<typeof TunnelSettingsSchema>;
+export const DEFAULT_TUNNEL: TunnelSettings = { enabled: false, port: 16868 };
+
 export const BrainSchema = z.object({
   brainId: nonEmptyString,
   name: nonEmptyString,
   os: BrainOsSchema,
   relay: RelayAddressSchema,
+  tunnelPort: TunnelPortSchema.nullable(),
   status: BrainStatusSchema,
-  transport: z.enum(["relay", "direct"]).nullable(),
+  transport: z.enum(["relay", "direct", "tunnel"]).nullable(),
   policy: BrainPolicySchema,
   projects: z.array(z.object({ root: nonEmptyString, grantedAt: timestamp })),
   lastError: z.string().optional(),
@@ -122,6 +131,13 @@ export const direct = {
   watch: defineSubscription({ name: "direct.watch", input: emptyInput, event: DirectSettingsSchema }),
 };
 
+// Brain 可选的本地回环监听入口（配合 SSH -R 反向隧道使用），与 relay 并存且互不覆盖。
+export const tunnel = {
+  get: defineRpc({ name: "tunnel.get", input: emptyInput, output: TunnelSettingsSchema }),
+  set: defineRpc({ name: "tunnel.set", input: TunnelSettingsSchema, output: noOutput }),
+  watch: defineSubscription({ name: "tunnel.watch", input: emptyInput, event: TunnelSettingsSchema }),
+};
+
 // 本机 EasyTier 组件。ready 只表示缓存目录存在；每次启动前仍复核摘要。
 export const EasyTierStatusSchema = z.object({
   state: z.enum(["missing", "downloading", "ready", "failed"]),
@@ -157,13 +173,16 @@ export const brains = {
   // 验证配对码中的公钥并读取 brain 的自我描述；不提交邀请秘密，也不消费邀请。
   preview: defineRpc({
     name: "brains.preview",
-    input: z.object({ pairingCode }),
+    input: z.object({ pairingCode, tunnelPort: TunnelPortSchema.optional() }),
     output: BrainPreviewSchema,
   }),
   // 提交前核对当前风险；若有遗漏，以 Error(RISKS_NOT_ACKNOWLEDGED) 拒绝，且不消费邀请。
   add: defineRpc({
     name: "brains.add",
-    input: z.object({ pairingCode, name: nameInput, acknowledgedRiskCodes: z.array(nonEmptyString) }),
+    input: z.object({
+      pairingCode, name: nameInput, acknowledgedRiskCodes: z.array(nonEmptyString),
+      tunnelPort: TunnelPortSchema.optional(),
+    }),
     output: brainIdentity,
   }),
   rename: defineRpc({
@@ -186,6 +205,12 @@ export const brains = {
   setRelay: defineRpc({
     name: "brains.set-relay",
     input: brainIdentity.extend({ relay: RelayAddressSchema }),
+    output: noOutput,
+  }),
+  // 为该 brain 配置或清除本机 SSH 反向隧道端口（不覆盖 relay 地址；设为 null 立即切回 relay）。
+  setTunnel: defineRpc({
+    name: "brains.set-tunnel",
+    input: brainIdentity.extend({ port: TunnelPortSchema.nullable() }),
     output: noOutput,
   }),
   // 跳过直连退避等待，立即重新协商；没有在等待的自动重试时不做任何事。

@@ -149,11 +149,11 @@ export function TransportBadge({
   label,
   theme,
 }: {
-  transport: "direct" | "relay";
+  transport: "direct" | "relay" | "tunnel";
   label: string;
   theme: PluginTheme;
 }) {
-  const isDirect = transport === "direct";
+  const isDirect = transport === "direct" || transport === "tunnel";
   return (
     <View
       style={[

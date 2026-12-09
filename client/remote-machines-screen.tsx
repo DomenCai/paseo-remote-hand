@@ -182,7 +182,9 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
                             label={
                               brain.transport === "direct"
                                 ? t("transport.direct")
-                                : t("transport.relay")
+                                : brain.transport === "tunnel"
+                                  ? t("transport.tunnel")
+                                  : t("transport.relay")
                             }
                             theme={theme}
                           />

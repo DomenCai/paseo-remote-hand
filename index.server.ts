@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { access, brains, devices, direct, easyTier, endpoint, handProviderId } from "./shared/settings.ts";
+import { access, brains, devices, direct, easyTier, endpoint, handProviderId, tunnel } from "./shared/settings.ts";
 import { BrainService } from "./server/brain.ts";
 import { createBrainAgentService } from "./server/brain/index.ts";
 import { resolvePaseoHome } from "./server/daemon-location.mjs";
@@ -74,15 +74,18 @@ export default function contribute(server: PluginServerContext) {
   server.handle(endpoint.get, () => brain.endpoint());
   server.handle(endpoint.watch, (_, context) => brain.endpointSnapshots.watch(context));
   server.handle(endpoint.setRelay, async ({ relay }) => { await brain.setRelay(relay); return null; });
+  server.handle(tunnel.get, () => brain.tunnel());
+  server.handle(tunnel.watch, (_, context) => brain.tunnelSnapshots.watch(context));
+  server.handle(tunnel.set, (input) => { brain.setTunnel(input); return null; });
   server.handle(devices.invite, ({ label }) => brain.invite(label));
   server.handle(devices.revoke, ({ deviceId }) => { brain.revoke(deviceId); return null; });
   server.handle(devices.watch, (_, context) => brain.snapshots.watch(context));
   server.handle(access.get, () => brain.access());
   server.handle(access.set, (input) => { brain.setAccess(input); return null; });
 
-  server.handle(brains.preview, ({ pairingCode }) => hand.preview(pairingCode));
-  server.handle(brains.add, async ({ pairingCode, name, acknowledgedRiskCodes }) => {
-    const added = await hand.add(pairingCode, name, acknowledgedRiskCodes);
+  server.handle(brains.preview, ({ pairingCode, tunnelPort }) => hand.preview(pairingCode, tunnelPort));
+  server.handle(brains.add, async ({ pairingCode, name, acknowledgedRiskCodes, tunnelPort }) => {
+    const added = await hand.add(pairingCode, name, acknowledgedRiskCodes, tunnelPort);
     reloadAfterReply();
     return added;
   });
@@ -97,6 +100,7 @@ export default function contribute(server: PluginServerContext) {
     return null;
   });
   server.handle(brains.setRelay, ({ brainId, relay }) => { hand.setRelay(brainId, relay); return null; });
+  server.handle(brains.setTunnel, ({ brainId, port }) => { hand.setTunnel(brainId, port); return null; });
   server.handle(brains.setPolicy, ({ brainId, policy }) => { hand.setPolicy(brainId, policy); return null; });
   server.handle(brains.retryDirect, ({ brainId }) => { hand.retryDirect(brainId); return null; });
   server.handle(brains.revokeProject, ({ brainId, root }) => { hand.revokeProject(brainId, root); return null; });

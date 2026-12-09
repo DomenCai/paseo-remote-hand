@@ -51,6 +51,7 @@ export const messages = defineTranslations({
       transport: {
         relay: "Relay",
         direct: "Direct",
+        tunnel: "SSH tunnel",
       },
       policy: {
         restricted: "Restricted (default)",
@@ -337,6 +338,7 @@ export const messages = defineTranslations({
       transport: {
         relay: "relay",
         direct: "直连",
+        tunnel: "SSH 隧道",
       },
       policy: {
         restricted: "受限（默认）",
