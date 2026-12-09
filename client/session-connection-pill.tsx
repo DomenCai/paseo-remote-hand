@@ -5,6 +5,7 @@ import type {
 } from "@getpaseo/client";
 import {
   useAgent,
+  useHosts,
   useSubscription,
   useTranslation,
   type PluginButtonIcon,
@@ -15,7 +16,7 @@ import {
   type PluginText,
 } from "@getpaseo/plugin/client";
 import * as pluginUi from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useState, type ComponentType } from "react";
 import {
   sessionConnectionWatch,
   type SessionConnectionSnapshot,
@@ -121,8 +122,19 @@ function createComposerPillItem(
     client.openSettings?.("remote-machines");
   };
 
-  function RemoteSessionConnectionPill({ agentId }: { agentId: string }) {
+  function RemoteSessionConnectionPill({
+    agentId,
+    hostId,
+    retry,
+  }: {
+    agentId: string;
+    hostId: string;
+    retry: () => void;
+  }) {
     const { t } = useTranslation(messages);
+    const hostOnline = useHosts().some(
+      (host) => host.serverId === hostId && host.status === "online",
+    );
     const [snapshot, setSnapshot] = useState<SessionConnectionSnapshot | null>(null);
     const input = useMemo(() => ({ agentId }), [agentId]);
 
@@ -135,9 +147,15 @@ function createComposerPillItem(
     );
 
     const subscription = useSubscription(sessionConnectionWatch, input, onSnapshot);
-    if (subscription.status === "closed" || subscription.status === "error") {
-      return null;
-    }
+    const terminated = subscription.status === "closed" || subscription.status === "error";
+    useEffect(() => {
+      // Healthy subscriptions resume through the SDK. A terminated one needs a new mount.
+      if (!terminated || !hostOnline) return;
+      const timer = setTimeout(retry, 2_000);
+      return () => clearTimeout(timer);
+    }, [terminated, hostOnline, retry]);
+
+    if (terminated) return null;
 
     const presentation = resolveConnectionPill(snapshot);
     if (!presentation) return null;
@@ -153,10 +171,18 @@ function createComposerPillItem(
     );
   }
 
-  return function SessionConnectionPillItem({ agentId }: ComposerPillItemProps) {
+  return function SessionConnectionPillItem({ agentId, host }: ComposerPillItemProps) {
     const provider = useAgent(agentId, (agent) => agent.provider);
+    const [attempt, retry] = useReducer((previous: number) => previous + 1, 0);
     if (provider !== null && !isHandProviderId(provider)) return null;
-    return <RemoteSessionConnectionPill key={agentId} agentId={agentId} />;
+    return (
+      <RemoteSessionConnectionPill
+        key={`${host.id}:${agentId}:${attempt}`}
+        agentId={agentId}
+        hostId={host.id}
+        retry={retry}
+      />
+    );
   };
 }
 
