@@ -747,3 +747,106 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
     provider: "codex-sub", model: "gpt-6.2", thinkingOptionId: "max", handCwd: cwd, handPlatform: process.platform,
   })), /thinking level is not available/);
 });
+
+test("支持附件（review / uploaded_file / PR / Issue）、slash 命令与 steer 追问", { timeout: 10_000 }, async (t) => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "remote-agent-attachments-test-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "hand");
+  await mkdir(cwd);
+  const smallPng = path.join(dir, "small.png");
+  const bigBin = path.join(dir, "report.pdf");
+  await writeFile(smallPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  await writeFile(bigBin, Buffer.alloc(128, 0x25));
+
+  const fake = fakePaseo();
+  const service = createBrainAgentService({ paseoHome: path.join(dir, "brain"), async cancelAgent() {} });
+  t.after(service.registerHook(fake.hook));
+  t.after(service.close);
+  const pair = loopback();
+  service.attach({
+    deviceId: "device-1", paseo: fake.api, port: pair.brain,
+    access: { providers: [], allowDeviceModes: false, maxConcurrentPerDevice: 2 },
+  });
+  const hand = createHandProvider({
+    listBrains: () => [{ id: "brain-1", allowedModels: null, port: pair.hand }],
+    subscribe: () => () => {},
+    async readPolicy() { return { mode: "full" }; },
+    async authorizeProject() {},
+  });
+  t.after(async () => { pair.disconnect(); await hand.dispose(); });
+  const events: ProviderEvent[] = [];
+  const connection = await hand.registration("brain-1", "Mac").connect({
+    versions: [1],
+    capabilities: ["prompt.message", "prompt.image", "prompt.command", "prompt.steer", "session.persistence"],
+  });
+  assert.ok(connection.capabilities.includes("prompt.command"));
+  assert.ok(connection.capabilities.includes("prompt.steer"));
+  connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+
+  await connection.send({
+    type: "session.open", requestId: "open-1", sessionId: "s-att", history: "skip",
+    config: { cwd, model: "claude-sub/claude/sonnet", env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await eventually(() => events.some((e) => e.type === "session.ready" && e.requestId === "open-1"), JSON.stringify(events));
+
+  // 1. 混合附件：text + review + uploaded_file（小图内联，普通文件传路径）+ github_pr + steer
+  await connection.send({
+    type: "session.prompt", sessionId: "s-att",
+    prompt: {
+      clientMessageId: "m-rich",
+      delivery: "steer",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "请按附件处理" },
+          {
+            type: "review",
+            mimeType: "application/paseo-review",
+            cwd,
+            mode: "uncommitted",
+            comments: [{
+              filePath: "src/index.ts",
+              side: "new",
+              lineNumber: 7,
+              body: "补充错误处理",
+              context: {
+                hunkHeader: "@@ -5,3 +5,4 @@",
+                targetLine: { oldLineNumber: null, newLineNumber: 7, type: "add", content: "run();" },
+                lines: [{ oldLineNumber: null, newLineNumber: 7, type: "add", content: "run();" }],
+              },
+            }],
+          },
+          { type: "uploaded_file", id: "u1", fileName: "small.png", mimeType: "image/png", size: 4, path: smallPng },
+          { type: "uploaded_file", id: "u2", fileName: "report.pdf", mimeType: "application/pdf", size: 128, path: bigBin },
+          { type: "github_pr", mimeType: "application/github-pr", number: 42, title: "Fix bug", url: "https://example.com/pr/42", headRefName: "fix", baseRefName: "main" },
+        ],
+      },
+    },
+  });
+  const res1 = events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "m-rich");
+  assert.ok(res1?.type === "session.prompt_result" && res1.result.type !== "failed", JSON.stringify(res1));
+  const persisted = events.find((e): e is Extract<ProviderEvent, { type: "session.persistence" }> =>
+    e.type === "session.persistence" && e.sessionId === "s-att")!;
+  const rec = fake.records.get((persisted.persistence.data as { agentId: string }).agentId)!;
+  const page1 = await rec.handle.timeline.refetch({ direction: "tail", limit: 10 });
+  const msg1 = page1.entries.find((e) => e.item.type === "user_message")?.item;
+  assert.ok(msg1?.type === "user_message");
+  assert.match(msg1.text, /Code review attachment/);
+  assert.match(msg1.text, /补充错误处理/);
+  assert.match(msg1.text, /Uploaded image: small\.png/);
+  assert.match(msg1.text, /Uploaded file: report\.pdf/);
+  assert.match(msg1.text, /Change Request #42: Fix bug/);
+
+  // 2. command 类型消息正常转发（等待首轮事件流 ready 后发送）
+  await eventually(() => events.some((e) => e.type === "session.turn" && e.sessionId === "s-att" && e.state === "started"), JSON.stringify(events));
+  rec.finish("completed");
+  await connection.send({
+    type: "session.prompt", sessionId: "s-att",
+    prompt: { clientMessageId: "m-cmd", delivery: "auto", input: { type: "command", name: "compact", arguments: "keep diff" } },
+  });
+  const res2 = events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "m-cmd");
+  assert.ok(res2?.type === "session.prompt_result" && res2.result.type !== "failed", JSON.stringify(res2));
+  const page2 = await rec.handle.timeline.refetch({ direction: "tail", limit: 10 });
+  const msgs = page2.entries.filter((e) => e.item.type === "user_message");
+  assert.equal(msgs[1]?.item.type === "user_message" && msgs[1].item.text, "/compact keep diff");
+});
