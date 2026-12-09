@@ -1,9 +1,9 @@
 import { realpath, stat } from "node:fs/promises";
-import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderModel, ProviderMode, ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderModel, ProviderMode, ProviderRegistration, ProviderThinkingOption } from "@getpaseo/plugin/server/provider";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 import {
-  remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
+  normalizeModeKey, remoteAgentRequests, remoteAgentStreams, remoteToolEvents, resolveModeId,
   type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
 } from "../../shared/remote-agent.ts";
 import { handProviderId } from "../../shared/settings.ts";
@@ -75,14 +75,14 @@ function parseModel(model: string | undefined) {
   return { provider: parts[1], model: parts[2] };
 }
 
+type CachedBrainCatalog = {
+  allModels: readonly ProviderModel[];
+  allModes: readonly ProviderMode[];
+  byProvider: Map<string, { models: ProviderModel[]; modes: ProviderMode[] }>;
+};
+
 function notice(session: Session, key: keyof typeof notices, description?: string) {
   session.emit({ type: "session.notice", sessionId: session.id, notice: { ...notices[key], ...(description && { description }) } });
-}
-
-function emitConfig(session: Session) {
-  session.emit({ type: "session.config", sessionId: session.id, config: {
-    model: session.model, mode: session.modeId, thinkingOption: session.thinkingOptionId, models: [], modes: [], thinkingOptions: [],
-  } });
 }
 
 function waitForHand(session: Session, reason?: string) {
@@ -299,16 +299,66 @@ export function createHandProvider(directory: HandBrainDirectory) {
       } });
     }
     for (const session of sessions) drive(session);
+    for (const session of sessions) {
+      if (!catalogByBrain.has(session.brainId) && bindings.has(session.brainId)) ensureCatalog(session.brainId);
+    }
   }
 
   // 各 brain 最近一次目录里每个模型提供的档位。新建时只发送所选模型确实提供的档位，旧版 brain 的模型因此永远不带档位。
   const thinkingByModel = new Map<string, Map<string, Set<string>>>();
+  const catalogByBrain = new Map<string, CachedBrainCatalog>();
+  const catalogLoads = new Map<string, Promise<void>>();
+
+  function ensureCatalog(brainId: string) {
+    if (catalogLoads.has(brainId)) return;
+    const port = bindings.get(brainId)?.port;
+    if (!port || port.signal.aborted) return;
+    const load = getCatalog(brainId).then(() => {}, () => {}).finally(() => {
+      if (catalogLoads.get(brainId) === load) catalogLoads.delete(brainId);
+    });
+    catalogLoads.set(brainId, load);
+  }
+
+  function normalizeModeForProvider(brainId: string, providerId: string, modeId: string | undefined) {
+    if (!modeId || modeId === brainDefaultMode) return undefined;
+    const providerModes = catalogByBrain.get(brainId)?.byProvider.get(providerId)?.modes;
+    if (!providerModes) return modeId;
+    return resolveModeId(modeId, providerModes);
+  }
+
+  function emitConfig(session: Session) {
+    const cached = catalogByBrain.get(session.brainId);
+    const automatic: ProviderMode = { id: brainDefaultMode, label: "Use brain default" };
+    let models: readonly ProviderModel[] = [];
+    let modes: readonly ProviderMode[] = [];
+    if (cached) {
+      const activeProvider = session.model.match(/^([^/]+)\//)?.[1];
+      const group = activeProvider ? cached.byProvider.get(activeProvider) : undefined;
+      models = session.agentId ? (group?.models ?? cached.allModels) : cached.allModels;
+      modes = group ? [automatic, ...group.modes] : cached.allModes;
+    }
+    const thinkingOptions: readonly ProviderThinkingOption[] =
+      models.find(({ id }) => id === session.model)?.thinkingOptions ?? [];
+    session.emit({
+      type: "session.config",
+      sessionId: session.id,
+      config: {
+        model: session.model,
+        mode: session.modeId ?? brainDefaultMode,
+        thinkingOption: session.thinkingOptionId,
+        models,
+        modes,
+        thinkingOptions,
+      },
+    });
+  }
 
   async function getCatalog(brainId: string) {
     const brain = directory.listBrains().find(({ id }) => id === brainId);
     const port = brain?.port && !brain.port.signal.aborted ? brain.port : undefined;
     const models: ProviderModel[] = [];
     const modes = new Map<string, ProviderMode>();
+    const byProvider = new Map<string, { models: ProviderModel[]; modes: ProviderMode[] }>();
     if (brain && port) {
       const [result, levels] = await Promise.all([
         remoteRequest(port, "agent.catalog", {}, lifetime.signal),
@@ -320,27 +370,42 @@ export function createHandProvider(directory: HandBrainDirectory) {
       ]);
       for (const provider of result.providers) {
         const thinking = new Map(levels.providers.find(({ id }) => id === provider.id)?.models.map((model) => [model.id, model]));
-        let offered = false;
+        const providerModels: ProviderModel[] = [];
         for (const model of provider.models) {
           const id = `${provider.id}/${model.id}`;
           if (brain.allowedModels && !brain.allowedModels.includes(id)) continue;
-          offered = true;
           const level = thinking.get(model.id);
-          models.push({
+          const item: ProviderModel = {
             ...model, id, label: `${provider.label} · ${model.label}`,
             ...(level && { thinkingOptions: level.options, defaultThinkingOptionId: level.defaultOptionId }),
-          });
+          };
+          models.push(item);
+          providerModels.push(item);
         }
-        if (offered) for (const mode of provider.modes) if (!modes.has(mode.id)) modes.set(mode.id, mode);
+        if (providerModels.length) {
+          byProvider.set(provider.id, { models: providerModels, modes: [...provider.modes] });
+          for (const mode of provider.modes) {
+            const key = normalizeModeKey(mode.id) || mode.id;
+            if (!modes.has(key)) modes.set(key, mode);
+          }
+        }
       }
     }
-    thinkingByModel.set(brainId, new Map(models.map(({ id, thinkingOptions }) => [id, new Set(thinkingOptions?.map((option) => option.id))])));
     const defaultModel = models.find(({ isDefault }) => isDefault)?.id ?? models[0]?.id;
     // Paseo 0.17.3 会为整个 provider 自动选一个 mode；代理的默认项把决定留给选中模型所在的 brain。
     const automatic = { id: brainDefaultMode, label: "Use brain default" };
+    const allModels = models.map((model) => ({ ...model, isDefault: model.id === defaultModel }));
+    const allModes = defaultModel ? [automatic, ...modes.values()] : [];
+    if (brain && port) {
+      thinkingByModel.set(brainId, new Map(models.map(({ id, thinkingOptions }) => [id, new Set(thinkingOptions?.map((option) => option.id))])));
+      catalogByBrain.set(brainId, { allModels, allModes, byProvider });
+      for (const session of sessions) {
+        if (session.brainId === brainId && !session.lifetime.signal.aborted) emitConfig(session);
+      }
+    }
     return {
-      models: models.map((model) => ({ ...model, isDefault: model.id === defaultModel })),
-      modes: defaultModel ? [automatic, ...modes.values()] : [],
+      models: allModels,
+      modes: allModes,
       defaultMode: defaultModel ? brainDefaultMode : undefined,
       defaultModel,
     };
@@ -353,7 +418,7 @@ export function createHandProvider(directory: HandBrainDirectory) {
       if (!request.versions.includes(1)) throw new Error("Remote Hand requires provider protocol version 1.");
       lifetime.signal.throwIfAborted();
       const capabilities = request.capabilities.filter((id) =>
-        ["prompt.message", "prompt.image", "permission", "session.persistence", "timeline.plugin"].includes(id));
+        ["prompt.message", "prompt.image", "permission", "session.persistence", "session.configure", "timeline.plugin"].includes(id));
       const listeners = new Set<(event: ProviderEvent) => void>();
       const owned = new Map<string, Session>();
       const opening = new Set<string>();
@@ -407,7 +472,8 @@ export function createHandProvider(directory: HandBrainDirectory) {
                 const port = bindings.get(brainId)?.port;
                 if (!port) throw new Error("Wait for the selected brain to reconnect before creating a session.");
                 const handPlatform = z.enum(["darwin", "linux", "win32"]).parse(process.platform) satisfies RemoteAgentPlatform;
-                const modeId = input.config.mode === brainDefaultMode ? undefined : input.config.mode;
+                const rawModeId = input.config.mode === brainDefaultMode ? undefined : input.config.mode;
+                const modeId = normalizeModeForProvider(brainId, target.provider, rawModeId);
                 // Paseo 在新建界面列命令和选项时也会临时打开会话，随即关闭。brain 上的 agent 和项目授权
                 // 都等第一次发送提示再做，否则每次临时打开都会在 brain 上留下一个空会话。
                 create = {
@@ -434,6 +500,7 @@ export function createHandProvider(directory: HandBrainDirectory) {
                 ...(capabilities.includes("session.persistence") && data.agentId && { persistence: { version: 1, data } }),
               });
               emitConfig(session);
+              if (!catalogByBrain.has(brainId)) ensureCatalog(brainId);
               if (session.agentId) drive(session);
               else ready(session);
             } catch (error) {
@@ -447,6 +514,8 @@ export function createHandProvider(directory: HandBrainDirectory) {
           const session = owned.get(input.sessionId);
           if (!session || session.lifetime.signal.aborted) throw new Error("Unknown Remote Hand session.");
           switch (input.type) {
+            case "session.configure":
+              return configureSession(session, input.requestId, input.changes);
             case "session.prompt":
               return sendPrompt(session, input.prompt);
             case "session.permission": {
@@ -503,6 +572,104 @@ export function createHandProvider(directory: HandBrainDirectory) {
     drive(session);
     if (!session.source) throw new Error("等待本机：请在连接恢复后再发送提示。");
     return { source: session.source, agentId: created.agentId };
+  }
+
+  async function configureSession(
+    session: Session,
+    requestId: string,
+    changes: Extract<ProviderInput, { type: "session.configure" }>["changes"],
+  ) {
+    try {
+      const parsedModel = changes.model !== undefined && changes.model !== null ? parseModel(changes.model) : undefined;
+      const nextModelFull = parsedModel ? `${parsedModel.provider}/${parsedModel.model}` : session.model;
+
+      // 会话尚未在 brain 上创建（首条消息前）：直接更新本地待创建参数，允许跨 provider 切模型。
+      if (!session.agentId && session.create) {
+        if (parsedModel) {
+          session.create.provider = parsedModel.provider;
+          session.create.model = parsedModel.model;
+          session.model = nextModelFull;
+        }
+        if (changes.mode !== undefined) {
+          const rawMode = changes.mode === null || changes.mode === brainDefaultMode ? undefined : changes.mode;
+          const nextMode = normalizeModeForProvider(session.brainId, session.create.provider, rawMode);
+          session.create.modeId = nextMode;
+          session.modeId = nextMode;
+        } else if (parsedModel && session.modeId !== undefined) {
+          const nextMode = normalizeModeForProvider(session.brainId, parsedModel.provider, session.modeId);
+          session.create.modeId = nextMode;
+          session.modeId = nextMode;
+        }
+        if (changes.thinkingOption !== undefined) {
+          const allowedThinking = thinkingByModel.get(session.brainId)?.get(session.model);
+          const nextThinking = changes.thinkingOption === null
+            ? undefined
+            : (allowedThinking
+              ? (allowedThinking.has(changes.thinkingOption) ? changes.thinkingOption : undefined)
+              : (catalogByBrain.has(session.brainId) ? undefined : changes.thinkingOption));
+          session.create.thinkingOptionId = nextThinking;
+          session.thinkingOptionId = nextThinking;
+        } else if (parsedModel && session.thinkingOptionId !== undefined) {
+          const allowedThinking = thinkingByModel.get(session.brainId)?.get(session.model);
+          if (allowedThinking ? !allowedThinking.has(session.thinkingOptionId) : catalogByBrain.has(session.brainId)) {
+            session.create.thinkingOptionId = undefined;
+            session.thinkingOptionId = undefined;
+          }
+        }
+        emitConfig(session);
+        session.emit({ type: "request.completed", requestId });
+        return;
+      }
+
+      // 会话已在 brain 上运行：转发 agent.configure 到 brain。
+      if (session.promptGate) await session.promptGate;
+      const port = session.source?.port ?? bindings.get(session.brainId)?.port;
+      const { agentId } = session;
+      if (!port || !agentId) throw new Error("Wait for the brain to reconnect before updating session settings.");
+      const modeChange = changes.mode === undefined
+        ? undefined
+        : (changes.mode === null || changes.mode === brainDefaultMode ? null : changes.mode);
+      const thinkingChange = changes.thinkingOption === undefined
+        ? undefined
+        : changes.thinkingOption;
+      let updated: Awaited<ReturnType<typeof remoteRequest<"agent.configure">>>;
+      try {
+        updated = await remoteRequest(port, "agent.configure", {
+          agentId,
+          ...(parsedModel && { provider: parsedModel.provider, model: parsedModel.model }),
+          ...(modeChange !== undefined && { modeId: modeChange }),
+          ...(thinkingChange !== undefined && { thinkingOptionId: thinkingChange }),
+        }, session.lifetime.signal);
+      } catch (error) {
+        if (error instanceof ProtocolError && error.code === "invalid") {
+          throw new Error("The connected brain runs an older Remote Hand version that does not support session configuration.");
+        }
+        throw error;
+      }
+      session.lifetime.signal.throwIfAborted();
+      if (updated.model !== undefined) session.model = `${updated.provider}/${updated.model}`;
+      if (updated.modeId !== undefined) session.modeId = updated.modeId;
+      else if (modeChange === null) session.modeId = undefined;
+      if (updated.thinkingOptionId !== undefined) session.thinkingOptionId = updated.thinkingOptionId;
+      else if (thinkingChange === null) session.thinkingOptionId = undefined;
+      const { brainId, cwd, model, modeId, thinkingOptionId } = session;
+      session.emit({
+        type: "session.persistence",
+        sessionId: session.id,
+        persistence: {
+          version: 1,
+          data: {
+            brainId, agentId, cwd, model,
+            ...(modeId !== undefined && { modeId }),
+            ...(thinkingOptionId !== undefined && { thinkingOptionId }),
+          },
+        },
+      });
+      emitConfig(session);
+      session.emit({ type: "request.completed", requestId });
+    } catch (error) {
+      session.emit({ type: "request.failed", requestId, error: { message: errorMessage(error) } });
+    }
   }
 
   async function sendPrompt(session: Session, prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"]) {

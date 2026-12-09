@@ -14,7 +14,7 @@ export default function contribute(server: PluginServerContext) {
   const paseoHome = resolvePaseoHome();
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
-  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent });
+  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent, configureAgent: local.configureAgent });
   const accessPolicy = {
     get providers() { return state.current.access.providers; },
     get allowDeviceModes() { return state.current.access.allowDeviceModes; },

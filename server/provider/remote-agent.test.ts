@@ -12,6 +12,7 @@ import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } f
 import type { RemoteAgentPort, RemoteAgentStream } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
 import { ProtocolError } from "../frames.ts";
+import { Peer } from "../protocol.ts";
 import { toRemoteJson } from "../remote-agent-stream.ts";
 import { createHandProvider, type HandBrain, type HandBrainDirectory } from "./index.ts";
 
@@ -746,4 +747,244 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
   await assert.rejects(pair.hand.request("agent.create", toRemoteJson({
     provider: "codex-sub", model: "gpt-6.2", thinkingOptionId: "max", handCwd: cwd, handPlatform: process.platform,
   })), /thinking level is not available/);
+});
+
+test("session.configure 动态切换模型/模式/思考档位、跨 provider 模式归一化与真实错误透传", { timeout: 10_000 }, async (t) => {
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "remote-agent-configure-test-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "hand");
+  await mkdir(cwd);
+  const fake = fakePaseo([
+    {
+      provider: "better-paseo-antigravity", label: "Better Paseo Antigravity", status: "ready", enabled: true, defaultModeId: "default",
+      models: [
+        {
+          provider: "better-paseo-antigravity", id: "gemini-4-neon", label: "Gemini 4 Neon", defaultThinkingOptionId: "high",
+          thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
+        },
+        {
+          provider: "better-paseo-antigravity", id: "claude-opus", label: "Claude Opus", defaultThinkingOptionId: "low",
+          thinkingOptions: [{ id: "low", label: "Low" }, { id: "max", label: "Max" }],
+        },
+      ],
+      modes: [
+        { id: "default", label: "Default" },
+        { id: "plan", label: "Plan" },
+        { id: "accept-edits", label: "Accept edits" },
+        { id: "full-access", label: "Full access" },
+      ],
+    },
+    {
+      provider: "codebuddy-code", label: "Codebuddy Code", status: "ready", enabled: true, defaultModeId: "default",
+      models: [{
+        provider: "codebuddy-code", id: "deepseek-v4.1-flash", label: "DeepSeek-V4.1-Flash", defaultThinkingOptionId: "enabled",
+        thinkingOptions: [{ id: "enabled", label: "Enabled" }, { id: "disabled", label: "Disabled" }],
+      }],
+      modes: [
+        { id: "default", label: "Default" },
+        { id: "acceptEdits", label: "Accept Edits" },
+        { id: "fullAccess", label: "Full Access" },
+      ],
+    },
+  ], {});
+
+  let configureBehavior: "mid-turn-reject" | "long-error" | "ok" = "mid-turn-reject";
+  const configuredCalls: Array<{ agentId: string; changes: { model?: string; modeId?: string; thinkingOptionId?: string | null } }> = [];
+  const service = createBrainAgentService({
+    paseoHome: path.join(dir, "brain"),
+    async cancelAgent() {},
+    async configureAgent(agentId, changes) {
+      configuredCalls.push({ agentId, changes });
+      if (configureBehavior === "mid-turn-reject") {
+        throw new Error("Finish or stop the current turn before switching to or from Full access.");
+      }
+      if (configureBehavior === "long-error") {
+        throw new Error(`Provider rejected mode switch: ${"x".repeat(700)}`);
+      }
+    },
+  });
+  t.after(service.registerHook(fake.hook));
+  t.after(service.close);
+
+  // 使用真实 Peer 帧编解码，验证 ProtocolError 透传与 500 字符截断保护
+  const handPeer: Peer = new Peer(async (text) => queueMicrotask(() => brainPeer.receive(text)), () => queueMicrotask(() => brainPeer.close()));
+  const brainPeer: Peer = new Peer(async (text) => queueMicrotask(() => handPeer.receive(text)), () => queueMicrotask(() => handPeer.close()));
+  t.after(() => { handPeer.close(); brainPeer.close(); });
+  handPeer.start();
+  brainPeer.start();
+  await Promise.all([handPeer.ready, brainPeer.ready]);
+  handPeer.activate("hand");
+  brainPeer.activate("brain");
+  const handPort = handPeer.port as unknown as RemoteAgentPort;
+  const brainPort = brainPeer.port as unknown as RemoteAgentPort;
+
+  const access = { providers: [] as string[], allowDeviceModes: true, maxConcurrentPerDevice: 4 };
+  service.attach({ deviceId: "device-1", paseo: fake.api, port: brainPort, access });
+
+  const hand = createHandProvider({
+    listBrains: () => [{ id: "brain-1", allowedModels: null, port: handPort }],
+    subscribe: () => () => {},
+    async readPolicy() { return { mode: "full" }; },
+    async authorizeProject() {},
+  });
+  t.after(() => hand.dispose());
+
+  const events: ProviderEvent[] = [];
+  const connection = await hand.registration("brain-1", "Mac").connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.persistence", "session.configure"],
+  });
+  assert.ok(connection.capabilities.includes("session.configure"));
+  connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+
+  // 1. 首条消息前：合并目录对同义模式去重（不出现重复的 Accept edits / Full access），且 session.config 仅展示当前 provider 的模式
+  await connection.send({ type: "catalog", requestId: "cat-1" });
+  const catEvent = events.find((e) => e.type === "catalog" && e.requestId === "cat-1");
+  assert.ok(catEvent?.type === "catalog");
+  assert.deepEqual(catEvent.catalog.modes.map(({ id }) => id), ["remote-hand:brain-default", "default", "plan", "accept-edits", "full-access"]);
+  await connection.send({
+    type: "session.open", requestId: "open-1", sessionId: "s-antigravity", history: "skip",
+    config: { cwd, model: "better-paseo-antigravity/gemini-4-neon", mode: "default", thinkingOption: "high", env: {}, mcpServers: {}, settings: {}, persist: true },
+  });
+  await eventually(() => events.some((e) => e.type === "session.ready" && e.requestId === "open-1"), JSON.stringify(events));
+  const initialCfg = events.findLast((e) => e.type === "session.config" && e.sessionId === "s-antigravity");
+  assert.ok(initialCfg?.type === "session.config");
+  assert.deepEqual(initialCfg.config.modes.map(({ id }) => id), ["remote-hand:brain-default", "default", "plan", "accept-edits", "full-access"]);
+
+  await connection.send({
+    type: "session.configure", requestId: "cfg-mode-pre", sessionId: "s-antigravity",
+    changes: { mode: "full-access" },
+  });
+  await connection.send({
+    type: "session.configure", requestId: "cfg-switch-pre", sessionId: "s-antigravity",
+    changes: { model: "codebuddy-code/deepseek-v4.1-flash" },
+  });
+  const afterSwitchCfg = events.findLast((e) => e.type === "session.config" && e.sessionId === "s-antigravity");
+  assert.ok(afterSwitchCfg?.type === "session.config");
+  assert.equal(afterSwitchCfg.config.mode, "fullAccess");
+  assert.equal(afterSwitchCfg.config.thinkingOption, undefined);
+  assert.deepEqual(afterSwitchCfg.config.modes.map(({ id }) => id), ["remote-hand:brain-default", "default", "acceptEdits", "fullAccess"]);
+
+  // 切回 Antigravity 并选独有 plan 模式，再切到 codebuddy-code 时无匹配应回退至 brain default
+  await connection.send({
+    type: "session.configure", requestId: "cfg-plan-pre", sessionId: "s-antigravity",
+    changes: { model: "better-paseo-antigravity/gemini-4-neon", mode: "plan", thinkingOption: "high" },
+  });
+  await connection.send({
+    type: "session.configure", requestId: "cfg-switch-drop", sessionId: "s-antigravity",
+    changes: { model: "codebuddy-code/deepseek-v4.1-flash" },
+  });
+  const afterDropCfg = events.findLast((e) => e.type === "session.config" && e.sessionId === "s-antigravity");
+  assert.ok(afterDropCfg?.type === "session.config");
+  assert.equal(afterDropCfg.config.mode, "remote-hand:brain-default");
+  assert.equal(afterDropCfg.config.thinkingOption, undefined);
+
+  // 切回 Antigravity 发送首条消息建立 brain agent
+  await connection.send({
+    type: "session.configure", requestId: "cfg-back", sessionId: "s-antigravity",
+    changes: { model: "better-paseo-antigravity/gemini-4-neon", mode: "default", thinkingOption: "high" },
+  });
+  await connection.send({
+    type: "session.prompt", sessionId: "s-antigravity",
+    prompt: { clientMessageId: "m-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "hi" }] } },
+  });
+  const persisted = events.find((e): e is Extract<ProviderEvent, { type: "session.persistence" }> =>
+    e.type === "session.persistence" && e.sessionId === "s-antigravity")!.persistence;
+
+  // 2. 活跃会话中 brain provider 拒绝切模式时透传真实提示，超长错误截断不触发断链
+  await connection.send({
+    type: "session.configure", requestId: "cfg-mid-turn", sessionId: "s-antigravity",
+    changes: { mode: "full-access" },
+  });
+  const midTurnErr = events.find((e) => e.type === "request.failed" && e.requestId === "cfg-mid-turn");
+  assert.ok(midTurnErr?.type === "request.failed");
+  assert.equal(midTurnErr.error.message, "Finish or stop the current turn before switching to or from Full access.");
+
+  configureBehavior = "long-error";
+  await connection.send({
+    type: "session.configure", requestId: "cfg-long-err", sessionId: "s-antigravity",
+    changes: { mode: "full-access" },
+  });
+  const longErr = events.find((e) => e.type === "request.failed" && e.requestId === "cfg-long-err");
+  assert.ok(longErr?.type === "request.failed");
+  assert.ok(longErr.error.message.length <= 480 && longErr.error.message.endsWith("..."));
+
+  // 3. 活跃会话内同 provider 动态切换模型、同义 modeId 与 thinkingOption 成功，跨 provider 返回清晰拒绝
+  configureBehavior = "ok";
+  await connection.send({
+    type: "session.configure", requestId: "cfg-ok", sessionId: "s-antigravity",
+    changes: { model: "better-paseo-antigravity/claude-opus", mode: "fullAccess", thinkingOption: "max" },
+  });
+  assert.ok(events.some((e) => e.type === "request.completed" && e.requestId === "cfg-ok"));
+  assert.deepEqual(configuredCalls.at(-1)?.changes, { model: "claude-opus", modeId: "full-access", thinkingOptionId: "max" });
+  const afterOkCfg = events.findLast((e) => e.type === "session.config" && e.sessionId === "s-antigravity");
+  assert.ok(afterOkCfg?.type === "session.config");
+  assert.equal(afterOkCfg.config.model, "better-paseo-antigravity/claude-opus");
+  assert.equal(afterOkCfg.config.mode, "full-access");
+  assert.equal(afterOkCfg.config.thinkingOption, "max");
+
+  await connection.send({
+    type: "session.configure", requestId: "cfg-cross", sessionId: "s-antigravity",
+    changes: { model: "codebuddy-code/deepseek-v4.1-flash" },
+  });
+  const crossFailed = events.find((e) => e.type === "request.failed" && e.requestId === "cfg-cross");
+  assert.ok(crossFailed?.type === "request.failed" && /Cannot switch provider/.test(crossFailed.error.message));
+
+  // 4. 新建会话携带其他 provider 的 modeId / thinkingOption 时自动归一化与过滤，且严格受 allowDeviceModes 控制
+  await connection.send({
+    type: "session.open", requestId: "open-cb", sessionId: "s-codebuddy", history: "skip",
+    config: {
+      cwd, model: "codebuddy-code/deepseek-v4.1-flash", mode: "full-access", thinkingOption: "high",
+      env: {}, mcpServers: {}, settings: {}, persist: true,
+    },
+  });
+  await eventually(() => events.some((e) => e.type === "session.ready" && e.requestId === "open-cb"), JSON.stringify(events));
+  await connection.send({
+    type: "session.prompt", sessionId: "s-codebuddy",
+    prompt: { clientMessageId: "m-cb-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "hi" }] } },
+  });
+  const cbPersisted = events.find((e): e is Extract<ProviderEvent, { type: "session.persistence" }> =>
+    e.type === "session.persistence" && e.sessionId === "s-codebuddy")!;
+  const cbAgentId = (cbPersisted.persistence.data as { agentId: string }).agentId;
+  assert.equal(fake.records.get(cbAgentId)!.opts.config.modeId, "fullAccess");
+  assert.equal(fake.records.get(cbAgentId)!.opts.config.thinkingOptionId, undefined);
+
+  access.allowDeviceModes = false;
+  await assert.rejects(
+    handPort.request("agent.create", toRemoteJson({
+      provider: "codebuddy-code", model: "deepseek-v4.1-flash", modeId: "full-access", handCwd: cwd, handPlatform: process.platform,
+    })),
+    { code: "failure", message: "This brain only lets paired devices use its default mode." },
+  );
+  access.allowDeviceModes = true;
+
+  // 5. 插件热重载后直接恢复持久化会话：自动拉取 catalog 并补全按 provider 隔离的模式/模型/档位列表
+  await connection.close();
+  await hand.dispose();
+  const reloadedHand = createHandProvider({
+    listBrains: () => [{ id: "brain-1", allowedModels: null, port: handPort }],
+    subscribe: () => () => {},
+    async readPolicy() { return { mode: "full" }; },
+    async authorizeProject() {},
+  });
+  t.after(() => reloadedHand.dispose());
+  const reloadedEvents: ProviderEvent[] = [];
+  const reloadedConn = await reloadedHand.registration("brain-1", "Mac").connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.persistence", "session.configure"],
+  });
+  reloadedConn.onEvent((event) => reloadedEvents.push(ProviderEventSchema.parse(event)));
+  await reloadedConn.send({
+    type: "session.open", requestId: "open-restored", sessionId: "s-restored", history: "skip",
+    config: { cwd, model: "better-paseo-antigravity/gemini-4-neon", mode: "default", env: {}, mcpServers: {}, settings: {}, persist: true },
+    persistence: persisted,
+  });
+  const hydratedCfg = await eventually(
+    () => reloadedEvents.find((e): e is Extract<ProviderEvent, { type: "session.config" }> =>
+      e.type === "session.config" && e.sessionId === "s-restored" && e.config.modes.length > 0),
+    JSON.stringify(reloadedEvents),
+  );
+  assert.deepEqual(hydratedCfg.config.modes.map(({ id }) => id), ["remote-hand:brain-default", "default", "plan", "accept-edits", "full-access"]);
+  assert.deepEqual(hydratedCfg.config.models.map(({ id }) => id), ["better-paseo-antigravity/gemini-4-neon", "better-paseo-antigravity/claude-opus"]);
+  assert.deepEqual(hydratedCfg.config.thinkingOptions?.map(({ id }) => id), ["low", "high"]);
 });

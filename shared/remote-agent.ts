@@ -97,6 +97,20 @@ export const remoteAgentRequests = {
   },
   "agent.cancel": { input: agent, output: empty },
   "agent.permission": { input: agent.extend({ permissionId: id, response: remoteAgentPermissionResponse }), output: empty },
+  "agent.configure": {
+    input: agent.extend({
+      provider: providerId.optional(),
+      model: id.optional(),
+      modeId: id.nullable().optional(),
+      thinkingOptionId: id.nullable().optional(),
+    }),
+    output: z.strictObject({
+      provider: providerId,
+      model: id.optional(),
+      modeId: id.optional(),
+      thinkingOptionId: id.optional(),
+    }),
+  },
 } as const;
 export const remoteAgentStreams = {
   "agent.events": {
@@ -110,6 +124,32 @@ export type RemoteAgentStream = keyof typeof remoteAgentStreams;
 export type RemoteAgentPlatform = z.infer<typeof platform>;
 export type RemoteBrainCatalog = z.infer<typeof catalog>;
 export type RemoteBrainThinking = z.infer<typeof thinking>;
+
+export function normalizeModeKey(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * 在目标 provider 的合法模式列表中匹配 modeId：
+ * 1) 优先精确匹配 id；
+ * 2) 若无精确匹配，再按规范化键（小写并去除非字母数字，如 full-access ↔ fullAccess、accept-edits ↔ acceptEdits）唯一匹配 id；
+ * 3) 若仍无匹配，按规范化键唯一匹配 label。
+ * 调用方传入的 modes 已按权限策略（如 allowDeviceModes）过滤，因此不会绕过权限限制。
+ */
+export function resolveModeId(
+  requested: string,
+  modes: readonly { id: string; label?: string }[],
+): string | undefined {
+  const exact = modes.find(({ id }) => id === requested);
+  if (exact) return exact.id;
+  const key = normalizeModeKey(requested);
+  if (!key) return undefined;
+  const byId = modes.filter(({ id }) => normalizeModeKey(id) === key);
+  if (byId.length === 1) return byId[0].id;
+  const byLabel = modes.filter(({ label }) => label !== undefined && normalizeModeKey(label) === key);
+  if (byLabel.length === 1) return byLabel[0].id;
+  return undefined;
+}
 
 // 一个端口只代表一次已认证连接。关闭端口或调用方取消时，request/open 须及时拒绝，
 // 并取消对端 handler 的 signal；提前释放迭代器也取消远端流。
