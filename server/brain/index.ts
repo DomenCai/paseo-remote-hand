@@ -17,8 +17,8 @@ import {
 import { isHandProviderId } from "../../shared/settings.ts";
 import { ProtocolError } from "../frames.ts";
 import { absolutePath } from "../hand-tools/paths.ts";
-import { noopBrainSyncBarrier, type BrainCommandContext, type BrainSyncBarrier } from "../mirror/barrier.ts";
-import { brainMirrorJournal, mirrorOutcome, runHandSync } from "../mirror/brain-barrier.ts";
+import type { BrainCommandContext, BrainSyncBarrier } from "../mirror/barrier.ts";
+import { brainMirrorJournal, createBrainSyncBarrier, mirrorOutcome, runHandSync } from "../mirror/brain-barrier.ts";
 import { createMirrorRequestHandlers } from "../mirror/brain-service.ts";
 import { mirrorError } from "../mirror/errors.ts";
 import { errorMessage, toRemoteJson } from "../remote-agent-stream.ts";
@@ -193,10 +193,10 @@ async function runningSessions(paseo: BrainApi) {
   return running;
 }
 
-export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noopBrainSyncBarrier, viewCache = createViewCache() }: {
+export function createBrainAgentService({ paseoHome, cancelAgent, barrier = createBrainSyncBarrier(paseoHome), viewCache = createViewCache() }: {
   paseoHome: string;
   cancelAgent: (agentId: string) => Promise<void>;
-  /** 镜像会话的放置和同步钩子，见 server/mirror/barrier.ts。缺省时 brain 不接受镜像会话。 */
+  /** 镜像会话的放置和同步钩子，见 server/mirror/barrier.ts。默认使用生产实现；测试可以注入钩子。 */
   barrier?: BrainSyncBarrier;
   viewCache?: ViewCache;
 }) {
@@ -444,18 +444,17 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     }
 
     try {
-      if (barrier !== noopBrainSyncBarrier) {
-        const handlers = createMirrorRequestHandlers({ paseoHome, deviceId });
-        // 一一对应的解析和输出校验仍用和 agent 请求相同的入口。
-        for (const method of Object.keys(mirrorRequests) as (keyof typeof mirrorRequests)[]) {
-          removers.push(port.handle(method, async (params, incoming) => {
-            const callSignal = AbortSignal.any([signal, incoming]);
-            callSignal.throwIfAborted();
-            const schema = mirrorRequests[method];
-            const run = handlers[method] as (input: z.output<typeof schema.input>, signal: AbortSignal) => Promise<unknown>;
-            return toRemoteJson(schema.output.parse(await run(schema.input.parse(params), callSignal)));
-          }));
-        }
+      // 协议 v2 固定提供这些方法；只在收到请求后访问镜像存储。
+      const handlers = createMirrorRequestHandlers({ paseoHome, deviceId });
+      // 一一对应的解析和输出校验仍用和 agent 请求相同的入口。
+      for (const method of Object.keys(mirrorRequests) as (keyof typeof mirrorRequests)[]) {
+        removers.push(port.handle(method, async (params, incoming) => {
+          const callSignal = AbortSignal.any([signal, incoming]);
+          callSignal.throwIfAborted();
+          const schema = mirrorRequests[method];
+          const run = handlers[method] as (input: z.output<typeof schema.input>, signal: AbortSignal) => Promise<unknown>;
+          return toRemoteJson(schema.output.parse(await run(schema.input.parse(params), callSignal)));
+        }));
       }
       handle("agent.catalog", async () => catalog(await getPaseo(), access));
       handle("agent.thinking", async () => thinking(await getPaseo(), access));
@@ -482,7 +481,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         const promptPrefix = family === "acp" || family === "cursor" || family === "copilot";
         // 没有默认 mode 时省略，让 provider 自己决定，例如 Grok 和 Pi。
         const modeId = input.modeId ?? provider.defaultMode;
-        // 工具集在这里按会话模式和 hand 宣告的能力定下来，之后不变。
+        // 工具集在这里按会话模式确定，之后不变。
         const tools = handToolSet(input.mode ?? "remote");
         const owner = ownerSchema.parse({
           deviceId, handCwd: input.handCwd, handPlatform: input.handPlatform,

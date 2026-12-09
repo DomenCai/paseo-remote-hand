@@ -166,7 +166,7 @@ test("目录布局：镜像、元数据、缓存分开，且与远程模式的 w
   assert.throws(() => mirrorLayout(home, "device-1", "../x", "p"));
 });
 
-test("默认钩子：不支持镜像，其余不做事", async () => {
+test("空钩子：不处理镜像同步", async () => {
   const signal = new AbortController().signal;
   const port = { signal } as never;
   const mirror = { mirrorId: randomUUID(), generation: 1 };

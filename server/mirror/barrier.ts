@@ -9,8 +9,7 @@ import { mirrorError } from "./errors.ts";
 //   事件流里一轮结束的事件交给宿主之前（beforeTurnEnd）。
 // - brain：server/brain/index.ts 的 agent.create 与 openHook（placeMirror）、MCP 工具调用外层（beforeHandCommand、afterHandCommand）。
 // `agent.turn.before/after` 只是通知，挡不住 agent 开跑，所以不用它们。
-// 默认实现见文件末尾：placeMirror、beforeCreate 返回 undefined，调用方据此报「不支持镜像」，其余都不做事。
-// L4 提供真正的实现，在 index.server.ts 里传给 createHandProvider 和 createBrainAgentService。
+// brain 服务默认使用真实实现，空钩子供测试替换。hand 未接入镜像服务时使用空钩子，拒绝创建镜像。
 
 /** hand 端各钩子共有的上下文。 */
 export interface HandSessionContext {
@@ -34,7 +33,7 @@ export interface MirrorPromptKey { deviceId: string; agentId: string; clientMess
 
 export interface HandSyncBarrier {
   /**
-   * createRemoteAgent 里、agent.create 之前。调用前已确认 brain 宣告了 mirror-v1。
+   * createRemoteAgent 里、agent.create 之前。brain 已通过同版协议认证。
    * 依次：核对授权（允许镜像 + 项目授权）→ 拿写锁 → 首次同步完成，返回要放进 agent.create 的镜像字段。
    * 返回 undefined 表示这个版本不支持镜像；失败时抛 formatMirrorError 格式的错误，不降级成远程模式。
    */

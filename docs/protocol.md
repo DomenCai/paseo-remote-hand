@@ -3,7 +3,7 @@
 Relay v2 为 brain 建立一条控制 WebSocket，为每个 hand 连接建立一条数据 WebSocket。应用帧只走强制 protected 的 Noise 通道，均为 UTF-8 JSON，单帧上限 128 KiB。
 
 - 双方首帧为 `hello { protocolVersion: 2, pluginVersion, port: true }`。协议版本必须相同；版本不同就在认证前拒绝连接，升级协议号较低一侧的 Remote Hand 插件。设备认证成功后才开放应用端口和流帧。
-- 协议号固定工具与线上契约，不再交换能力字段。本机仍有独立的镜像发布开关及按项目的镜像授权。版本不匹配不会转换已有会话的模式，也不会清除待写回。
+- 协议号固定工具与线上契约，不再交换能力字段。v2 的 brain 总是接收已认证 hand 发来的镜像请求；本机 hand 的发布开关及项目授权决定是否开放镜像 provider。版本不匹配不会转换已有会话的模式，也不会清除待写回。
 - 请求为 `request { id, method, payload }`，成功返回 `response { id, payload }`，失败返回 `error { id, code, message? }`。`message` 只在 handler 抛出插件自己构造的 `ProtocolError` 时附上，例如 brain 的并发上限提示；其他异常一律只回 `failure`，不带文字，以免把本机细节发给对端。各方向独立分配递增 ID，响应可乱序，最多 32 个请求在途。取消或超时会向对端发送 `request.cancel { id }`，并取消 handler 的 signal。连接关闭后不重放请求。
 - `describe` 可在认证前读取 `brainName`、`os`、`relay`、`risks`，预览不发送邀请秘密。`auth.challenge` 返回连接专用的 32 字节随机数，有效期 15 秒，每连接只允许一次认证尝试。
 - `auth.pair` 发送 Ed25519 公钥、签名、邀请秘密、设备名和已确认风险码；`auth.resume` 只发送公钥和签名。签名覆盖 `["remote-hand/v1", purpose, fingerprint, challenge, ...]` 的 UTF-8 JSON，其中配对的 `purpose` 为 `pair`，并附邀请秘密的 SHA-256；重连使用 `reconnect`。

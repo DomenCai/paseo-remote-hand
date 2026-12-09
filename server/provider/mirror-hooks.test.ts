@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
@@ -8,9 +8,11 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { ProviderEventSchema, type ProviderEvent, type ProviderInput } from "@getpaseo/plugin/server/provider";
+import { MIRROR_V1_ENABLED } from "../../shared/mirror-release.ts";
 import { mirrorStreams, type MirrorCreate, type MirrorLease } from "../../shared/mirror.ts";
 import { createBrainAgentService } from "../brain/index.ts";
 import { Peer, type ConnectionPort } from "../protocol.ts";
+import { remoteRequest } from "../remote-agent-stream.ts";
 import { mirrorError } from "../mirror/errors.ts";
 import { noopBrainSyncBarrier, noopHandSyncBarrier, type BrainSyncBarrier, type HandSyncBarrier } from "../mirror/barrier.ts";
 import { remoteAgentRequests, type MirrorPromptRejection, type RemoteAgentPort, type RemoteAgentStream, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
@@ -177,6 +179,37 @@ const summary = {
   git: { branch: "main", head: "a".repeat(40), changedPaths: 0, at: "2026-12-09T00:00:00.000Z" },
 };
 
+test("hand 发布开关关闭时，协议 v2 的 brain 仍支持镜像，普通远程会话不触发同步", { timeout: 10_000 }, async (t) => {
+  assert.equal(MIRROR_V1_ENABLED, false);
+  // 通过真实 Peer 回环，使用与插件启动相同的默认 brain 服务。
+  const ctx = await setup(t, { wire: () => true });
+  assert.equal((await ctx.prompt("remote", "remote session")).type, "turn");
+  const [remote] = ctx.fake.records.values();
+  const client = await mcpClient(t, remote.launch!);
+  assert.equal(remote.opts.config.systemPrompt, remotePrompt(remote.snapshot().metadata!, ""));
+  assert.ok(!(await client.listTools()).tools.some(({ name }) => name === "hand_sync"));
+  const command = process.platform === "win32" ? "Write-Output remote" : "printf remote";
+  const result = await client.callTool({ name: "hand_bash", arguments: { command } });
+  assert.equal(result.isError, false);
+  assert.match((result.content as { text: string }[])[0].text, /remote/);
+  await remote.finish("completed");
+  await eventually(() => ctx.get("session.turn", ({ state }) => state === "completed"), "remote turn completed");
+  assert.ok(!ctx.pair.opened.includes("mirror.sync"));
+  assert.deepEqual(await readdir(path.join(ctx.dir, "brain", "plugin-data", "remote-hand")), ["workspaces"]);
+
+  const lease = { mirrorId: randomUUID(), generation: 1 };
+  assert.deepEqual(await remoteRequest(ctx.pair.hand, "mirror.open", { ...lease, project: "mirror" }), { created: true });
+  assert.deepEqual((await remoteRequest(ctx.pair.hand, "mirror.manifest", lease)).entries, []);
+  const mirror = await remoteRequest(ctx.pair.hand, "agent.create", {
+    provider: "claude-sub", model: "claude/sonnet", handCwd: ctx.cwd, handPlatform: process.platform,
+    mode: "mirror", mirror: { ...lease, summary },
+  });
+  assert.equal(ctx.fake.records.get(mirror.agentId)?.opts.background, true);
+  assert.deepEqual(await remoteRequest(ctx.pair.hand, "mirror.prompt", {
+    agentId: mirror.agentId, clientMessageId: "mirror", text: "mirror session", intent: { type: "start" }, lease,
+  }), { type: "turn", turnId: "turn-1" });
+});
+
 test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉写工具，写回出错时这一轮报失败", { timeout: 10_000 }, async (t) => {
   const calls: string[] = [];
   const mirror: MirrorCreate = { mirrorId: randomUUID(), generation: 3, summary };
@@ -253,14 +286,14 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   ]);
 });
 
-test("镜像会话：默认钩子下 hand 报不支持；brain 默认拒绝 mirror 的 agent.create", { timeout: 10_000 }, async (t) => {
+test("镜像会话：缺少 hand 镜像服务或 brain 镜像登记时拒绝创建", { timeout: 10_000 }, async (t) => {
   const ctx = await setup(t, { mode: "mirror" });
   const result = await ctx.prompt("m1", "hello");
   assert.match(result.type === "failed" ? result.error.message : "", /^mirror\.unsupported: Mirror sessions are not available/);
   await assert.rejects(ctx.pair.hand.request("agent.create", {
     provider: "claude-sub", model: "claude/sonnet", handCwd: ctx.cwd, handPlatform: process.platform,
     mode: "mirror", mirror: { mirrorId: randomUUID(), generation: 1, summary },
-  }), /mirror\.unsupported/);
+  }), /mirror\.not_found/);
   assert.equal(ctx.fake.records.size, 0);
 });
 

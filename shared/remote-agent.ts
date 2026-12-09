@@ -117,7 +117,7 @@ export const remoteAgentRequests = {
       provider: providerId, model: id, modeId: id.optional(), thinkingOptionId: id.optional(), handCwd: id.max(32767),
       handPlatform: platform, title: z.string().optional(),
       // 远程模式不需要镜像身份。
-      // mirror 只发给宣告了 mirror-v1 的 brain，并且必须同时带上 mirror。
+      // 镜像模式必须同时携带经 brain 登记的镜像租约和初始摘要。
       mode: SessionModeSchema.optional(), mirror: MirrorCreateSchema.optional(),
     }).refine((input) => (input.mode === "mirror") === (input.mirror !== undefined), "mode and mirror must be sent together."),
     output: agent.extend({ modeId: id.optional() }),

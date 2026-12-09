@@ -8,7 +8,6 @@ import { resolvePaseoHome } from "./server/daemon-location.mjs";
 import { easyTierSnapshots, importEasyTier } from "./server/direct/easytier-binary.ts";
 import { HandService } from "./server/hand.ts";
 import { createLocalDaemon } from "./server/local-daemon.ts";
-import { createBrainSyncBarrier } from "./server/mirror/brain-barrier.ts";
 import { createHandMirrorSessions } from "./server/mirror/session.ts";
 import { createHandProvider } from "./server/provider/index.ts";
 import { Snapshots } from "./server/snapshots.ts";
@@ -18,9 +17,7 @@ export default function contribute(server: PluginServerContext) {
   const paseoHome = resolvePaseoHome();
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
-  const mirrorEnabled = MIRROR_V1_ENABLED;
-  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent,
-    barrier: mirrorEnabled ? createBrainSyncBarrier(paseoHome) : undefined });
+  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent });
   const accessPolicy = {
     get providers() { return state.current.access.providers; },
     get allowDeviceModes() { return state.current.access.allowDeviceModes; },
@@ -43,13 +40,13 @@ export default function contribute(server: PluginServerContext) {
     subscribe: (listener) => hand.snapshots.subscribe(listener),
     readPolicy: async (brainId) => hand.readPolicy(brainId),
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
-  }, { mirrors: mirrorEnabled ? mirrors : undefined });
+  }, { mirrors });
   const unregisterHook = agents.registerHook(server);
   // 每个 brain 一个 provider，名称即 brain 名称。provider 列表只在启动时读取，增删和改名 brain 后重载插件。
   const mirrorProviders = new Set<string>();
   for (const { brainId, name, allowMirror } of hand.brains()) {
     server.registerProvider(provider.registration(brainId, name));
-    if (mirrorEnabled && allowMirror) {
+    if (MIRROR_V1_ENABLED && allowMirror) {
       server.registerProvider(provider.registration(brainId, `${name} · 镜像`, "mirror"));
       mirrorProviders.add(brainId);
     }

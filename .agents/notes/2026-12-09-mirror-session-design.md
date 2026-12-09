@@ -23,7 +23,7 @@
 - **用 provider ID 区分模式。** `remote-hand-<id>` 永远表示远程模式。用户对某个 brain 开启"允许镜像"后，才额外注册 `remote-hand-<id>-mirror`。这样 domo 等已有的自动化行为不变；旧版 hand 找不到新 ID 会直接报错。两个 ID 都要被 `isHandProviderId` 识别，避免 brain 把它们再导出。注意：provider 只在插件启动时注册，开关"允许镜像"需要重载插件，和增删 brain 一样会断开本机的远程会话。
 - **插件应用协议为 v2，Paseo 最低版本为 0.17.3，SDK 仍为 0.17.3。** 从 0.20.0 起优先用声明式连接 pill；较旧的受支持版本仍需命令式分支。此版本升版取代初稿的同协议能力协商：线上工具和镜像接口由协议号固定，不在 hello 传能力。
 - **协议号不一致在认证前直接拒连。** 新端会报告本端、对端的插件与协议版本，指出应升级协议号较低的 hand 或 brain。新版 hand 在远端机器详情显示 `unverified/lastError`。先结束在跑的会话、确认写回，再协调升级 hand 和共用同一 brain 的其他 hand；改 relay 无法解决版本不一致。
-- **发布开关与磁盘兼容各自保留。** `MIRROR_V1_ENABLED` 仍为 false；开放后还需每台 brain 的 `allowMirror` 和项目授权。缺 mode 的旧记录仍是远程模式，缺工具快照按原有六项，缺 `released` 按未释放。拒连不清理待写回、未确认的批次或基线，不把镜像会话切成远程。
+- **发布开关与磁盘兼容各自保留。** `MIRROR_V1_ENABLED` 仍为 false，只控制本机 hand 的镜像 provider、设置界面和写回面板；协议 v2 的 brain 始终处理已认证 hand 发来的镜像请求。hand 开放入口后仍需 `allowMirror` 和项目授权。缺 mode 的旧记录仍是远程模式，缺工具快照按原有六项，缺 `released` 按未释放。拒连不清理待写回、未确认的批次或基线，不把镜像会话切成远程。
 
 ## 目录和身份
 
