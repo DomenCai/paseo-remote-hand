@@ -10,6 +10,7 @@ import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provi
 import type { RemoteAgentPort } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
+import { openBaselineStore } from "../mirror/baseline.ts";
 import { brainMirrorJournal, createBrainSyncBarrier } from "../mirror/brain-barrier.ts";
 import { createHandMirrorSessions } from "../mirror/session.ts";
 import { remoteRequest } from "../remote-agent-stream.ts";
@@ -124,6 +125,7 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
   }
   return { initial, pair, dir, cwd, brainHome, handDir, git, buildHand, record, identity, brainPath, mcp, fake, projects,
     revoke() { allow = false; change(); },
+    reenable() { allow = true; change(); },
     async restartBrain() { await brain.close(); brain = buildBrain(); },
     port: () => port,
   };
@@ -417,6 +419,69 @@ test("首次同步可以在 brain agent 建立前停止；后续会话仍可拿�
   turnId(await (await h.open(undefined, "another")).prompt("after-cancel"));
 });
 
+for (const methodToCancel of ["mirror.batch", "mirror.apply"] as const) {
+  test(`首次同步在 ${methodToCancel} 发出前取消：关闭未发送的批次并在原连接释放锁`, { timeout: 10000 }, async (t) => {
+    const entered = latch();
+    let stopBeforeSend = true, sent = 0;
+    const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
+      if (stopBeforeSend && method === methodToCancel) {
+        entered.resolve();
+        await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+        if (method === "mirror.apply") throw new RequestNotSent(new ProtocolError("canceled"));
+        signal!.throwIfAborted();
+      }
+      if (method === "mirror.apply") sent++;
+      return port.request(method, params, signal, options);
+    } }) });
+    const h = c.buildHand();
+    const s = await h.open();
+    const prompt = s.prompt("cancel-with-batch");
+    await entered.promise;
+    const logPath = path.join(c.handDir, "mirrors.json");
+    assert.ok(JSON.parse(await readFile(logPath, "utf8")).mirrors[0].upload);
+    await s.connection.send({ type: "session.interrupt", sessionId: s.id, requestId: "interrupt" });
+    failed(await prompt, /取消|cancel/i);
+    const [row] = JSON.parse(await readFile(logPath, "utf8")).mirrors;
+    assert.equal(row.upload, undefined);
+    assert.equal(row.writer, undefined);
+    assert.equal(sent, 0);
+    assert.equal(c.fake.records.size, 0);
+    stopBeforeSend = false;
+    turnId(await (await h.open(undefined, "replacement")).prompt("no-reconnect"));
+    assert.equal(sent, 1);
+  });
+}
+
+test("首次同步取消时若 apply 已完成，在线查询原批次并释放锁", { timeout: 10000 }, async (t) => {
+  const applied = latch();
+  let holdReceipt = true, sent = 0, confirmations = 0;
+  const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
+    const result = await port.request(method, params, signal, options);
+    if (method === "mirror.apply") {
+      sent++;
+      if (holdReceipt) {
+        applied.resolve();
+        await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+        signal!.throwIfAborted();
+      }
+    }
+    if (method === "mirror.batch" && JSON.stringify(result).includes('"done"')) confirmations++;
+    return result;
+  } }) });
+  const h = c.buildHand();
+  const s = await h.open();
+  const prompt = s.prompt("lost-apply-reply");
+  await applied.promise;
+  await s.connection.send({ type: "session.interrupt", sessionId: s.id, requestId: "interrupt-after-apply" });
+  failed(await prompt, /首次同步已取消/);
+  assert.equal(confirmations, 1);
+  assert.equal(c.fake.records.size, 0);
+  holdReceipt = false;
+  turnId(await (await h.open(undefined, "replacement")).prompt("no-reconnect"));
+  assert.equal(sent, 1, "已应用批次不应重交");
+  assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
+});
+
 test("初次拉取已应用但回执丢失：新端口查询原批次，不重复应用", { timeout: 12000 }, async (t) => {
   let attempts = 0, received = 0, disconnect = () => {};
   const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
@@ -458,6 +523,32 @@ test("跨轮 steer 回执不触发宿主重交；写回日志记录实际新轮"
   assert.equal(await awaitFile(path.join(c.cwd, "base")), "latest complete version");
 });
 
+test("宿主不支持 steer、中断并重开时，canceled 的旧轮在新轮结束前已写回", { timeout: 10000 }, async (t) => {
+  const c = await setup(t);
+  const h = c.buildHand();
+  const s = await h.open();
+  const first = turnId(await s.prompt("one"));
+  await s.started(first);
+  const record = c.record();
+  const send = record.handle.send;
+  record.handle.send = async (...args) => {
+    assert.equal(args[1]?.activeTurnBehavior, "steer");
+    await record.finish("canceled");
+    await send(...args);
+  };
+  await writeFile(c.brainPath("canceled-change"), "before interrupt");
+  assert.deepEqual(await s.prompt("native-fallback", "interrupt and restart", "steer"), { type: "steer", turnId: first });
+  const next = record.snapshot().activeTurn!.turnId;
+  assert.notEqual(next, first);
+  assert.equal((await s.ended(first)).state, "canceled");
+  assert.equal(await awaitFile(path.join(c.cwd, "canceled-change")), "before interrupt");
+  const statuses = new Map((await h.mirrors.list(s.id)).turns.map((turn) => [turn.turnId, turn.status]));
+  assert.equal(statuses.get(first), "written_back");
+  assert.equal(statuses.get(next), "pending");
+  await record.finish("completed");
+  await s.ended(next);
+});
+
 test("宿主未提供轮次终态时保留 pending，不覆盖 hand 或重发提示", { timeout: 10000 }, async (t) => {
   const c = await setup(t);
   const h = c.buildHand();
@@ -497,6 +588,63 @@ test("离线撤销后，只清理原代次的已写回镜像", { timeout: 12000 
   await assert.rejects(readFile(c.brainPath("base")), { code: "ENOENT" });
   assert.equal((await h.mirrors.list(s.id)).turns[0].status, "written_back");
 });
+
+for (const deletedOnBrain of [false, true]) {
+  test(`撤销清理无回执（brain ${deletedOnBrain ? "已删除" : "未收到"}）：重启后只在确认新建时重置基线`, { timeout: 12000 }, async (t) => {
+    const cleanup = latch();
+    let releases = 0, created: boolean | undefined;
+    const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
+      if (method === "mirror.release") {
+        releases++;
+        if (deletedOnBrain) await port.request(method, params, signal, options);
+        cleanup.resolve();
+        throw new ProtocolError("failure", "cleanup response not delivered");
+      }
+      const reply = await port.request(method, params, signal, options);
+      if (method === "mirror.open") created = (reply as { created: boolean }).created;
+      return reply;
+    } }) });
+    const old = c.buildHand();
+    const s = await old.open();
+    const id = turnId(await s.prompt("before-revoke"));
+    await c.record().finish("completed");
+    await s.ended(id);
+    const { mirrorId } = c.identity();
+    const baseline = openBaselineStore(c.handDir);
+    const adopted = (await baseline.load(mirrorId))!.entries.get("base");
+    assert.ok(adopted);
+    c.revoke();
+    await cleanup.promise;
+    assert.deepEqual((await baseline.load(mirrorId))!.entries.get("base"), adopted);
+    if (deletedOnBrain) await assert.rejects(readFile(c.brainPath("base")), { code: "ENOENT" });
+    else {
+      assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
+      await rm(path.join(c.cwd, "base"));
+    }
+
+    const persistence = s.persistence();
+    await old.hand.dispose();
+    c.reenable();
+    const h = c.buildHand();
+    const reopened = await h.open(persistence);
+    const turn = turnId(await reopened.prompt("after-revoke"));
+    assert.equal(created, deletedOnBrain);
+    assert.equal(releases, 1, "重新授权不能补删旧镜像");
+    await c.record().finish("completed");
+    assert.equal((await reopened.ended(turn)).state, "completed");
+    const [row] = JSON.parse(await readFile(path.join(c.handDir, "mirrors.json"), "utf8")).mirrors;
+    if (deletedOnBrain) {
+      assert.equal(await awaitFile(path.join(c.cwd, "base")), "uncommitted");
+      assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
+      assert.equal(row.release, false);
+    } else {
+      await assert.rejects(readFile(path.join(c.cwd, "base")), { code: "ENOENT" });
+      await assert.rejects(readFile(c.brainPath("base")), { code: "ENOENT" });
+      assert.equal(row.release, true);
+      assert.equal(row.releaseGeneration, 1);
+    }
+  });
+}
 
 test("brain 降级时不尝试授权、写锁或文件传输", { timeout: 8000 }, async (t) => {
   const methods: string[] = [];

@@ -2,15 +2,17 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, rm } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { peerSupports } from "../../shared/capabilities.ts";
 import {
   ApplyOpSchema, EntryStateSchema, MIRROR_LIMITS, MirrorBatchSchema, MirrorLeaseSchema, TurnWritebackSchema,
-  mirrorJsonBytes, mirrorStreams, sameEntryState, type ApplyOp, type ApplyResult, type EntryState, type MirrorBatch,
+  mirrorJsonBytes, mirrorStreams, sameEntryState, type ApplyOp, type ApplyResult, type BatchResult, type EntryState, type MirrorBatch,
   type MirrorLease, type SyncReport, type TurnWriteback,
 } from "../../shared/mirror.ts";
 import { remoteAgentEvents, type RemoteAgentPort, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
+import { RequestNotSent } from "../frames.ts";
 import { remoteRequest } from "../remote-agent-stream.ts";
 import type { HandSessionContext, HandSyncBarrier, MirrorPromptReceipt } from "./barrier.ts";
 import { openBaselineStore, readMirrorJson, writeMirrorJson } from "./baseline.ts";
@@ -36,6 +38,9 @@ const recordSchema = z.strictObject({
   brainId: id, cwd: id, tree: id, project: id, lease: MirrorLeaseSchema, writer: writerSchema.optional(),
   // 只有 open 应答和新建基线都已落实才设置 opened。未知时可以按原代次重复 open。
   opened: z.boolean(), dirty: z.boolean(), release: z.boolean(), released: z.boolean().default(false),
+  releaseGeneration: z.int().positive().optional(),
+  // 清理结果未知时若 open 的回执也丢失，不能把它视为旧镜像延续或新建空镜像。
+  reopening: z.boolean().optional(),
   upload: z.strictObject({ batch: MirrorBatchSchema, next: z.array(EntryStateSchema) }).optional(),
   local: z.array(localOpSchema).min(1).max(MIRROR_LIMITS.applyOps).optional(),
 });
@@ -129,13 +134,13 @@ export function createHandMirrorSessions(dir: string, access: {
     finally { active.delete(operation); }
   }
 
-  function find(log: Log, context: Context, mirrorId: string) {
+  function find(log: Log, context: Pick<Context, "brainId" | "cwd">, mirrorId: string) {
     const record = log.mirrors.find((r) => r.lease.mirrorId === mirrorId && r.brainId === context.brainId && r.cwd === context.cwd);
     if (!record) throw mirrorError("not_found", "Mirror session is not registered on the hand.");
     return record;
   }
 
-  function current(log: Log, context: Context, lease: MirrorLease) {
+  function current(log: Log, context: Pick<Context, "brainId" | "cwd" | "sessionId" | "agentId">, lease: MirrorLease) {
     const record = find(log, context, lease.mirrorId);
     if (!leaseMatches(record.lease, lease) || record.writer?.sessionId !== context.sessionId ||
         (record.writer.agentId && record.writer.agentId !== context.agentId)) {
@@ -168,6 +173,7 @@ export function createHandMirrorSessions(dir: string, access: {
         log.mirrors.push(record);
       }
       if (!record.writer) {
+        if (record.release) record.releaseGeneration ??= record.lease.generation;
         record.lease.generation++;
         record.opened = false;
         record.writer = { sessionId: context.sessionId, agentId: context.agentId };
@@ -175,8 +181,7 @@ export function createHandMirrorSessions(dir: string, access: {
         if (record.writer.agentId && record.writer.agentId !== context.agentId) throw mirrorError("invalid", "Mirror agent binding changed.");
         record.writer.agentId = context.agentId;
       }
-      // 重新授权后只启用当前代次；迟到的清理仍携带它收到的旧代次。
-      record.release = false;
+      // 重新授权不证明旧镜像已删除；保留待清理的原代次，迟到的清理不能换用新租约。
       record.released = false;
       return record;
     });
@@ -186,30 +191,92 @@ export function createHandMirrorSessions(dir: string, access: {
     const { lease, project } = record;
     if (record.opened) return;
     const old = await baselines.load(lease.mirrorId);
-    const { created } = await remoteRequest(context.port, "mirror.open", { ...lease, project }, context.signal, requestOptions);
-    // open 可能已成功但回执丢失。撤销清理后已先移除基线；重复 open 不复用已清理的基线。
+    if (record.release && !record.reopening) await update((log) => { current(log, context, lease).reopening = true; });
+    let created: boolean;
+    try {
+      ({ created } = await remoteRequest(context.port, "mirror.open", { ...lease, project }, context.signal, requestOptions));
+    } catch (error) {
+      if (error instanceof RequestNotSent && record.release && !record.reopening) {
+        await update((log) => { delete current(log, context, lease).reopening; });
+      }
+      throw error;
+    }
+    if (!created && old && record.reopening) {
+      // 之前的 open 可能已创建空目录。没有原回执，不能从空基线开始，也不能把缺项当 brain 删除。
+      throw mirrorError("conflict", "The mirror reopen result is unknown. The baseline and cleanup intent were kept.");
+    }
+    if (!old && !created) {
+      // 首次 open 的应答可丢；只在新登记的镜像仍为空时补建基线。
+      const scan = await fetchBrainManifest(context.port, lease, context.signal);
+      if (scan.entries.length || scan.skipped.length) throw mirrorError("conflict", "The mirror has files but no confirmed baseline.");
+    }
     if (!old || created) await baselines.save({ identity: { mirrorId: lease.mirrorId }, brainId: record.brainId,
       root: context.cwd, git: await gitState(context.cwd, context.signal), entries: new Map() });
-    await update((log) => { current(log, context, lease).opened = true; });
+    await update((log) => {
+      const currentRecord = current(log, context, lease);
+      currentRecord.opened = true;
+      delete currentRecord.reopening;
+      if (created) {
+        currentRecord.release = false;
+        delete currentRecord.releaseGeneration;
+      }
+    });
   }
 
-  async function uploadReceipt(context: Context, lease: MirrorLease, upload: NonNullable<MirrorRecord["upload"]>) {
+  type Upload = NonNullable<MirrorRecord["upload"]>;
+  async function clearUpload(context: Context, lease: MirrorLease, upload: Upload, dirty = false) {
+    await update((log) => {
+      const record = current(log, context, lease);
+      if (record.upload?.batch.batchId !== upload.batch.batchId) return;
+      if (dirty) record.dirty = true;
+      delete record.upload;
+    });
+  }
+
+  async function confirmUpload(context: Context, lease: MirrorLease, upload: Upload, receipt: BatchResult) {
     const { batch, next } = upload;
+    if (receipt.batchId !== batch.batchId || receipt.results.length !== batch.ops.length || next.length !== batch.ops.length)
+      throw mirrorError("invalid", "Mirror batch receipt does not match its journal.");
+    const results = receipt.results.map((status, i) => ({ path: batch.ops[i].path, status }));
+    await baselines.advance(lease.mirrorId, results.flatMap(({ path, status }, i) => status === "applied" ? [{ path, state: next[i] }] : []));
+    await clearUpload(context, lease, upload, results.some(({ status }) => status !== "applied"));
+    return results;
+  }
+
+  async function uploadReceipt(context: Context, lease: MirrorLease, upload: Upload, submission: "fresh" | "resume" = "resume") {
+    const { batch } = upload;
+    const fresh = submission === "fresh";
     // 日志正常不会在有未确认批次时换代。若恢复时已经换代，只查旧回执，不重交旧意图。
     const old = !leaseMatches(lease, batch) && await remoteRequest(context.port, "mirror.batch",
       { mirrorId: batch.mirrorId, batchId: batch.batchId }, context.signal, requestOptions);
     if (old && old.state !== "done") {
       if (old.state === "in_progress") throw mirrorError("busy", "An older mirror batch is still running.");
-      await update((log) => { delete current(log, context, lease).upload; });
+      await clearUpload(context, lease, upload);
       return [];
     }
-    const receipt = old ? old.result : await applyOnBrain(context.port, batch, context.signal);
-    if (receipt.batchId !== batch.batchId || receipt.results.length !== batch.ops.length || next.length !== batch.ops.length)
-      throw mirrorError("invalid", "Mirror batch receipt does not match its journal.");
-    const results = receipt.results.map((status, i) => ({ path: batch.ops[i].path, status }));
-    await baselines.advance(lease.mirrorId, results.flatMap(({ path, status }, i) => status === "applied" ? [{ path, state: next[i] }] : []));
-    await update((log) => { delete current(log, context, lease).upload; });
-    return results;
+    let sent = false;
+    const port = context.port;
+    const tracked: RemoteAgentPort = !fresh ? port : {
+      ...port,
+      async request(method, params, signal, options) {
+        if (method !== "mirror.apply") return port.request(method, params, signal, options);
+        signal?.throwIfAborted();
+        sent = true;
+        try { return await port.request(method, params, signal, options); }
+        catch (error) {
+          if (error instanceof RequestNotSent) sent = false;
+          throw error;
+        }
+      },
+    };
+    let receipt: BatchResult;
+    try { receipt = old ? old.result : await applyOnBrain(tracked, batch, context.signal); }
+    catch (error) {
+      // 仅新建批次有本次发送证据；旧意图不能因为本次未发送就清理。
+      if (fresh && !sent) await clearUpload(context, lease, upload);
+      throw error;
+    }
+    return confirmUpload(context, lease, upload, receipt);
   }
 
   const branchChanged = (base: Awaited<ReturnType<typeof gitState>>, now: typeof base) =>
@@ -330,7 +397,7 @@ export function createHandMirrorSessions(dir: string, access: {
         if (!batch.ops.length) return;
         const upload = { batch: MirrorBatchSchema.parse(batch), next };
         await update((log) => { current(log, context, lease).upload = upload; });
-        for (const result of await uploadReceipt(context, lease, upload)) {
+        for (const result of await uploadReceipt(context, lease, upload, "fresh")) {
           account(report, result);
           dirty ||= result.status !== "applied";
         }
@@ -354,15 +421,31 @@ export function createHandMirrorSessions(dir: string, access: {
     return { report, summary: hand.summary, dirty };
   }
 
-  async function abandonCreate(context: Pick<Context, "brainId" | "sessionId" | "cwd">) {
+  async function abandonCreate(context: Pick<Context, "brainId" | "sessionId" | "cwd">, port?: RemoteAgentPort) {
     creating.delete(reservation(context));
     const item = (await readLog()).mirrors.find((r) => r.brainId === context.brainId && r.cwd === context.cwd &&
       r.writer?.sessionId === context.sessionId && !r.writer.agentId);
     if (!item) return;
-    await treeSerial(item.tree, () => update((log) => {
-      const record = log.mirrors.find((r) => r.lease.mirrorId === item.lease.mirrorId)!;
-      if (record.writer?.sessionId === context.sessionId && !record.writer.agentId) releaseWriter(log, record);
-    }));
+    await treeSerial(item.tree, async () => {
+      const record = (await readLog()).mirrors.find((r) => leaseMatches(r.lease, item.lease));
+      if (record?.writer?.sessionId !== context.sessionId || record.writer.agentId) return;
+      const { upload, lease } = record;
+      if (upload && port && !port.signal.aborted) {
+        // 用户取消的是同步，不取消收尾；仅查原批次，不在取消后重交。查不到足够证据时保留日志和锁。
+        const signal = AbortSignal.any([port.signal, AbortSignal.timeout(2000)]);
+        const { mirrorId, batchId } = upload.batch;
+        for (;;) {
+          const state = await remoteRequest(port, "mirror.batch", { mirrorId, batchId }, signal, requestOptions).catch(() => undefined);
+          if (state?.state === "done") {
+            await confirmUpload({ ...context, port, env: {}, signal }, lease, upload, state.result);
+            break;
+          }
+          if (state?.state !== "in_progress" || signal.aborted) break;
+          try { await delay(75, undefined, { signal }); } catch { break; }
+        }
+      }
+      await update((log) => releaseWriter(log, current(log, context, lease)));
+    });
   }
 
   function noteReceipt(log: Log, context: ReceiptContext) {
@@ -433,7 +516,7 @@ export function createHandMirrorSessions(dir: string, access: {
           return { ...lease, summary };
         }));
       } catch (error) {
-        await abandonCreate(context);
+        await abandonCreate(context, context.port);
         throw error;
       }
     },
@@ -590,18 +673,26 @@ export function createHandMirrorSessions(dir: string, access: {
             const record = log.mirrors.find((r) => leaseMatches(r.lease, old.lease));
             if (!record || record.released || allowed(record.brainId, record.cwd)) return;
             record.release = true;
+            if (record.opened || record.releaseGeneration === undefined) record.releaseGeneration = record.lease.generation;
             releaseWriter(log, record);
             return record;
           });
           if (!row || row.writer || !port || !peerSupports(port, "mirror-v1") || port.signal.aborted) return;
-          // 清理回执丢失时，后续 open 必须重建基线，而不是信任已删除镜像的旧版本。
+          // 成功回执（含已不存在）才是删除证据。旧代请求被拒、掉线或没有回执，都保留基线和原租约。
+          const lease = { ...row.lease, generation: row.releaseGeneration! };
           lifetime.throwIfAborted();
+          try { await remoteRequest(port, "mirror.release", lease, AbortSignal.any([port.signal, lifetime]), requestOptions); }
+          catch { return; }
           await baselines.remove(row.lease.mirrorId);
-          try { await remoteRequest(port, "mirror.release", row.lease, AbortSignal.any([port.signal, lifetime]), requestOptions); }
-          catch (error) { if (mirrorErrorOf(error)?.code !== "stale_generation") return; }
           await update((log) => {
             const record = log.mirrors.find((r) => leaseMatches(r.lease, row.lease));
-            if (record) { record.release = false; record.released = true; record.opened = false; }
+            if (record) {
+              record.release = false;
+              record.released = true;
+              record.opened = false;
+              delete record.releaseGeneration;
+              delete record.reopening;
+            }
           });
         });
       }
