@@ -1,59 +1,463 @@
-import type { z } from "zod";
-import type {
-  BatchResult, MirrorBatch, MirrorLease, MirrorScan, MirrorSkip, MirrorSummary, mirrorRequests,
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { chmod, copyFile, link, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, symlink } from "node:fs/promises";
+import path from "node:path";
+import { z } from "zod";
+import {
+  BatchResultSchema, MIRROR_LIMITS, MirrorBatchSchema, MirrorLeaseSchema, MirrorSkipSchema, MirrorSummarySchema, Sha256Schema,
+  mirrorJsonBytes, sameEntryState, type ApplyOp, type BatchResult, type ManifestEntry, type MirrorBatch, type MirrorLease,
+  type MirrorScan, type MirrorSkip, type MirrorSummary, type mirrorRequests,
 } from "../../shared/mirror.ts";
-import { NotImplementedError } from "../not-implemented.ts";
+import { readMirrorJson, writeMirrorJson } from "./baseline.ts";
+import { mirrorError, mirrorErrorOf } from "./errors.ts";
 import type { MirrorLayout } from "./layout.ts";
+import {
+  caseKey, checkCase, classifyFile, inspectLeaf, isConflictPath, isExecConfig, mirrorLeaf, missingFile,
+  readableDirectory, readLeafBytes, safeLink, statIfPresent, statKey, usablePath,
+} from "./source.ts";
 
-// brain 端的镜像存储：内容寻址缓存、物化、扫描、应用批次。L3 实现，L4 在 brain/index.ts 的 attach 里接线。
-// 目录约定见 layout.ts。所有路径都要确认落在镜像根目录内，拒绝经由符号链接逃出。
-
-/** 按设备的内容寻址缓存，只增不改。 */
 export interface BlobCache {
-  /** 返回缓存里没有的哈希。 */
   missing(sha256: readonly string[]): Promise<string[]>;
-  /**
-   * 写入一段内容（offset 处，已解压）。全部到齐并校验 sha256 后返回 true；校验失败丢弃这份内容并抛 mirror.invalid。
-   * 同一内容的分片可能乱序到达。
-   */
   write(chunk: { sha256: string; size: number; offset: number; data: Uint8Array }): Promise<boolean>;
-  /** 把缓存内容放到镜像里的 dest：复制或 CoW（copyFile 的 COPYFILE_FICLONE），不用硬链接。 */
   materialize(sha256: string, dest: string, executable: boolean): Promise<void>;
 }
 
+// 同一进程的独立连接共用这些临界区；插件重启后有意图但无执行者的批次可续接。
+const queues = new Map<string, Promise<unknown>>();
+function serialized<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const result = (queues.get(key) ?? Promise.resolve()).then(run, run);
+  queues.set(key, result);
+  const clear = () => { if (queues.get(key) === result) queues.delete(key); };
+  void result.then(clear, clear);
+  return result;
+}
+
+const hashBytes = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+const noSignal = new AbortController().signal;
+
+// 分片索引只在进程内；重启丢失未完成的上传，但不影响已校验发布的内容（mirror.has 会补传）。
+interface PartialBlob { file: string; size: number; intervals: Array<[number, number]> }
+const partials = new Map<string, PartialBlob>();
+
 export function openBlobCache(dir: string): BlobCache {
-  void dir;
-  throw new NotImplementedError("openBlobCache");
+  function blobPath(sha: string) {
+    if (!Sha256Schema.safeParse(sha).success) throw mirrorError("invalid", "Invalid blob hash.");
+    return path.resolve(dir, sha.slice(0, 2), sha);
+  }
+  async function cached(file: string) {
+    const info = await statIfPresent(file);
+    if (info && !info.isFile()) throw mirrorError("invalid", "Invalid cache entry.");
+    return !!info;
+  }
+  return {
+    async missing(hashes) {
+      const missing: string[] = [];
+      // 分窗口避免一个 has 请求同时打开上千个 fd。
+      for (let i = 0; i < hashes.length; i += 32) {
+        const slice = hashes.slice(i, i + 32);
+        const present = await Promise.all(slice.map((sha) => cached(blobPath(sha))));
+        missing.push(...slice.filter((_, i) => !present[i]));
+      }
+      return missing;
+    },
+    write({ sha256, size, offset, data }) {
+      const dest = blobPath(sha256);
+      return serialized(dest, async () => {
+        if (!Number.isSafeInteger(size) || !Number.isSafeInteger(offset) || offset < 0 || size < offset ||
+            data.byteLength > size - offset || (size !== 0 && data.byteLength === 0)) {
+          throw mirrorError("invalid", "Invalid blob range.");
+        }
+        if (await cached(dest)) return true;
+        let partial = partials.get(dest);
+        const discard = async (file: string) => {
+          partials.delete(dest);
+          await rm(file, { force: true });
+        };
+        if (partial && partial.size !== size) {
+          await discard(partial.file);
+          throw mirrorError("invalid", "Inconsistent blob size.");
+        }
+        if (!partial) {
+          await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+          const file = path.join(path.dirname(dest), `.${sha256}.part`);
+          await rm(file, { force: true });
+          await (await open(file, "wx", 0o600)).close();
+          partial = { file, size, intervals: [] };
+          partials.set(dest, partial);
+        }
+        try {
+          const fd = await open(partial.file, "r+");
+          try {
+            for (let done = 0; done < data.byteLength;) {
+              const { bytesWritten } = await fd.write(data, done, data.byteLength - done, offset + done);
+              if (!bytesWritten) throw mirrorError("invalid", "Blob write did not make progress.");
+              done += bytesWritten;
+            }
+          } finally { await fd.close(); }
+          partial.intervals = mergeRange(partial.intervals, offset, offset + data.byteLength);
+          if (partial.intervals.length !== 1 || partial.intervals[0][0] !== 0 || partial.intervals[0][1] !== size) return false;
+          const state = await classifyFile(partial.file, noSignal);
+          if (state.type !== "text" || state.sha256 !== sha256 || state.size !== size) throw mirrorError("invalid", "Blob hash or text content does not match.");
+          // 仅用于原子发布缓存文件，不会把硬链接交给镜像工作树。
+          await link(partial.file, dest).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+          await discard(partial.file);
+          return true;
+        } catch (error) {
+          await discard(partial.file);
+          throw error;
+        }
+      });
+    },
+    async materialize(sha256, dest, executable) {
+      const source = blobPath(sha256);
+      if (!await cached(source)) throw mirrorError("not_found", "Blob is missing from the cache.");
+      await copyFile(source, dest, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+      await chmod(dest, executable ? 0o755 : 0o644);
+    },
+  };
+}
+
+function mergeRange(ranges: Array<[number, number]>, start: number, end: number): Array<[number, number]> {
+  const next: Array<[number, number]> = [];
+  for (const [a, b] of [...ranges, [start, end] as [number, number]].sort((a, b) => a[0] - b[0])) {
+    const last = next.at(-1);
+    if (last && a <= last[1]) last[1] = Math.max(b, last[1]);
+    else next.push([a, b]);
+  }
+  return next;
 }
 
 export type BatchState = z.output<(typeof mirrorRequests)["mirror.batch"]["output"]>;
-
-/** open 之外的租约操作必须精确匹配代次；应用和清理的校验与修改须在同一临界区。 */
 export interface MirrorStore {
   readonly layout: MirrorLayout;
-  /** 建立或找回镜像，记录代次。 */
   open(lease: MirrorLease): Promise<{ created: boolean }>;
-  /**
-   * 扫描镜像目录得到当前清单（跳过 MIRROR_CONFLICT_DIR），按游标分页，单页响应不超过 MIRROR_LIMITS.responseBytes。
-   * 用 mtime + size 缓存哈希加速，但不作为覆盖依据。
-   */
   manifest(lease: MirrorLease, cursor: string | undefined, limit: number | undefined, signal: AbortSignal):
     Promise<MirrorScan & { scanId: string; nextCursor?: string }>;
-  /** 同 ID 必须匹配原租约与原 ops。单一执行者；取消后先停止修改、保留进度再释放执行权，paused 由原批次重交续做。 */
   apply(batch: MirrorBatch, cache: BlobCache, signal: AbortSignal): Promise<BatchResult>;
-  /** in_progress 只表示仍有执行者；重启后尚未完成的记录为 paused。旧代次仍可查，但不得继续执行。 */
   batch(batchId: string): Promise<BatchState>;
-  /** 读镜像里文件的一段原始字节；文件不存在返回 undefined。 */
   read(lease: MirrorLease, path: string, offset: number, length: number, signal: AbortSignal):
     Promise<{ data: Uint8Array; eof: boolean } | undefined>;
-  /** 跳过清单和摘要写到 layout.meta，供 system prompt 和 agent 查询明细。 */
   writeMetadata(lease: MirrorLease, page: number, final: boolean, skipped: readonly MirrorSkip[], summary?: MirrorSummary): Promise<void>;
-  /** 匹配当前代次且无在途修改时删除，保留代次水位；不存在返回 false，代次不匹配抛 stale_generation。 */
   release(lease: MirrorLease): Promise<boolean>;
 }
 
-/** layout 由 mirrorLayout 算出；只有 mirror.open 带项目名，brain 要把它记在 layout.meta 里，后续请求据 mirrorId 找回。 */
+const registrationSchema = z.strictObject({
+  lease: MirrorLeaseSchema, project: z.string().min(1).max(255), released: z.boolean(),
+  metadata: z.strictObject({ summary: MirrorSummarySchema, file: z.uuid() }).optional(),
+});
+type Registration = z.infer<typeof registrationSchema>;
+const registrationPath = (meta: string) => path.join(meta, "registration.json");
+const skippedPath = (meta: string, file: string) => path.join(meta, "metadata", `${file}.json`);
+export const readMirrorRegistration = (meta: string) => readMirrorJson(registrationPath(meta), registrationSchema);
+export const mirrorSkippedPath = (layout: MirrorLayout, file: string) => skippedPath(layout.meta, file);
+
+const batchRecordSchema = z.strictObject({
+  batch: MirrorBatchSchema, results: BatchResultSchema.shape.results.element.array().max(MIRROR_LIMITS.applyOps), intent: z.boolean(),
+}).refine(({ batch, results, intent }) => results.length <= batch.ops.length && (!intent || results.length < batch.ops.length));
+type BatchRecord = z.infer<typeof batchRecordSchema>;
+type Status = BatchResult["results"][number];
+const executing = new Map<string, string>();
+const isSameBatch = (left: MirrorBatch, right: MirrorBatch) => JSON.stringify(left) === JSON.stringify(right);
+const resultOf = (record: BatchRecord): BatchResult => ({ batchId: record.batch.batchId, results: record.results });
+
+function checkLease(record: Registration | undefined, lease: MirrorLease): Registration {
+  if (record?.lease.mirrorId !== lease.mirrorId) throw mirrorError("not_found", "Mirror is not registered.");
+  if (record.lease.generation !== lease.generation || record.released) throw mirrorError("stale_generation", "Mirror lease is no longer current.");
+  return record;
+}
+
 export function openMirrorStore(layout: MirrorLayout): MirrorStore {
-  void layout;
-  throw new NotImplementedError("openMirrorStore");
+  const key = path.resolve(layout.meta);
+  const batchPath = (id: string) => {
+    if (!z.uuid().safeParse(id).success) throw mirrorError("invalid", "Invalid mirror batch ID.");
+    return path.join(key, "batches", `${id}.json`);
+  };
+  const readBatch = (id: string) => readMirrorJson(batchPath(id), batchRecordSchema);
+  const getLease = async (lease: MirrorLease) => checkLease(await readMirrorRegistration(key), lease);
+  const resolvedRoot = async () => {
+    if (!(await statIfPresent(layout.root))?.isDirectory()) throw mirrorError("not_found", "Mirror directory not found.");
+    return realpath(layout.root);
+  };
+  const hashes: CachedHashes = new Map();
+  const forLease = <T>(lease: MirrorLease, signal: AbortSignal, run: () => Promise<T>) => serialized(key, async () => {
+    signal.throwIfAborted();
+    await getLease(lease);
+    return run();
+  });
+  return {
+    layout,
+    open: (lease) => openRegisteredMirror(layout, lease),
+    manifest: (lease, cursor, limit, signal) => forLease(lease, signal, async () => {
+      const scan = await scanMirror(await resolvedRoot(), hashes, signal);
+      return manifestPage(lease, scan, cursor, limit);
+    }),
+    async apply(input, cache, signal) {
+      const batch = MirrorBatchSchema.parse(input);
+      const file = batchPath(batch.batchId);
+      if (executing.has(key)) throw mirrorError("busy", "A mirror batch is already running.");
+      executing.set(key, batch.batchId);
+      try {
+        return await forLease(batch, signal, async () => {
+          const previous = await readBatch(batch.batchId);
+          if (previous && !isSameBatch(batch, previous.batch)) throw mirrorError("invalid", "Batch ID is bound to different operations or a different lease.");
+          const record: BatchRecord = previous ?? { batch, results: [], intent: false };
+          if (!previous) await writeMirrorJson(file, record);
+          if (record.results.length === batch.ops.length) return resultOf(record);
+          const stageDir = path.join(key, "apply-stage");
+          await mkdir(stageDir, { recursive: true, mode: 0o700 });
+          const root = await resolvedRoot();
+          while (record.results.length < batch.ops.length) {
+            signal.throwIfAborted();
+            const i = record.results.length;
+            const temp = path.join(stageDir, `${batch.batchId}.${i}`);
+            const status = await applyOne(root, batch.ops[i], cache, temp, record.intent, signal, async () => {
+              await writeMirrorJson(file, { ...record, intent: true });
+              record.intent = true;
+            });
+            record.results.push(status);
+            record.intent = false;
+            // 不受取消影响：先持久化本项的结果，之后才丢弃意图的文件证据。
+            await writeMirrorJson(file, record);
+            await rm(temp, { force: true });
+          }
+          return resultOf(record);
+        });
+      } finally { executing.delete(key); }
+    },
+    async batch(id) {
+      const record = await readBatch(id);
+      if (!record) return { state: "unknown" };
+      if (record.results.length === record.batch.ops.length) return { state: "done", result: resultOf(record) };
+      return { state: executing.get(key) === id ? "in_progress" : "paused" };
+    },
+    read: (lease, relative, offset, length, signal) => forLease(lease, signal, async () => {
+      const file = await mirrorLeaf(await resolvedRoot(), relative);
+      const info = await statIfPresent(file);
+      if (!info) return undefined;
+      if (!info.isFile()) throw mirrorError("invalid", "Not a readable mirror file.");
+      return readLeafBytes(file, offset, length, signal).catch((error: unknown) => {
+        if (!missingFile(error)) throw error;
+        return undefined;
+      });
+    }),
+    writeMetadata: (lease, page, final, skipped, summary) => forLease(lease, noSignal, async () => {
+      await commitMetadata(key, await getLease(lease), page, final, skipped, summary);
+    }),
+    async release(lease) {
+      // 同时存在旧清理和当代批次时，旧请求仍明确报 stale，不会被当作可重试的 busy。
+      const current = await readMirrorRegistration(key);
+      if (current?.lease.mirrorId === lease.mirrorId && current.lease.generation !== lease.generation) {
+        throw mirrorError("stale_generation", "Mirror lease is no longer current.");
+      }
+      if (executing.has(key) || queues.has(key)) throw mirrorError("busy", "Mirror operations are still running.");
+      return serialized(key, async () => {
+        const record = await readMirrorRegistration(key);
+        if (!record || record.lease.mirrorId !== lease.mirrorId) return false;
+        if (record.lease.generation !== lease.generation) throw mirrorError("stale_generation", "Mirror lease is no longer current.");
+        // 先封住该代次，崩溃后同代 open 也不能找回部分清理的目录。
+        if (!record.released) await writeMirrorJson(registrationPath(key), { ...record, released: true, metadata: undefined });
+        await rm(layout.root, { recursive: true, force: true });
+        for (const name of ["metadata", "metadata-pages", "apply-stage"]) await rm(path.join(key, name), { recursive: true, force: true });
+        hashes.clear();
+        return !record.released;
+      });
+    },
+  };
+}
+
+/** 首次登记和后续 open 用同一把锁；后续请求里的项目名不再影响目录。 */
+export async function openRegisteredMirror(
+  layout: MirrorLayout, lease: MirrorLease, project?: string, layoutFor?: (project: string) => MirrorLayout, signal?: AbortSignal,
+) {
+  const key = path.resolve(layout.meta);
+  return serialized(key, async () => {
+    const record = await readMirrorRegistration(key);
+    signal?.throwIfAborted();
+    if (record && (record.lease.mirrorId !== lease.mirrorId || record.lease.generation > lease.generation ||
+      (record.released && record.lease.generation === lease.generation))) throw mirrorError("stale_generation", "Mirror lease is no longer current.");
+    const name = record?.project ?? project ?? path.basename(layout.root);
+    const root = layoutFor?.(name).root ?? layout.root;
+    if (record?.released) await rm(root, { recursive: true, force: true });
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    if (!(await lstat(root)).isDirectory()) throw mirrorError("invalid", "Mirror root is not a directory.");
+    if (!record || record.lease.generation !== lease.generation) {
+      await writeMirrorJson(registrationPath(key), { lease, project: name, released: false });
+    }
+    return { created: !record || record.released };
+  });
+}
+
+async function applyOne(
+  root: string, op: ApplyOp, cache: BlobCache, stage: string, recovering: boolean, signal: AbortSignal, persistIntent: () => Promise<void>,
+): Promise<Status> {
+  const deleting = op.next.type === "absent";
+  const observe = async () => {
+    const file = await mirrorLeaf(root, op.path);
+    const parent = path.dirname(file);
+    if (await statIfPresent(parent)) await checkCase(parent, path.basename(file));
+    return inspectLeaf(root, file, await statIfPresent(file), signal);
+  };
+  try {
+    const file = await mirrorLeaf(root, op.path);
+    const current = await observe();
+    if (typeof current === "string" || current.type === "binary") return "conflict";
+    if (recovering) {
+      // 改名是提交点。保留/移动的临时文件能区分「尚未应用」与「已应用后又被修改」。
+      const stageExists = !!await statIfPresent(stage);
+      const committed = deleting === stageExists;
+      if (committed) return sameEntryState(current, op.next) ? "applied" : "conflict";
+    }
+    if (!sameEntryState(current, op.expect)) return "conflict";
+    if (sameEntryState(current, op.next)) return "applied";
+    if (!deleting) {
+      await mirrorLeaf(root, op.path, true);
+      if (!recovering) await rm(stage, { force: true });
+      if (op.next.type === "text") {
+        if (!recovering) await cache.materialize(op.next.sha256, stage, op.next.executable);
+        else if (!sameEntryState(await classifyFile(stage, signal), op.next)) return "rejected";
+        const stat = await lstat(stage);
+        if (!stat.isFile() || stat.size !== op.next.size || ((stat.mode & 0o111) !== 0) !== op.next.executable) return "rejected";
+      } else if (op.next.type === "symlink") {
+        if (!await safeLink(root, file, op.next.target)) return "rejected";
+        if (!recovering) await symlink(op.next.target, stage);
+        else if (await readlink(stage) !== op.next.target) return "rejected";
+      }
+    }
+    signal.throwIfAborted();
+    if (!recovering) await persistIntent();
+    // 等待写意图后，仍需复核现场；这里没有使用清单缓存。
+    if (op.next.type === "symlink" && !await safeLink(root, file, op.next.target)) return "rejected";
+    const checked = await observe();
+    if (typeof checked === "string" || checked.type === "binary" || !sameEntryState(checked, op.expect)) return "conflict";
+    signal.throwIfAborted();
+    await rename(deleting ? file : stage, deleting ? stage : file);
+    return "applied";
+  } catch (error) {
+    signal.throwIfAborted();
+    const business = mirrorErrorOf(error)?.code;
+    if (business === "not_found") return "missing_blob";
+    if (business === "conflict" || missingFile(error)) return "conflict";
+    if (business === "invalid" || ["EXDEV", "ELOOP", "ENOTDIR", "EISDIR", "EACCES", "EPERM", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "")) return "rejected";
+    throw error;
+  }
+}
+
+type CachedHashes = Map<string, { key: string; sha256: string }>;
+async function scanMirror(
+  root: string, hashes: CachedHashes, signal: AbortSignal,
+): Promise<MirrorScan> {
+  const entries: ManifestEntry[] = [], skipped: MirrorSkip[] = [];
+  const present = new Set<string>();
+  const skip = (relative: string, reason: MirrorSkip["reason"], size?: number) => {
+    skipped.push({ path: relative.slice(0, 4096), reason, ...(size === undefined ? {} : { size }) });
+  };
+  async function visit(dir: string, prefix: string): Promise<void> {
+    signal.throwIfAborted();
+    let names: Buffer[];
+    try {
+      if (!readableDirectory(await lstat(dir)) || await realpath(dir) !== dir) throw mirrorError("invalid", "Cannot enumerate mirror directory.");
+      names = await readdir(dir, { encoding: "buffer" });
+      if (prefix && !names.length) skip(prefix, "special"); // 目录占用该路径，并不是文件不存在。
+    } catch (error) {
+      if (!prefix) throw error;
+      skip(prefix, "unreadable");
+      return;
+    }
+    const decoded = names.flatMap((name) => {
+      try { return [new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(name)]; }
+      catch { skip(`${prefix}${name.toString()}`, "invalid_name"); return []; }
+    }).sort();
+    const folded = new Map<string, number>();
+    for (const name of decoded) folded.set(caseKey(name), (folded.get(caseKey(name)) ?? 0) + 1);
+    for (const name of decoded) {
+      signal.throwIfAborted();
+      const rel = `${prefix}${name}`;
+      if (isConflictPath(rel)) continue;
+      if (folded.get(caseKey(name))! > 1) { skip(rel, "case_conflict"); continue; }
+      if (!usablePath(rel)) { skip(rel, "invalid_name"); continue; }
+      if (isExecConfig(rel)) { skip(rel, "exec_config"); continue; }
+      const file = path.join(dir, name);
+      try {
+        const info = await lstat(file);
+        if (info.isDirectory()) {
+          await visit(file, `${rel}/`);
+          continue;
+        }
+        const key = statKey(info), cached = hashes.get(rel);
+        if (info.isFile() && cached?.key === key) {
+          entries.push({ path: rel, type: "text", size: info.size, sha256: cached.sha256, executable: (info.mode & 0o111) !== 0 });
+          present.add(rel);
+          continue;
+        }
+        const state = await inspectLeaf(root, file, info, signal);
+        if (typeof state === "string") skip(rel, state);
+        else if (state.type === "absent") skip(rel, "unreadable");
+        else {
+          const entry: ManifestEntry = { path: rel, ...state };
+          entries.push(entry);
+          if (entry.type === "binary") skip(rel, "binary", entry.size);
+          if (entry.type === "text" && statKey(await lstat(file)) === key) { hashes.set(rel, { key, sha256: entry.sha256 }); present.add(rel); }
+        }
+      } catch { signal.throwIfAborted(); skip(rel, "unreadable"); }
+    }
+  }
+  await visit(root, "");
+  for (const rel of hashes.keys()) if (!present.has(rel)) hashes.delete(rel);
+  return { entries, skipped: skipped.map((entry) => ({ ...entry, path: entry.path.replace(/\/$/, "") })) };
+}
+
+function manifestPage(lease: MirrorLease, scan: MirrorScan, cursor: string | undefined, limit: number = MIRROR_LIMITS.manifestPage): MirrorScan & { scanId: string; nextCursor?: string } {
+  const scanId = hashBytes(JSON.stringify([lease.generation, scan]));
+  const count = scan.entries.length + scan.skipped.length;
+  let index = 0;
+  if (cursor) {
+    const match = /^([a-f0-9]{64}):(\d+)$/.exec(cursor);
+    if (!match) throw mirrorError("invalid", "Invalid manifest cursor.");
+    if (match[1] === scanId) {
+      index = Number(match[2]);
+      if (!Number.isSafeInteger(index) || index <= 0 || index >= count) throw mirrorError("invalid", "Manifest cursor is out of range.");
+    }
+  }
+  const output: MirrorScan & { scanId: string; nextCursor?: string } = { scanId, entries: [], skipped: [] };
+  // 用最大游标预留预算，按实际 JSON 转义后的字节数累加。
+  let bytes = mirrorJsonBytes({ ...output, nextCursor: `${scanId}:${count}` });
+  for (let added = 0; added < limit && index < count; added++, index++) {
+    const entry = scan.entries[index];
+    const item = entry ?? scan.skipped[index - scan.entries.length];
+    const list = entry ? output.entries : output.skipped;
+    const extra = Buffer.byteLength(JSON.stringify(item)) + (list.length ? 1 : 0);
+    if (bytes + extra > MIRROR_LIMITS.responseBytes) break;
+    bytes += extra;
+    if (entry) output.entries.push(entry);
+    else output.skipped.push(scan.skipped[index - scan.entries.length]);
+  }
+  if (index < count) output.nextCursor = `${scanId}:${index}`;
+  return output;
+}
+
+const metadataProgress = z.strictObject({ generation: z.int().positive(), nextPage: z.int().positive() });
+async function commitMetadata(meta: string, record: Registration, page: number, final: boolean, skipped: readonly MirrorSkip[], summary?: MirrorSummary) {
+  if (final !== (summary !== undefined)) throw mirrorError("invalid", "Only the final metadata page carries a summary.");
+  const dir = path.join(meta, "metadata-pages"), progressFile = path.join(dir, "progress.json");
+  if (page === 0) await rm(dir, { recursive: true, force: true });
+  else {
+    const progress = await readMirrorJson(progressFile, metadataProgress);
+    if (progress?.generation !== record.lease.generation || progress.nextPage !== page) throw mirrorError("invalid", "Metadata pages are out of order.");
+  }
+  if (summary === undefined) {
+    await writeMirrorJson(path.join(dir, `${page}.json`), skipped);
+    await writeMirrorJson(progressFile, { generation: record.lease.generation, nextPage: page + 1 });
+    return;
+  }
+  const all: MirrorSkip[] = [];
+  const schema = z.array(MirrorSkipSchema);
+  for (let i = 0; i < page; i++) {
+    const rows = await readMirrorJson(path.join(dir, `${i}.json`), schema);
+    if (!rows) throw mirrorError("invalid", "Metadata page is missing.");
+    all.push(...rows);
+  }
+  const file = randomUUID();
+  await writeMirrorJson(skippedPath(meta, file), [...all, ...skipped]);
+  await writeMirrorJson(registrationPath(meta), { ...record, metadata: { summary, file } });
+  await rm(dir, { recursive: true, force: true });
 }

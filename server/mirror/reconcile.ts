@@ -1,5 +1,8 @@
-import type { EntryState, MirrorScan, NotWrittenBackReason } from "../../shared/mirror.ts";
-import { NotImplementedError } from "../not-implemented.ts";
+import { isMirrorPath, sameEntryState, type EntryState, type MirrorScan, type NotWrittenBackReason } from "../../shared/mirror.ts";
+import { MIRROR_CONFLICT_DIR } from "./layout.ts";
+
+const absent = { type: "absent" } as const;
+const fold = (path: string) => path.normalize("NFC").toLowerCase();
 
 // 三方对账（纯函数）：基线、brain 镜像、hand 工作树。L3 实现。
 //
@@ -25,12 +28,38 @@ export type SideState = ReadonlyMap<string, EntryState>;
  * 可确认的 absent 必须来自可读范围的完整枚举或安全的逐路径核对，不能由过滤后的 entries 缺项单独推出。
  * confirmAbsent 由调用方负责补充范围/不存在证据，跳过或无法确认时留空。 */
 export function observedSide(scan: MirrorScan, paths: Iterable<string>, confirmAbsent: (path: string) => boolean): SideState {
-  void scan; void paths; void confirmAbsent;
-  throw new NotImplementedError("observedSide");
+  const entries = new Map(scan.entries.map(({ path, ...state }) => [path, state]));
+  const skipped = new Set(scan.skipped.filter(({ reason }) => reason !== "binary").map(({ path }) => path));
+  const cases = new Set(scan.skipped.filter(({ reason }) => reason === "case_conflict").map(({ path }) => fold(path)));
+  const directories = new Set<string>();
+  const spellings = new Map<string, string>();
+  for (const path of [...entries.keys(), ...skipped]) {
+    spellings.set(fold(path), path);
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+      const dir = path.slice(0, i);
+      directories.add(dir);
+      spellings.set(fold(dir), dir);
+    }
+  }
+  const alias = (path: string) => (spellings.get(fold(path)) ?? path) !== path;
+  const side = new Map<string, EntryState>();
+  for (const path of paths) {
+    if (!inMirrorScope(path)) continue;
+    let blocked = skipped.has(path) || cases.has(fold(path)) || alias(path);
+    for (let i = path.indexOf("/"); !blocked && i >= 0; i = path.indexOf("/", i + 1)) {
+      const parent = path.slice(0, i);
+      blocked = skipped.has(parent) || cases.has(fold(parent)) || entries.has(parent) || alias(parent);
+    }
+    if (blocked) continue;
+    const entry = entries.get(path);
+    if (entry) side.set(path, entry);
+    else if (!directories.has(path) && confirmAbsent(path)) side.set(path, absent);
+  }
+  return side;
 }
 
 export type ReconcileAction =
-  /** hand 的改动带进镜像。base 是基线（也是对 brain 做 CAS 时的 expect）。 */
+  /** hand 的改动带进镜像。base 是 brain 的 CAS expect；基线为 binary 时，在 brain 上对应 absent。 */
   | { kind: "pull"; path: string; base: EntryState; next: EntryState }
   /** brain 的改动写回 hand。base 是对 hand 做 CAS 时的 expect。 */
   | { kind: "push"; path: string; base: EntryState; next: EntryState }
@@ -39,8 +68,44 @@ export type ReconcileAction =
   | { kind: "conflict"; path: string; base: EntryState; brain: EntryState; hand: EntryState }
   | { kind: "not_written_back"; path: string; reason: NotWrittenBackReason; brain?: EntryState };
 
+function inMirrorScope(path: string): boolean {
+  return isMirrorPath(path) && path.split("/", 1)[0].toLowerCase() !== MIRROR_CONFLICT_DIR;
+}
+
 /** 返回有变化的路径，按 path 排序；没有变化的路径不出现。 */
 export function reconcile(baseline: SideState, brain: SideState, hand: SideState): ReconcileAction[] {
-  void baseline; void brain; void hand;
-  throw new NotImplementedError("reconcile");
+  const actions: ReconcileAction[] = [];
+  for (const path of [...new Set([...baseline.keys(), ...brain.keys(), ...hand.keys()])].sort()) {
+    if (!inMirrorScope(path)) continue;
+    const base = baseline.get(path) ?? absent;
+    const b = brain.get(path), h = hand.get(path);
+    if (!b || !h) {
+      if (base.type !== "absent" || (b && b.type !== "absent") || (h && h.type !== "absent")) {
+        actions.push({ kind: "not_written_back", path, reason: "unobserved", ...(b && { brain: b }) });
+      }
+      continue;
+    }
+    // 二进制是 hand 的基线状态，在 brain 对应的是没有副本。
+    const bChanged = !sameEntryState(b, base.type === "binary" ? absent : base);
+    const hChanged = !sameEntryState(h, base);
+    if (!bChanged && !hChanged) continue;
+    if (bChanged && hChanged && sameEntryState(b, h) && b.type !== "binary") {
+      actions.push({ kind: "advance", path, next: h });
+    } else if (bChanged && h.type === "binary") {
+      actions.push({ kind: "conflict", path, base, brain: b, hand: h });
+    } else if (bChanged && b.type === "binary") {
+      actions.push({ kind: "not_written_back", path, reason: "binary_on_brain", brain: b });
+    } else if (bChanged && (b.type === "symlink" || base.type === "symlink")) {
+      actions.push({ kind: "not_written_back", path, reason: "symlink", brain: b });
+    } else if (bChanged && hChanged) {
+      actions.push({ kind: "conflict", path, base, brain: b, hand: h });
+    } else if (hChanged) {
+      // hand 的二进制只记基线；删除一个没有副本的二进制也无需实际改文件。
+      if (b.type === "absent" && h.type === "absent") actions.push({ kind: "advance", path, next: h });
+      else actions.push({ kind: "pull", path, base: b, next: h });
+    } else if (b.type !== "absent" || base.type === "text") {
+      actions.push({ kind: "push", path, base: h, next: b });
+    }
+  }
+  return actions;
 }
