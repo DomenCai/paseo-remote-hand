@@ -13,6 +13,20 @@ export async function fetchPage(agent: PaseoAgentHandle, options: Parameters<Pas
   return page;
 }
 
+/** 查已落盘的用户消息；没有证据与找到无 turnId 的消息是不同结果。 */
+export async function findPrompt(agent: PaseoAgentHandle, clientMessageId: string, signal: AbortSignal, cursor?: RemoteAgentCursor) {
+  for (;;) {
+    signal.throwIfAborted();
+    const page = await fetchPage(agent, { direction: "after", cursor, limit: 100 });
+    signal.throwIfAborted();
+    const row = page.entries.find(({ item }) => item.type === "user_message" && item.clientMessageId === clientMessageId);
+    if (row) return row;
+    if (page.reset && cursor) { cursor = undefined; continue; }
+    if (!page.hasNewer || !page.endCursor || (cursor && page.endCursor.seq <= cursor.seq)) return;
+    cursor = page.endCursor;
+  }
+}
+
 function project(page: Page, prefix: z.infer<typeof promptPrefixSchema> | undefined): RemoteAgentEvent[] {
   return page.entries.map(({ item, timestamp, seqStart, seqEnd }) => ({
     type: "timeline", timestamp, revision: seqEnd,

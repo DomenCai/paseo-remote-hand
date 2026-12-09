@@ -477,7 +477,7 @@ test("建镜像 agent 前核对代次，旧租约不会触及 workspace", { time
   assert.deepEqual(ownerOf([...ctx.fake.records.values()][0]).mirror, { mirrorId: create.mirror.mirrorId });
 });
 
-test("追加绑定到指定轮次：brain 已结束但 hand 未收到结束时，不会开启未拉取的新轮", { timeout: 10_000 }, async (t) => {
+test("镜像追加使用 steer，跨过轮界时按实际受理的轮次记录",  { timeout: 10_000 }, async (t) => {
   const intents: unknown[] = [];
   const ctx = await setup(t, {
     mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"], brainBarrier: mirrorBrain(() => ctx.dir),
@@ -491,19 +491,12 @@ test("追加绑定到指定轮次：brain 已结束但 hand 未收到结束时�
   await eventually(() => ctx.get("session.turn", ({ state }) => state === "started"), "turn started");
   const params = { agentId: record.handle.id, clientMessageId: "outside", text: "must not send" };
   await assert.rejects(ctx.pair.hand.request("agent.prompt", params), /does not match the session mode/);
-  const activeAppend = await ctx.prompt("m2", "still running");
-  assert.equal(activeAppend.type, "failed");
-  assert.match(activeAppend.error.message, /cannot safely append/);
-  const lease = { ...(ownerOf(record).mirror as { mirrorId: string }), generation: 1 };
-  const startWhileActive = await ctx.pair.hand.request("mirror.prompt", { ...params, intent: { type: "start" }, lease });
-  assert.deepEqual(startWhileActive, { type: "rejected", error: { message: "mirror.busy: A mirror turn is already active. Wait for it to finish and sync before sending another prompt." } });
-  record.finish("completed", { silent: true }); // 真实状态已空闲，hand 还认为 turn-1 活跃。
-  const staleAppend = await ctx.prompt("m3", "too late");
-  assert.equal(staleAppend.type, "failed");
-  assert.match(staleAppend.error.message, /target turn is no longer active/);
+  assert.deepEqual(await ctx.prompt("m2", "still running"), { type: "turn", turnId: "turn-1" });
+  await record.finish("completed", { silent: true }); // 宿主已空闲，hand 还没收到终态。
+  assert.deepEqual(await ctx.prompt("m3", "arrived across the boundary"), { type: "turn", turnId: "turn-2" });
   assert.deepEqual(intents, [{ type: "start" }, { type: "append", turnId: "turn-1" }, { type: "append", turnId: "turn-1" }]);
-  assert.equal(record.snapshot().activeTurn, null);
-  assert.equal((await record.handle.timeline.refetch({ direction: "tail", limit: 10 })).entries.length, 1);
+  assert.equal(record.snapshot().activeTurn?.turnId, "turn-2");
+  assert.equal((await record.handle.timeline.refetch({ direction: "tail", limit: 10 })).entries.length, 3);
 });
 
 test("ready 没有轮次终态证据时不启动写回，也不报告已完成", { timeout: 10_000 }, async (t) => {

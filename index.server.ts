@@ -1,11 +1,14 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { access, brains, devices, direct, easyTier, endpoint, handProviderId } from "./shared/settings.ts";
+import { access, brains, devices, direct, easyTier, endpoint, handProviderId, mirrorProviderId, writebacks } from "./shared/settings.ts";
+import { ANNOUNCED_CAPABILITIES } from "./shared/capabilities.ts";
 import { BrainService } from "./server/brain.ts";
 import { createBrainAgentService } from "./server/brain/index.ts";
 import { resolvePaseoHome } from "./server/daemon-location.mjs";
 import { easyTierSnapshots, importEasyTier } from "./server/direct/easytier-binary.ts";
 import { HandService } from "./server/hand.ts";
 import { createLocalDaemon } from "./server/local-daemon.ts";
+import { createBrainSyncBarrier } from "./server/mirror/brain-barrier.ts";
+import { createHandMirrorSessions } from "./server/mirror/session.ts";
 import { createHandProvider } from "./server/provider/index.ts";
 import { Snapshots } from "./server/snapshots.ts";
 import { pluginStateDir, StateStore } from "./server/state.ts";
@@ -14,7 +17,9 @@ export default function contribute(server: PluginServerContext) {
   const paseoHome = resolvePaseoHome();
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
-  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent });
+  const mirrorEnabled = ANNOUNCED_CAPABILITIES.includes("mirror-v1");
+  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent,
+    barrier: mirrorEnabled ? createBrainSyncBarrier(paseoHome) : undefined });
   const accessPolicy = {
     get providers() { return state.current.access.providers; },
     get allowDeviceModes() { return state.current.access.allowDeviceModes; },
@@ -25,15 +30,29 @@ export default function contribute(server: PluginServerContext) {
   }, agents.activeSessions, agents.revokeDevice);
   const unsubscribeSessions = agents.onActiveSessionsChange(() => brain.snapshots.changed());
   const hand = new HandService(state);
+  const mirrors = createHandMirrorSessions(state.dir, {
+    read(brainId) {
+      const record = state.current.brains[brainId];
+      return record && { allowMirror: record.allowMirror === true && !record.revoked, projects: record.projects.map(({ root }) => root) };
+    },
+    authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
+  });
   const provider = createHandProvider({
     listBrains: () => hand.brains().map(({ brainId, allowedModels }) => ({ id: brainId, allowedModels, port: hand.port(brainId) })),
     subscribe: (listener) => hand.snapshots.subscribe(listener),
     readPolicy: async (brainId) => hand.readPolicy(brainId),
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
-  });
+  }, { mirrors: mirrorEnabled ? mirrors : undefined });
   const unregisterHook = agents.registerHook(server);
   // 每个 brain 一个 provider，名称即 brain 名称。provider 列表只在启动时读取，增删和改名 brain 后重载插件。
-  for (const { brainId, name } of hand.brains()) server.registerProvider(provider.registration(brainId, name));
+  const mirrorProviders = new Set<string>();
+  for (const { brainId, name, allowMirror } of hand.brains()) {
+    server.registerProvider(provider.registration(brainId, name));
+    if (mirrorEnabled && allowMirror) {
+      server.registerProvider(provider.registration(brainId, `${name} · 镜像`, "mirror"));
+      mirrorProviders.add(brainId);
+    }
+  }
   let stopping = false;
   function reloadAfterReply() {
     setImmediate(() => void local.reloadSelf().catch(() => {
@@ -51,7 +70,9 @@ export default function contribute(server: PluginServerContext) {
       visibleModels.set(brainId, current);
       refresh = refresh.then(async () => {
         if (stopping || visibleModels.get(brainId) !== current) return;
-        await (await local.api()).providers.refresh({ providers: [handProviderId(brainId)] });
+        const providers = [handProviderId(brainId)];
+        if (mirrorProviders.has(brainId)) providers.push(mirrorProviderId(brainId));
+        await (await local.api()).providers.refresh({ providers });
       }).catch(() => { if (!stopping) console.error("Could not refresh a Remote Hand provider catalog."); });
     }
   });
@@ -97,8 +118,7 @@ export default function contribute(server: PluginServerContext) {
     return null;
   });
   server.handle(brains.setMirror, ({ brainId, allowMirror, mirrorDefaultStart }) => {
-    // L4 注册 -mirror provider 后，allowMirror 变化时在这里 reloadAfterReply()。
-    hand.setMirror(brainId, allowMirror, mirrorDefaultStart);
+    if (hand.setMirror(brainId, allowMirror, mirrorDefaultStart)) reloadAfterReply();
     return null;
   });
   server.handle(brains.setRelay, ({ brainId, relay }) => { hand.setRelay(brainId, relay); return null; });
@@ -106,6 +126,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(brains.retryDirect, ({ brainId }) => { hand.retryDirect(brainId); return null; });
   server.handle(brains.revokeProject, ({ brainId, root }) => { hand.revokeProject(brainId, root); return null; });
   server.handle(brains.watch, (_, context) => hand.snapshots.watch(context));
+  server.handle(writebacks.list, ({ agentId, cursor }) => mirrors.list(agentId, cursor));
 
   brain.start();
   hand.start();

@@ -103,7 +103,7 @@ const promptAccepted = z.discriminatedUnion("type", [
 ]);
 const mirrorPromptIntent = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("start") }), // hand 已完成本轮拉取
-  z.strictObject({ type: z.literal("append"), turnId: id }), // 绝不能转成新一轮
+  z.strictObject({ type: z.literal("append"), turnId: id }), // turnId 是 hand 看到的轮次；以宿主实际受理的轮次为准
 ]);
 export type MirrorPromptIntent = z.infer<typeof mirrorPromptIntent>;
 const promptRejection = z.strictObject({ message: z.string().max(500) });

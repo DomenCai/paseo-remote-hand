@@ -41,7 +41,8 @@ export interface HandSyncBarrier {
   beforeCreate(context: HandSessionContext): Promise<MirrorCreate | undefined>;
   /**
    * mirror.prompt 之前，含第一轮（firstTurn 为 true，此时刚做完首次同步）。
-   * start 需拿锁/续用并拉取，返回本轮租约；append 只针对指定 turnId，沿用租约，不能改成 start。
+   * start 拿锁/续用并按需拉取；append 沿用租约，turnId 只是 hand 当时观察到的活跃轮次。
+   * hand 等已经在做的轮末写回，不等模型轮次结束；宿主按实际受理时刻 steer 或开新轮。
    * 返回前按 clientMessageId 持久化待确认提示。prependText 可附上上一轮冲突说明。
    * 未准备好则抛错或返回 undefined，不能留下待确认意图。
    */

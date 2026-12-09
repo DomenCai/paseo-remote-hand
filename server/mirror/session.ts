@@ -1,0 +1,620 @@
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { realpath, rm } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { z } from "zod";
+import { peerSupports } from "../../shared/capabilities.ts";
+import {
+  ApplyOpSchema, EntryStateSchema, MIRROR_LIMITS, MirrorBatchSchema, MirrorLeaseSchema, TurnWritebackSchema,
+  mirrorJsonBytes, mirrorStreams, sameEntryState, type ApplyOp, type ApplyResult, type EntryState, type MirrorBatch,
+  type MirrorLease, type SyncReport, type TurnWriteback,
+} from "../../shared/mirror.ts";
+import { remoteAgentEvents, type RemoteAgentPort, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
+import { remoteRequest } from "../remote-agent-stream.ts";
+import type { HandSessionContext, HandSyncBarrier, MirrorPromptReceipt } from "./barrier.ts";
+import { openBaselineStore, readMirrorJson, writeMirrorJson } from "./baseline.ts";
+import { boundedSyncReport, mirrorError, mirrorErrorOf } from "./errors.ts";
+import { observedSide, reconcile } from "./reconcile.ts";
+import { applyToHand, checkIgnored, confirmHandAbsent, gitState, inspectLeaf, isGitWorktree, mirrorLeaf, readHandBlob, selectFiles, statIfPresent, statKey } from "./source.ts";
+import { applyOnBrain, downloadFromBrain, fetchBrainManifest, sendMetadata, uploadBlobs } from "./transfer.ts";
+
+type Context = HandSessionContext & { agentId?: string };
+type ReceiptContext = Parameters<HandSyncBarrier["afterPrompt"]>[0];
+type SyncInput = z.output<typeof mirrorStreams["mirror.sync"]["input"]>;
+const id = z.string().min(1);
+const writerSchema = z.strictObject({ sessionId: id, agentId: id.optional() });
+const endingSchema = remoteAgentEvents.refine((e) => e.type === "turn" && e.state !== "started").transform((e) => e as RemoteTurnEnd);
+const receiptError = z.strictObject({ message: z.string().max(500) });
+const notSentSchema = z.strictObject({ type: z.literal("not_sent"), error: receiptError });
+const receiptSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("turn"), turnId: id }), z.strictObject({ type: z.literal("completed") }),
+  notSentSchema, z.strictObject({ type: z.literal("rejected"), error: receiptError }),
+]);
+const localOpSchema = z.strictObject({ op: ApplyOpSchema, before: z.string().nullable() });
+const recordSchema = z.strictObject({
+  brainId: id, cwd: id, tree: id, project: id, lease: MirrorLeaseSchema, writer: writerSchema.optional(),
+  // 只有 open 应答和新建基线都已落实才设置 opened。未知时可以按原代次重复 open。
+  opened: z.boolean(), dirty: z.boolean(), release: z.boolean(), released: z.boolean().default(false),
+  upload: z.strictObject({ batch: MirrorBatchSchema, next: z.array(EntryStateSchema) }).optional(),
+  local: z.array(localOpSchema).min(1).max(MIRROR_LIMITS.applyOps).optional(),
+});
+const logSchema = z.strictObject({
+  mirrors: z.array(recordSchema),
+  prompts: z.array(z.strictObject({
+    sessionId: id, agentId: id, clientMessageId: id, lease: MirrorLeaseSchema,
+    intent: z.discriminatedUnion("type", [z.strictObject({ type: z.literal("start") }), z.strictObject({ type: z.literal("append"), turnId: id })]),
+    receipt: receiptSchema.optional(),
+  })),
+  turns: z.array(z.strictObject({
+    agentId: id, lease: MirrorLeaseSchema, report: TurnWritebackSchema,
+    // 宿主终态与向 hand 交付的终态分开；写回报告与最终事件在同一次原子更新中提交。
+    ending: endingSchema.optional(), delivered: endingSchema.optional(),
+  })),
+});
+type Log = z.output<typeof logSchema>;
+type MirrorRecord = z.output<typeof recordSchema>;
+const empty = (status: SyncReport["status"] = "written_back"): SyncReport => ({ status, conflicts: [], notWrittenBack: [] });
+const leaseMatches = (a: MirrorLease, b: MirrorLease) => a.mirrorId === b.mirrorId && a.generation === b.generation;
+const absent = { type: "absent" } as const;
+const requestOptions = { timeoutMs: MIRROR_LIMITS.requestTimeoutMs };
+const wrapMessage = "The model has finished. Do not rerun it; resolve the mirror writeback first.";
+
+function failure(error: NonNullable<SyncReport["error"]>): SyncReport {
+  return { ...empty("failed"), error, message: error.detail };
+}
+
+function writeback(agentId: string, turnId: string, modelState: TurnWriteback["modelState"], report: SyncReport, at = new Date().toISOString()): TurnWriteback {
+  return {
+    ...report, agentId, turnId, modelState, at,
+    conflicts: report.conflicts.slice(0, MIRROR_LIMITS.reportPaths),
+    conflictCount: report.conflictCount ?? report.conflicts.length,
+    notWrittenBack: report.notWrittenBack.slice(0, MIRROR_LIMITS.reportPaths),
+    notWrittenBackCount: report.notWrittenBackCount ?? report.notWrittenBack.length,
+  };
+}
+
+function statusText(report: SyncReport) {
+  const paths = report.conflicts.slice(0, 8).map((p) => JSON.stringify(p)).join(", ");
+  return [wrapMessage, report.message, paths && `Conflicts: ${paths}. Compare the hand version with hand_read.`,
+    report.notWrittenBack.length && "Some paths were not written back."].filter(Boolean).join(" ").slice(0, 1900);
+}
+
+const locks = new Map<string, Promise<unknown>>();
+function serial<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const run = (locks.get(key) ?? Promise.resolve()).then(work, work);
+  locks.set(key, run);
+  const clear = () => { if (locks.get(key) === run) locks.delete(key); };
+  void run.then(clear, clear);
+  return run;
+}
+
+function resultOf(log: Log, sessionId: string, turnId: string) {
+  return log.turns.find(({ report }) => report.agentId === sessionId && report.turnId === turnId);
+}
+
+export function createHandMirrorSessions(dir: string, access: {
+  read(brainId: string): { allowMirror: boolean; projects: readonly string[] } | undefined;
+  authorizeProject(brainId: string, cwd: string): Promise<void>;
+}) {
+  const file = path.join(dir, "mirrors.json");
+  const notSentFile = ({ brainId, sessionId, agentId, clientMessageId, mirror }: Omit<ReceiptContext, "receipt">) => {
+    const key = createHash("sha256").update(JSON.stringify([brainId, sessionId, agentId, clientMessageId, mirror.mirrorId])).digest("hex");
+    return path.join(dir, "mirror-not-sent", `${key}.json`);
+  };
+  const baselines = openBaselineStore(dir);
+  const readLog = async (): Promise<Log> => await readMirrorJson(file, logSchema) ?? { mirrors: [], prompts: [], turns: [] };
+  const update = <T>(change: (log: Log) => T) => serial(file, async () => {
+    const log = await readLog();
+    const value = change(log);
+    await writeMirrorJson(file, log);
+    return value;
+  });
+  const treeSerial = <T>(tree: string, task: () => Promise<T>) => serial(`${file}\0${tree}`, task);
+  const unauthorized = () => mirrorError("not_authorized", "Mirror access is disabled or this hand workspace is no longer authorized.");
+  const allowed = (brainId: string, cwd: string) => {
+    const policy = access.read(brainId);
+    return policy?.allowMirror && policy.projects.includes(cwd);
+  };
+  const active = new Set<{ brainId: string; cwd: string; stop: AbortController }>();
+  const creating = new Set<string>();
+  const reservation = ({ brainId, cwd, sessionId }: Pick<Context, "brainId" | "sessionId" | "cwd">) => JSON.stringify([brainId, cwd, sessionId]);
+
+  async function authorized<T>(context: Context, task: (context: Context) => Promise<T>) {
+    if (!allowed(context.brainId, context.cwd)) throw unauthorized();
+    const operation = { brainId: context.brainId, cwd: context.cwd, stop: new AbortController() };
+    active.add(operation);
+    const signal = AbortSignal.any([operation.stop.signal, context.signal, context.port.signal]);
+    try { signal.throwIfAborted(); return await task({ ...context, signal }); }
+    finally { active.delete(operation); }
+  }
+
+  function find(log: Log, context: Context, mirrorId: string) {
+    const record = log.mirrors.find((r) => r.lease.mirrorId === mirrorId && r.brainId === context.brainId && r.cwd === context.cwd);
+    if (!record) throw mirrorError("not_found", "Mirror session is not registered on the hand.");
+    return record;
+  }
+
+  function current(log: Log, context: Context, lease: MirrorLease) {
+    const record = find(log, context, lease.mirrorId);
+    if (!leaseMatches(record.lease, lease) || record.writer?.sessionId !== context.sessionId ||
+        (record.writer.agentId && record.writer.agentId !== context.agentId)) {
+      throw mirrorError("stale_generation", "The mirror write lease or session is no longer current.");
+    }
+    return record;
+  }
+
+  function releaseWriter(log: Log, record: MirrorRecord) {
+    const session = record.writer?.sessionId;
+    if (!session || record.dirty || record.upload || record.local ||
+        log.prompts.some((p) => p.sessionId === session && leaseMatches(p.lease, record.lease) && !p.receipt) ||
+        log.turns.some((t) => t.report.agentId === session && leaseMatches(t.lease, record.lease) && !t.delivered)) return;
+    delete record.writer;
+  }
+
+  async function take(context: Context, tree: string, mirrorId?: string) {
+    return update((log) => {
+      context.signal.throwIfAborted();
+      if (!allowed(context.brainId, context.cwd)) throw unauthorized();
+      const busy = log.mirrors.find((r) => r.tree === tree && r.writer);
+      let record = mirrorId ? find(log, context, mirrorId) : log.mirrors.find((r) => r.brainId === context.brainId && r.cwd === context.cwd && r.tree === tree);
+      if (busy && (busy !== record || busy.writer?.sessionId !== context.sessionId)) {
+        throw mirrorError("busy", "This worktree already has a mirror writer or pending writeback.");
+      }
+      if (record && record.tree !== tree) throw mirrorError("invalid", "The hand worktree binding changed.");
+      if (!record) {
+        record = { brainId: context.brainId, cwd: context.cwd, tree, project: (path.basename(tree) || "workspace").slice(0, 255),
+          lease: { mirrorId: randomUUID(), generation: 0 }, opened: false, dirty: false, release: false, released: false };
+        log.mirrors.push(record);
+      }
+      if (!record.writer) {
+        record.lease.generation++;
+        record.opened = false;
+        record.writer = { sessionId: context.sessionId, agentId: context.agentId };
+      } else if (context.agentId) {
+        if (record.writer.agentId && record.writer.agentId !== context.agentId) throw mirrorError("invalid", "Mirror agent binding changed.");
+        record.writer.agentId = context.agentId;
+      }
+      // 重新授权后只启用当前代次；迟到的清理仍携带它收到的旧代次。
+      record.release = false;
+      record.released = false;
+      return record;
+    });
+  }
+
+  async function open(context: Context, record: MirrorRecord) {
+    const { lease, project } = record;
+    if (record.opened) return;
+    const old = await baselines.load(lease.mirrorId);
+    const { created } = await remoteRequest(context.port, "mirror.open", { ...lease, project }, context.signal, requestOptions);
+    // open 可能已成功但回执丢失。撤销清理后已先移除基线；重复 open 不复用已清理的基线。
+    if (!old || created) await baselines.save({ identity: { mirrorId: lease.mirrorId }, brainId: record.brainId,
+      root: context.cwd, git: await gitState(context.cwd, context.signal), entries: new Map() });
+    await update((log) => { current(log, context, lease).opened = true; });
+  }
+
+  async function uploadReceipt(context: Context, lease: MirrorLease, upload: NonNullable<MirrorRecord["upload"]>) {
+    const { batch, next } = upload;
+    // 日志正常不会在有未确认批次时换代。若恢复时已经换代，只查旧回执，不重交旧意图。
+    const old = !leaseMatches(lease, batch) && await remoteRequest(context.port, "mirror.batch",
+      { mirrorId: batch.mirrorId, batchId: batch.batchId }, context.signal, requestOptions);
+    if (old && old.state !== "done") {
+      if (old.state === "in_progress") throw mirrorError("busy", "An older mirror batch is still running.");
+      await update((log) => { delete current(log, context, lease).upload; });
+      return [];
+    }
+    const receipt = old ? old.result : await applyOnBrain(context.port, batch, context.signal);
+    if (receipt.batchId !== batch.batchId || receipt.results.length !== batch.ops.length || next.length !== batch.ops.length)
+      throw mirrorError("invalid", "Mirror batch receipt does not match its journal.");
+    const results = receipt.results.map((status, i) => ({ path: batch.ops[i].path, status }));
+    await baselines.advance(lease.mirrorId, results.flatMap(({ path, status }, i) => status === "applied" ? [{ path, state: next[i] }] : []));
+    await update((log) => { delete current(log, context, lease).upload; });
+    return results;
+  }
+
+  const branchChanged = (base: Awaited<ReturnType<typeof gitState>>, now: typeof base) =>
+    base.branch !== now.branch || (base.branch === null && base.head !== now.head);
+  const drift = () => mirrorError("branch_drift", "The hand switched branches while brain changes were pending. Return to the original branch before writeback.");
+
+  async function localReceipt(context: Context, lease: MirrorLease, ops: NonNullable<MirrorRecord["local"]>): Promise<ApplyResult[]> {
+    const { cwd, port, signal } = context;
+    const baseline = await baselines.load(lease.mirrorId);
+    if (!baseline || branchChanged(baseline.git, await gitState(cwd, signal))) throw drift();
+    const results = new Map<string, ApplyResult>();
+    const pending: { op: ApplyOp; before: string | null; leaf: string }[] = [];
+    for (const { op, before } of ops) {
+      signal.throwIfAborted();
+      const leaf = await mirrorLeaf(cwd, op.path);
+      const info = await statIfPresent(leaf);
+      const actual = await inspectLeaf(cwd, leaf, info, signal);
+      if (typeof actual !== "string" && sameEntryState(actual, op.next)) {
+        // 中断恰在本地原子改名之后；只补确认，不反复发布。
+        results.set(op.path, { path: op.path, status: "applied" });
+      } else if (typeof actual !== "string" && sameEntryState(actual, op.expect) && (info ? statKey(info) : null) === before) {
+        pending.push({ op, before, leaf });
+      } else results.set(op.path, { path: op.path, status: "conflict" });
+    }
+    const staged = await downloadFromBrain(port, lease, pending.flatMap(({ op }) => op.next.type === "text" ? [{ ...op.next, path: op.path }] : []),
+      path.join(dir, "mirror-stage"), signal);
+    try {
+      if (branchChanged(baseline.git, await gitState(cwd, signal))) throw drift();
+      const safe: Parameters<typeof applyToHand>[1][number][] = [];
+      for (const { op, before, leaf } of pending) {
+        const info = await statIfPresent(leaf);
+        if ((info ? statKey(info) : null) === before) safe.push({ ...op, staged: staged.get(op.path) });
+        else results.set(op.path, { path: op.path, status: "conflict" });
+      }
+      if (safe.length) for (const result of await applyToHand(cwd, safe, signal)) results.set(result.path, result);
+    } finally {
+      const first = staged.values().next().value;
+      if (first) await rm(path.dirname(first), { recursive: true, force: true });
+    }
+    await baselines.advance(lease.mirrorId, ops.flatMap(({ op }) => results.get(op.path)?.status === "applied" ? [{ path: op.path, state: op.next }] : []));
+    await update((log) => { delete current(log, context, lease).local; });
+    return ops.map(({ op }) => results.get(op.path)!);
+  }
+
+  function account(report: SyncReport, result: ApplyResult) {
+    if (result.status === "conflict") report.conflicts.push(result.path);
+    else if (result.status !== "applied") report.notWrittenBack.push({ path: result.path, reason: "unobserved" });
+  }
+
+  /** 调用方持工作树操作权。每次对账前先补上一批的确认，之后才允许推进新基线。 */
+  async function sync(context: Context, lease: MirrorLease, direction: "push" | "pull") {
+    const { cwd, port, signal } = context;
+    const record = current(await readLog(), context, lease);
+    await open(context, record);
+    const report = empty();
+    const seen = new Set<string>();
+    if (record.upload) for (const result of await uploadReceipt(context, lease, record.upload)) {
+      account(report, result);
+      if (result.status !== "applied") seen.add(result.path);
+    }
+    if (record.local) for (const result of await localReceipt(context, lease, record.local)) {
+      account(report, result);
+      if (result.status !== "applied") seen.add(result.path);
+    }
+    const base = await baselines.load(lease.mirrorId);
+    if (!base || base.root !== cwd || base.brainId !== context.brainId) throw mirrorError("invalid", "Mirror baseline binding is unavailable.");
+    const hand = await selectFiles(cwd, { signal, maxTotalBytes: MIRROR_LIMITS.defaultTotalBytes });
+    const brain = await fetchBrainManifest(port, lease, signal);
+    const candidates = new Set([...base.entries.keys(), ...hand.entries.map((e) => e.path), ...brain.entries.map((e) => e.path)]);
+    const confirmed = await confirmHandAbsent(hand, candidates, signal);
+    const handSide = observedSide(hand, candidates, (p) => confirmed.has(p));
+    const brainSide = observedSide(brain, candidates, () => true); // 完整 brain 枚举；observedSide 排除跳过项和祖先。
+    const actions = reconcile(base.entries, brainSide, handSide);
+    const brainMayBeDirty = actions.some((a) => a.kind === "push" || a.kind === "conflict" || a.kind === "not_written_back");
+    if (branchChanged(base.git, hand.summary.git) && (brainMayBeDirty || seen.size)) throw drift();
+    if (branchChanged(hand.summary.git, await gitState(cwd, signal))) throw drift();
+    const ignored = await checkIgnored(cwd, actions.flatMap((a) => a.kind === "not_written_back" && a.brain?.type === "text" ? [a.path] : []), signal);
+    let dirty = seen.size > 0;
+    const changes: { path: string; state: EntryState }[] = [];
+    const pulls: { op: ApplyOp; next: EntryState }[] = [];
+    const pushes: ApplyOp[] = [];
+    for (const action of actions) {
+      signal.throwIfAborted();
+      if (seen.has(action.path)) continue;
+      if (action.kind === "advance") changes.push({ path: action.path, state: action.next });
+      else if (action.kind === "conflict") { report.conflicts.push(action.path); dirty = true; }
+      else if (action.kind === "not_written_back") {
+        report.notWrittenBack.push({ path: action.path, reason: ignored.has(action.path) ? "ignored_on_hand" : action.reason });
+        dirty = true;
+      } else if (action.kind === "pull" && direction === "pull") {
+        pulls.push({ op: { path: action.path, expect: action.base, next: action.next.type === "binary" ? absent : action.next }, next: action.next });
+      } else if (action.kind === "push") {
+        if (direction !== "push") { dirty = true; continue; }
+        if (action.next.type !== "text" && action.next.type !== "absent") continue;
+        pushes.push({ path: action.path, expect: action.base, next: action.next });
+      }
+    }
+    if (changes.length) await baselines.advance(lease.mirrorId, changes);
+    for (let i = 0; i < pushes.length; i += MIRROR_LIMITS.applyOps) {
+      const local: NonNullable<MirrorRecord["local"]> = [];
+      for (const op of pushes.slice(i, i + MIRROR_LIMITS.applyOps)) {
+        const info = await statIfPresent(await mirrorLeaf(cwd, op.path));
+        local.push({ op, before: info ? statKey(info) : null });
+      }
+      await update((log) => { current(log, context, lease).local = local; });
+      for (const result of await localReceipt(context, lease, local)) {
+        account(report, result);
+        dirty ||= result.status !== "applied";
+      }
+    }
+    if (direction === "pull") {
+      const blobs = new Map(pulls.flatMap(({ op }) => op.next.type === "text" ? [[op.next.sha256, { path: op.path, ...op.next }] as const] : []));
+      await uploadBlobs(port, lease.mirrorId, [...blobs.values()],
+        (sha, offset, length) => readHandBlob(cwd, blobs.get(sha)!.path, offset, length, signal), signal);
+      let batch: MirrorBatch = { ...lease, batchId: randomUUID(), ops: [] };
+      let next: EntryState[] = [];
+      async function flush() {
+        if (!batch.ops.length) return;
+        const upload = { batch: MirrorBatchSchema.parse(batch), next };
+        await update((log) => { current(log, context, lease).upload = upload; });
+        for (const result of await uploadReceipt(context, lease, upload)) {
+          account(report, result);
+          dirty ||= result.status !== "applied";
+        }
+        batch = { ...lease, batchId: randomUUID(), ops: [] };
+        next = [];
+      }
+      for (const item of pulls) {
+        if (batch.ops.length === MIRROR_LIMITS.applyOps || mirrorJsonBytes({ ...batch, ops: [...batch.ops, item.op] }) > MIRROR_LIMITS.responseBytes) await flush();
+        batch.ops.push(item.op);
+        next.push(item.next);
+      }
+      await flush();
+      await sendMetadata(port, lease, hand.skipped, hand.summary, signal);
+    }
+    if (!dirty) {
+      const fresh = await baselines.load(lease.mirrorId);
+      if (fresh) await baselines.save({ ...fresh, git: hand.summary.git });
+    }
+    await update((log) => { current(log, context, lease).dirty = dirty; });
+    report.status = report.conflicts.length ? "conflict" : report.notWrittenBack.length ? "failed" : "written_back";
+    return { report, summary: hand.summary, dirty };
+  }
+
+  async function abandonCreate(context: Pick<Context, "brainId" | "sessionId" | "cwd">) {
+    creating.delete(reservation(context));
+    const item = (await readLog()).mirrors.find((r) => r.brainId === context.brainId && r.cwd === context.cwd &&
+      r.writer?.sessionId === context.sessionId && !r.writer.agentId);
+    if (!item) return;
+    await treeSerial(item.tree, () => update((log) => {
+      const record = log.mirrors.find((r) => r.lease.mirrorId === item.lease.mirrorId)!;
+      if (record.writer?.sessionId === context.sessionId && !record.writer.agentId) releaseWriter(log, record);
+    }));
+  }
+
+  function noteReceipt(log: Log, context: ReceiptContext) {
+    const prompt = log.prompts.find((p) => p.sessionId === context.sessionId && p.agentId === context.agentId &&
+      p.clientMessageId === context.clientMessageId && p.lease.mirrorId === context.mirror.mirrorId);
+    if (!prompt || prompt.receipt) return;
+    prompt.receipt = context.receipt;
+    const record = log.mirrors.find((r) => r.brainId === context.brainId && leaseMatches(r.lease, prompt.lease));
+    if (context.receipt.type === "turn") {
+      const { turnId } = context.receipt;
+      if (!resultOf(log, context.sessionId, turnId)) log.turns.push({ agentId: context.agentId, lease: prompt.lease,
+        report: writeback(context.sessionId, turnId, "active", empty("pending")) });
+    }
+    if (record?.writer?.sessionId === context.sessionId) releaseWriter(log, record);
+  }
+
+  async function finish(context: Context & { agentId: string }, lease: MirrorLease, ending: RemoteTurnEnd) {
+    const { sessionId, agentId } = context;
+    const saved = await update((log) => {
+      let turn = resultOf(log, sessionId, ending.turnId);
+      if (turn?.delivered) return turn;
+      current(log, context, lease);
+      if (!turn) {
+        turn = { agentId, lease, report: writeback(sessionId, ending.turnId, "ended", empty("pending")) };
+        log.turns.push(turn);
+      }
+      turn.ending ??= ending;
+      turn.report = { ...turn.report, modelState: "ended" };
+      return turn;
+    });
+    if (saved.delivered) return saved.delivered;
+    let report: SyncReport;
+    try { ({ report } = await authorized(context, (live) => sync(live, lease, "push"))); }
+    catch (error) {
+      const known = mirrorErrorOf(error);
+      if (!known || known.code === "busy") throw error; // 断线、I/O 或在途批次：重新订阅后续接。
+      report = failure(known);
+    }
+    if (report.status !== "written_back") report.message = statusText(report);
+    const delivered: RemoteTurnEnd = report.status === "written_back" ? ending : {
+      ...ending, state: "failed", error: { message: report.message!, code: report.error?.code ?? (report.status === "conflict" ? "mirror.conflict" : "mirror.writeback") },
+    };
+    await update((log) => {
+      const record = current(log, context, lease);
+      const turn = resultOf(log, sessionId, ending.turnId)!;
+      turn.report = writeback(sessionId, ending.turnId, "ended", report, turn.report.at);
+      turn.delivered = delivered;
+      if (report.status !== "written_back") record.dirty = true;
+      releaseWriter(log, record);
+    });
+    return delivered;
+  }
+
+  const barrier: HandSyncBarrier = {
+    async beforeCreate(context) {
+      if (!access.read(context.brainId)?.allowMirror) throw unauthorized();
+      if (!await isGitWorktree(context.cwd, context.signal)) throw mirrorError("not_git", "Mirror sessions require a Git worktree. Use the remote provider for this workspace.");
+      const { stdout } = await promisify(execFile)("git", ["rev-parse", "--show-toplevel"], { cwd: context.cwd, signal: context.signal });
+      const tree = await realpath(stdout.replace(/\r?\n$/, ""));
+      context.signal.throwIfAborted();
+      creating.add(reservation(context));
+      try {
+        await access.authorizeProject(context.brainId, context.cwd);
+        return await treeSerial(tree, () => authorized(context, async (live) => {
+          const { lease } = await take(live, tree);
+          const { report, summary, dirty } = await sync(live, lease, "pull");
+          if (report.status !== "written_back" || dirty) throw mirrorError("conflict", "The initial mirror could not be made consistent. Resolve the existing mirror changes first.");
+          return { ...lease, summary };
+        }));
+      } catch (error) {
+        await abandonCreate(context);
+        throw error;
+      }
+    },
+    async beforePrompt(context) {
+      const old = find(await readLog(), context, context.mirror.mirrorId);
+      return treeSerial(old.tree, () => authorized(context, async (live) => {
+        const record = await take(live, old.tree, context.mirror.mirrorId);
+        creating.delete(reservation(context));
+        const { lease } = record;
+        try {
+          const log = await readLog();
+          const prompts = log.prompts.filter((p) => p.sessionId === context.sessionId && leaseMatches(p.lease, lease));
+          if (log.prompts.some((p) => p.sessionId === context.sessionId && p.clientMessageId === context.clientMessageId))
+            throw mirrorError("busy", "This message ID is already recorded. Check its result instead of resending.");
+          if (prompts.some((p) => !p.receipt)) throw mirrorError("busy", "A previous prompt has no confirmed result. Check the timeline before sending again.");
+          const pending = log.turns.filter((t) => t.report.agentId === context.sessionId && leaseMatches(t.lease, lease) && !t.delivered);
+          if (pending.some((t) => t.report.modelState !== "active")) throw mirrorError("busy", "A previous turn is still waiting for confirmed writeback.");
+          const previous = log.turns.filter((t) => t.report.agentId === context.sessionId && t.delivered).at(-1);
+          let prependText = previous && previous.report.status !== "written_back" ? previous.report.message ?? statusText(previous.report) : undefined;
+          // hand 仍看到活跃轮时直接提交；宿主在实际接收时决定归属。轮末同步与此操作串行。
+          if (!context.firstTurn && context.intent.type === "start" && !pending.length) {
+            const { report } = await sync(live, lease, "pull");
+            if (report.status !== "written_back") prependText = statusText(report);
+          }
+          live.signal.throwIfAborted();
+          await update((fresh) => {
+            current(fresh, live, lease);
+            fresh.prompts.push({ sessionId: context.sessionId, agentId: context.agentId, clientMessageId: context.clientMessageId, intent: context.intent, lease });
+          });
+          return { lease, prependText };
+        } catch (error) {
+          await update((log) => releaseWriter(log, current(log, live, lease)));
+          throw error;
+        }
+      }));
+    },
+    async afterPrompt(context) {
+      // 明确未发出的证据独立落盘：若主日志收尾失败后插件重载，恢复仍知道不用查或重发提示。
+      const local = context.receipt.type === "not_sent" ? notSentFile(context) : undefined;
+      if (local) await writeMirrorJson(local, notSentSchema.parse(context.receipt));
+      await update((log) => noteReceipt(log, context));
+      if (local) await rm(local, { force: true });
+    },
+    async beforeTurnEnd(context) {
+      const old = find(await readLog(), context, context.mirror.mirrorId);
+      const known = resultOf(await readLog(), context.sessionId, context.ending.turnId);
+      if (!known && old.writer?.sessionId !== context.sessionId) return;
+      const event = await treeSerial(old.tree, () => finish(context, known?.lease ?? old.lease, context.ending));
+      return event.state === "failed" && event.error ? { error: event.error } : undefined;
+    },
+    async recover(context) {
+      const old = find(await readLog(), context, context.mirror.mirrorId);
+      return treeSerial(old.tree, async () => {
+        const log = await readLog();
+        const owned = find(log, context, context.mirror.mirrorId);
+        if (owned.writer?.sessionId === context.sessionId && allowed(context.brainId, context.cwd)) {
+          if (owned.upload || owned.local) await authorized(context, async (live) => {
+            const { lease, upload, local } = owned;
+            if (upload) await uploadReceipt(live, lease, upload);
+            if (local) await localReceipt(live, lease, local);
+          }).catch((error: unknown) => { if (!mirrorErrorOf(error)) throw error; });
+          const statuses = new Map<string, { state: "active" | "ended"; outcome?: "completed" | "failed" | "canceled" }>();
+          for (const p of log.prompts.filter((p) => p.sessionId === context.sessionId && p.agentId === context.agentId && leaseMatches(p.lease, owned.lease))) {
+            const turn = p.receipt?.type === "turn" ? resultOf(log, context.sessionId, p.receipt.turnId) : undefined;
+            if ((p.receipt && !turn) || turn?.ending || (turn && statuses.has(turn.report.turnId))) continue;
+            const key = { ...context, clientMessageId: p.clientMessageId };
+            const local = !p.receipt && await readMirrorJson(notSentFile(key), notSentSchema);
+            if (local) {
+              await update((fresh) => noteReceipt(fresh, { ...key, receipt: local }));
+              await rm(notSentFile(key), { force: true });
+              continue;
+            }
+            const status = await remoteRequest(context.port, "mirror.turn-status", { agentId: context.agentId, clientMessageId: p.clientMessageId }, context.signal, requestOptions);
+            if (status.state === "unobserved") continue;
+            const receipt: MirrorPromptReceipt = status.state === "rejected" ? { type: "rejected", error: status.error }
+              : status.state === "no_turn" ? { type: "completed" } : { type: "turn", turnId: status.turnId };
+            await update((fresh) => noteReceipt(fresh, { ...context, clientMessageId: p.clientMessageId, receipt }));
+            if (status.state === "active" || status.state === "ended") statuses.set(status.turnId, status);
+          }
+          await update((fresh) => {
+            for (const turn of fresh.turns) {
+              if (turn.report.agentId !== context.sessionId || !leaseMatches(turn.lease, owned.lease) || turn.ending) continue;
+              const status = statuses.get(turn.report.turnId);
+              if (status?.outcome) turn.ending = { type: "turn", turnId: turn.report.turnId, state: status.outcome };
+              turn.report.modelState = status?.outcome ? "ended" :
+                status?.state === "active" || (!status && context.activeTurnId === turn.report.turnId) ? "active" : "unknown";
+            }
+            releaseWriter(fresh, find(fresh, context, context.mirror.mirrorId));
+          });
+        }
+        const turns = (await readLog()).turns.filter((t) => t.report.agentId === context.sessionId && t.agentId === context.agentId && t.lease.mirrorId === context.mirror.mirrorId);
+        const completed: RemoteTurnEnd[] = [];
+        for (const turn of turns) {
+          if (turn.delivered) completed.push(turn.delivered);
+          else if (turn.ending) completed.push(await finish(context, turn.lease, turn.ending));
+        }
+        return completed;
+      });
+    },
+  };
+
+  return {
+    barrier, abandonCreate,
+    async promptReceipt(context: Omit<ReceiptContext, "receipt">): Promise<MirrorPromptReceipt | undefined> {
+      return (await readLog()).prompts.find((p) => p.sessionId === context.sessionId && p.agentId === context.agentId &&
+        p.clientMessageId === context.clientMessageId && p.lease.mirrorId === context.mirror.mirrorId)?.receipt;
+    },
+    async needsRecovery(context: Pick<Context, "sessionId" | "agentId">, activeTurnId: string | undefined) {
+      const log = await readLog();
+      return log.prompts.some((p) => p.sessionId === context.sessionId && p.agentId === context.agentId && !p.receipt) ||
+        log.turns.some((t) => t.report.agentId === context.sessionId && t.agentId === context.agentId && !t.delivered && t.report.turnId !== activeTurnId);
+    },
+    async syncCommand(context: HandSessionContext & { agentId: string }, input: SyncInput): Promise<SyncReport> {
+      const lease = { mirrorId: input.mirrorId, generation: input.generation };
+      try {
+        if (input.agentId !== context.agentId || (input.direction === "push") !== (input.reason === "before_command"))
+          throw mirrorError("invalid", "Invalid mirror sync request.");
+        const record = current(await readLog(), context, lease);
+        const { report, dirty } = await treeSerial(record.tree, () => authorized(context, (live) => sync(live, lease, input.direction)));
+        return boundedSyncReport(input.direction === "push" && dirty && report.status === "written_back"
+          ? { ...report, status: "failed", message: "Brain changes remain pending." } : report);
+      } catch (error) {
+        const known = mirrorErrorOf(error);
+        if (known) return failure(known);
+        throw error;
+      }
+    },
+    allowed,
+    /** 先记录清理原代次。无授权时取消同步，但不删除未写回或仍活跃的镜像。 */
+    async reconcile(ports: ReadonlyMap<string, RemoteAgentPort>, lifetime: AbortSignal) {
+      lifetime.throwIfAborted();
+      for (const operation of active) if (!allowed(operation.brainId, operation.cwd)) operation.stop.abort(unauthorized());
+      for (const old of (await readLog()).mirrors) {
+        lifetime.throwIfAborted();
+        if (old.released) continue;
+        const port = ports.get(old.brainId);
+        if (allowed(old.brainId, old.cwd)) {
+          // 重载或取消后，尚未关联 agent 的初始写者不可能已有模型改动。续接原批次再释放，不耗着锁。
+          const { writer } = old;
+          if (writer && !writer.agentId && port && !port.signal.aborted && peerSupports(port, "mirror-v1")) {
+            const signal = AbortSignal.any([port.signal, lifetime]);
+            const context = { brainId: old.brainId, cwd: old.cwd, sessionId: writer.sessionId, env: {}, port, signal };
+            if (!creating.has(reservation(context))) await treeSerial(old.tree, async () => {
+              const found = (await readLog()).mirrors.find((r) => leaseMatches(r.lease, old.lease));
+              if (!found || found.writer?.sessionId !== writer.sessionId || found.writer.agentId || creating.has(reservation(context))) return;
+              if (found.upload) await authorized(context, (live) => uploadReceipt(live, old.lease, found.upload!));
+              await update((log) => releaseWriter(log, current(log, context, old.lease)));
+            });
+          }
+          continue;
+        }
+        await treeSerial(old.tree, async () => {
+          const row = await update((log) => {
+            const record = log.mirrors.find((r) => leaseMatches(r.lease, old.lease));
+            if (!record || record.released || allowed(record.brainId, record.cwd)) return;
+            record.release = true;
+            releaseWriter(log, record);
+            return record;
+          });
+          if (!row || row.writer || !port || !peerSupports(port, "mirror-v1") || port.signal.aborted) return;
+          // 清理回执丢失时，后续 open 必须重建基线，而不是信任已删除镜像的旧版本。
+          lifetime.throwIfAborted();
+          await baselines.remove(row.lease.mirrorId);
+          try { await remoteRequest(port, "mirror.release", row.lease, AbortSignal.any([port.signal, lifetime]), requestOptions); }
+          catch (error) { if (mirrorErrorOf(error)?.code !== "stale_generation") return; }
+          await update((log) => {
+            const record = log.mirrors.find((r) => leaseMatches(r.lease, row.lease));
+            if (record) { record.release = false; record.released = true; record.opened = false; }
+          });
+        });
+      }
+    },
+    async list(agentId: string, cursor?: string) {
+      const all = (await readLog()).turns.filter((t) => t.report.agentId === agentId);
+      const offset = cursor === undefined ? all.length : all.findIndex((t) => t.report.turnId === cursor);
+      if (offset < 0) return { turns: [] };
+      const turns = all.slice(Math.max(0, offset - 50), offset).reverse().map(({ report: { agentId, turnId, at, modelState, status, message } }) =>
+        ({ agentId, turnId, at, modelState, status, message }));
+      return { turns, ...(offset > 50 && { nextCursor: turns.at(-1)?.turnId }) };
+    },
+  };
+}
+
+export type HandMirrorSessions = ReturnType<typeof createHandMirrorSessions>;

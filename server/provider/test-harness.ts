@@ -55,13 +55,14 @@ export function loopback(capabilities: { hand?: readonly string[]; brain?: reado
 type State = NonNullable<Awaited<ReturnType<PaseoAgentHandle["refresh"]>>>["agent"];
 type Item = Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>["entries"][number]["item"];
 type OpenHook = (payload: PluginHookPayload<"agent.open.before">) => Promise<PluginSessionOpenRequest | undefined>;
-type AgentHook = (payload: { agent: { id: string; metadata?: unknown } }) => Promise<void>;
+type AgentHook = (payload: { agent: { id: string; metadata?: unknown }; turnId?: string; outcome?: { kind: string } }) => Promise<void>;
 
 type CatalogEntry = Awaited<ReturnType<PaseoApi["providers"]["snapshot"]>>["entries"][number];
 
 export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Record<string, string> = {}) {
   const hooks = new Map<string, OpenHook | AgentHook>();
-  const agentHook = (name: string, agent: { id: string; metadata?: unknown }) => (hooks.get(name) as AgentHook | undefined)?.({ agent });
+  const agentHook = (name: string, agent: { id: string; metadata?: unknown }, turnId?: string, outcome?: { kind: string }) =>
+    (hooks.get(name) as AgentHook | undefined)?.({ agent, turnId, outcome });
   const records = new Map<string, ReturnType<typeof record>>();
   // 新建的 agent 是否一开始就返回过期快照（agent 在第一次发送提示时才创建，来不及在创建后再打开）。
   let staleSnapshotForNewAgents = false;
@@ -94,14 +95,14 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       emit({ type: "timeline", provider, item });
       return entry.seqStart;
     }
-    function finish(state: "completed" | "canceled", { silent = false } = {}) {
+    function finish(state: "completed" | "canceled", { silent = false, notify = true } = {}) {
       if (!active) return;
       const turnId = active;
       active = null;
-      void agentHook("agent.turn.after", { id, metadata });
-      if (silent) return;
-      emit(state === "completed" ? { type: "turn_completed", provider, turnId } :
+      const notification = notify ? agentHook("agent.turn.after", { id, metadata }, turnId, { kind: state }) : undefined;
+      if (!silent) emit(state === "completed" ? { type: "turn_completed", provider, turnId } :
         { type: "turn_canceled", provider, turnId, reason: "Cancelled" });
+      return notification;
     }
     function snapshot(): State {
       return {
@@ -117,10 +118,12 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       async setMetadata(patch: Parameters<PaseoAgentHandle["setMetadata"]>[0]) {
         metadata = { ...metadata, ...patch };
       },
-      async send(text: string, options: { messageId: string }) {
-        active = `turn-${++turns}`;
-        void agentHook("agent.turn.before", { id, metadata });
-        emit({ type: "turn_started", provider, turnId: active });
+      async send(text: string, options: { messageId: string; activeTurnBehavior?: string }) {
+        if (!active || options.activeTurnBehavior !== "steer") {
+          active = `turn-${++turns}`;
+          void agentHook("agent.turn.before", { id, metadata }, active);
+          emit({ type: "turn_started", provider, turnId: active });
+        }
         row({ type: "user_message", text, messageId: options.messageId, clientMessageId: options.messageId });
       },
       async respondToPermission(input: Parameters<PaseoAgentHandle["respondToPermission"]>[0]) {
@@ -147,10 +150,12 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
           };
         },
       },
-    } as unknown as PaseoAgentHandle;
+    };
+    // SAFETY: 测试只调用此夹具提供的方法，不使用其余宿主接口。
+    const agentHandle = handle as unknown as PaseoAgentHandle;
 
     return {
-      opts, handle, launch, row, finish, pendingTool, listeners, snapshot,
+      opts, handle: agentHandle, launch, row, finish, pendingTool, listeners, snapshot,
       useStaleTimelineSnapshot(value: boolean) { staleTimelineSnapshot = value; },
       requestPermission() {
         const request = {
@@ -198,7 +203,7 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
             const result = await (hooks.get("agent.open.before") as OpenHook | undefined)?.({ request: {
               agentId: opts.agentId!, workspaceId: "workspace", cwd, provider: opts.config.provider.split("/")[0],
               reason: "create", purpose: "interactive", tools: [], labels: {}, metadata: opts.metadata ?? {},
-              env: {}, mcpServers: {}, title: opts.title ?? null, background: false,
+              env: {}, mcpServers: {}, title: opts.title ?? null, background: opts.background ?? false,
             } });
             const agent = record(cwd, opts, result);
             records.set(agent.handle.id, agent);
@@ -216,10 +221,12 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
         return { entries, pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
       },
     },
-  } as unknown as PaseoApi;
+  };
+  // SAFETY: 被测服务只读取夹具实现的宿主 API 子集。
+  const paseoApi = api as unknown as PaseoApi;
 
   return {
-    api, records, titles, responses,
+    api: paseoApi, records, titles, responses,
     useStaleSnapshotForNewAgents(value: boolean) { staleSnapshotForNewAgents = value; },
     closeAgent: (agent: PluginHookPayload<"agent.close.after">["agent"]) => agentHook("agent.close.after", agent),
     hook: { addHook(name: string, hook: OpenHook | AgentHook) {
