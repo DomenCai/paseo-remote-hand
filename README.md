@@ -94,7 +94,7 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
 通用 ACP provider 在 brain 收到的首条用户消息包含项目说明。hand 的实时和历史时间线显示用户原话。
 
-受限档是默认值。新会话第一次发送消息时会授权该项目的真实路径，文件工具和 `hand_view` 只可访问已授权项目，`hand_bash` 被拒绝，`hand_paseo` 仅开放白名单子命令并拒绝显式 `--mode`。需要在 hand 运行 shell 命令时，可以把该 brain 切为完全档：
+受限档是默认值。新会话第一次发送消息时会授权该项目的真实路径，文件工具和 `hand_view` 只可访问已授权项目，`hand_bash` 被拒绝，`hand_paseo` 仅可查询 provider 和模型。需要在 hand 运行 shell 命令时，可以把该 brain 切为完全档：
 
 ```sh
 node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
@@ -102,27 +102,29 @@ node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
 
 完全档允许该 brain 通过 hand 工具访问运行 daemon 的用户能访问的文件、shell（`hand_bash`）以及白名单内的 `hand_paseo` 子命令。只对信任的 brain 启用。要恢复受限档，把 `policy` 改回 `restricted`。
 
-- **`hand_view`**：查看 hand 上的图片（受限档和完全档均提供，每个路径单独核对授权）。图片在 hand 上按需缩放并重新编码后返回，缩小后的预览图会发到 brain 和模型服务商。
-- **`hand_paseo`**：在 hand 上不经 shell 直接调用白名单内的本机 `paseo` 子命令（`run`、`send`、`wait`、`logs`、`inspect`、`ls`、`provider ls`、`provider models`），并拦下 `--host`、`--home` 等跨 daemon 参数。受限档拒绝显式 `--mode`（是否允许在受限档启动子 agent 取决于已核实的安全边界，不代表一定弹出审批）。
+新工具需 hand 和 brain 双方协商出对应能力，工具集在创建会话时确定；升级不会给已有会话添加新工具。
+
+- **`hand_view`**：查看 hand 上的图片（两档均可用，逐路径核对授权）。发往 brain 和模型服务商的可能是处理后的预览图，也可能是原图；原图可能保留元数据。
+- **`hand_paseo`**：不经 shell 直接调用 hand 本机的 `paseo`，拦下 `--host`、`--home` 等跨 daemon 参数。受限档只允许 `provider ls` 和 `provider models`，拒绝 `run`、`send`、`ls`、`wait`、`logs`、`inspect` 以及 `--mode`、`--env`；完全档允许上述八个子命令。两档的 `hand_paseo` 均不开放 `stop`。
 
 ### 镜像会话（可选）
 
-镜像会话需要 **hand 和 brain 两端都更新 Remote hand**，并且只支持 git 工作树（非 git 目录不会降级成远程模式）。「允许镜像」和权限档相互独立：受限档也可以开启镜像，只是不能执行 `hand_bash`。在 hand 的「远端机器」里点进目标 brain 即可开启，或通过 RPC 设置（`allowMirror` 变化会重载插件）：
+镜像会话需要 **hand 和 brain 两端都更新到支持镜像的 Remote hand**，并且只支持 git 工作树（非 git 目录不会降级成远程模式）。「允许镜像」和权限档相互独立：受限档也可以开启镜像，只是不能执行 `hand_bash`。在 hand 的「远端机器」里点进目标 brain 即可开启，或通过 RPC 设置（`allowMirror` 变化会重载插件）：
 
 ```sh
 node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"mirrorDefaultStart":"current"}'
 ```
 
 - **默认起点**：目前支持「镜像当前 workspace」（含未提交的修改）；「新建 worktree」（从某个提交开始，不含未提交、未跟踪的文件和依赖）待 Paseo 侧能力验证后再开放。调用方显式传入 Paseo 原生 worktree 参数时以参数为准。
-- **同步与工具**：只按 gitignore 选材（含 `.git/info/exclude` 和全局排除规则），同步文本文件到 brain，让 agent 使用原生读写搜索工具；二进制文件留在 hand 上，`.claude/`、`.codex/` 中可执行命令的配置不进镜像。镜像会话移除 `hand_write`、`hand_edit`，保留只读工具以及 `hand_bash`、`hand_paseo`、`hand_view`；执行命令前后会自动同步，写回 hand 时不触碰 git 暂存区。
-- **写回状态**：在会话的「镜像写回」面板可按轮次查看独立的模型状态与写回状态（例如明确区分「模型已答完，待写回 hand」以及冲突/失败）。
+- **同步与工具**：只按 gitignore 选材（含 `.git/info/exclude` 和全局排除规则），同步文本文件到 brain，让 agent 使用原生读写搜索工具；二进制文件留在 hand 上，`.claude/`、`.codex/` 中可执行命令的配置不进镜像。镜像会话移除 `hand_write`、`hand_edit`，保留只读工具、`hand_bash` 和经协商支持的新工具。`hand_bash` 执行前推送改动到 hand，执行后从 hand 拉取；`hand_paseo` 的 `run`、`send` 执行前推送，等待结束时再拉取，`wait` 执行后拉取，查询类命令不同步。写回 hand 不触碰 git 暂存区。
+- **写回状态**：hand 的 Paseo 宿主支持 `addAgentPanel` 时（仅升级插件不一定够），可在会话的「镜像写回」面板按轮次查看独立的模型状态与写回状态，例如「模型已答完，待写回 hand」、冲突和失败。
 - **安全与边界说明**：
   - 镜像意味着源码存放在 brain 的磁盘上，它不是沙箱。
   - 只按 gitignore 选材，未被忽略或已被跟踪的 `.env`、密钥文件会同步到 brain。
   - 撤销项目授权或关闭「允许镜像」可停止后续传输并尽力通知 brain 清理，但不能保证删掉已经复制过去的内容。
   - 「brain 原生 Bash 只做只读命令」只是使用约定，插件无法强制。
-  - 镜像运行中不能追加消息，请等本轮完成并写回后再发送。
-  - brain 上的镜像会话在默认列表中隐藏仅用于界面整洁，不代表访问阻断，请始终在 hand 端操作而不要在 brain 上直接操作。
+  - 当前实现，待用户确认：镜像运行中不能追加消息，请等本轮完成并写回后再发送。
+  - 请从 hand 操作镜像会话。brain 上的默认列表可见性和按 ID 访问边界待实测；隐藏不是权限控制。
 
 ## Windows hand
 
@@ -140,10 +142,10 @@ node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"m
 ## 已知问题
 
 - Brain 的原生工具仍可用。插件通过系统提示或首条用户消息说明项目位置和 `hand_*` 工具；模型可能仍调用 brain 的原生工具。「brain 原生 Bash 只做只读命令」只是使用约定，插件无法强制。时间线里的工具前缀由所选 provider 决定。受限档约束的是 hand 的工具。
-- 镜像会话仅支持 git 工作树，且需要两端都更新插件。镜像运行中不能追加消息，请等本轮完成并写回后再发送。brain 上的镜像会话默认隐藏仅用于界面整洁，不代表访问阻断。
+- 镜像会话需要 git 工作树和两端支持；追加消息限制及 brain 端访问边界见[镜像会话](#镜像会话可选)。
 - 目录和工具输出走 relay；普通请求和开流参数有 128 KiB 帧上限。断线时正在执行的写入或命令可能结果未知，先核对项目和时间线再重试。
 - 思考档位只能在新建会话时选，会话开始后不能切换。可选档位来自 brain 上该模型的设置；brain 的插件版本较旧时，它的模型不显示档位，按 brain 的默认档位运行。
-- 「每台设备同时运行的会话上限」只计正在启动或执行任务的会话，Linux 上的 brain 最多设为 2。达到上限时，该设备给新会话或空闲会话发消息会被拒绝；给正在运行的会话追加消息不受影响。Claude 已通过跨机验收；Codex、Antigravity、Grok、Kimi、Pi 已通过跨机 hand 文件读取验证。
+- 「每台设备同时运行的会话上限」只计正在启动或执行任务的会话，Linux 上的 brain 最多设为 2。达到上限时，该设备给新会话或空闲会话发消息会被拒绝；远程模式下，给正在运行的会话追加消息不受此并发上限影响。Claude 已通过跨机验收；Codex、Antigravity、Grok、Kimi、Pi 已通过跨机 hand 文件读取验证。
 
 ## 状态与开发
 

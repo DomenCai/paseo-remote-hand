@@ -13,6 +13,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { ANNOUNCED_CAPABILITIES } from "../shared/capabilities";
 import {
   brains,
   DEFAULT_RELAY,
@@ -379,6 +380,7 @@ export function BrainDetailView({
     (!directFallback && Boolean(brain.lastError)) || brain.status === "disconnected";
   const relayHasChanges = relayDraft.trim() !== brain.relay;
 
+  const mirrorAvailable = ANNOUNCED_CAPABILITIES.includes("mirror-v1");
   const mirrorNoticeItems = useMemo(
     () => [
       t("remoteMachines.mirrorNoticeDisk"),
@@ -386,7 +388,6 @@ export function BrainDetailView({
       t("remoteMachines.mirrorNoticeRevoke"),
       t("remoteMachines.mirrorNoticeBrainBash"),
       t("remoteMachines.mirrorNoticeNoAppend"),
-      t("remoteMachines.mirrorNoticeHandView"),
     ],
     [t],
   );
@@ -572,43 +573,45 @@ export function BrainDetailView({
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title={t("remoteMachines.mirrorSection")}>
-        <SettingsCard>
-          <SettingsSwitch
-            label={t("remoteMachines.allowMirrorLabel")}
-            hint={t("remoteMachines.allowMirrorHint")}
-            error={confirmEnableMirror ? null : mirrorError}
-            value={brain.allowMirror}
-            disabled={savingMirror}
-            onValueChange={handleAllowMirrorChange}
-          />
-          {brain.mirrorDefaultStart === "current" ? (
-            <SettingsRow
-              label={t("remoteMachines.mirrorDefaultStartLabel")}
-              hint={t("remoteMachines.mirrorStartCurrentHint")}
-            >
-              <Text style={[styles.valueText, { color: theme.colors.foreground }]}>
-                {t("remoteMachines.mirrorStartCurrent")}
-              </Text>
-            </SettingsRow>
-          ) : (
-            <SettingsAction
-              label={t("remoteMachines.mirrorDefaultStartLabel")}
-              hint={`${t("remoteMachines.mirrorStartNewWorktreeUnavailable")} · ${t("remoteMachines.mirrorStartCurrentHint")}`}
-              actionLabel={t("remoteMachines.mirrorStartResetAction")}
+      {mirrorAvailable ? (
+        <SettingsSection title={t("remoteMachines.mirrorSection")}>
+          <SettingsCard>
+            <SettingsSwitch
+              label={t("remoteMachines.allowMirrorLabel")}
+              hint={t("remoteMachines.allowMirrorHint")}
+              error={confirmEnableMirror ? null : mirrorError}
+              value={brain.allowMirror}
               disabled={savingMirror}
-              onPress={() => void applyMirror(brain.allowMirror, "current")}
+              onValueChange={handleAllowMirrorChange}
             />
-          )}
-        </SettingsCard>
-        <NoticeBox
-          tone={brain.allowMirror ? "warning" : "muted"}
-          icon={brain.allowMirror ? "ShieldAlert" : "Info"}
-          title={t("remoteMachines.mirrorNoticeTitle")}
-          items={mirrorNoticeItems}
-          theme={theme}
-        />
-      </SettingsSection>
+            {brain.mirrorDefaultStart === "current" ? (
+              <SettingsRow
+                label={t("remoteMachines.mirrorDefaultStartLabel")}
+                hint={t("remoteMachines.mirrorStartCurrentHint")}
+              >
+                <Text style={[styles.valueText, { color: theme.colors.foreground }]}>
+                  {t("remoteMachines.mirrorStartCurrent")}
+                </Text>
+              </SettingsRow>
+            ) : (
+              <SettingsAction
+                label={t("remoteMachines.mirrorDefaultStartLabel")}
+                hint={`${t("remoteMachines.mirrorStartNewWorktreeUnavailable")} · ${t("remoteMachines.mirrorStartCurrentHint")}`}
+                actionLabel={t("remoteMachines.mirrorStartResetAction")}
+                disabled={savingMirror}
+                onPress={() => void applyMirror(brain.allowMirror, "current")}
+              />
+            )}
+          </SettingsCard>
+          <NoticeBox
+            tone={brain.allowMirror ? "warning" : "muted"}
+            icon={brain.allowMirror ? "ShieldAlert" : "Info"}
+            title={t("remoteMachines.mirrorNoticeTitle")}
+            items={mirrorNoticeItems}
+            theme={theme}
+          />
+        </SettingsSection>
+      ) : null}
 
       <SettingsSection title={t("remoteMachines.projectsSection")}>
         <SettingsCard>
@@ -713,7 +716,7 @@ export function BrainDetailView({
       />
 
       <ConfirmModal
-        open={confirmEnableMirror}
+        open={mirrorAvailable && confirmEnableMirror}
         title={t("remoteMachines.enableMirrorModalTitle")}
         body={t("remoteMachines.enableMirrorConfirmBody")}
         confirmLabel={t("remoteMachines.enableMirrorConfirmAction")}

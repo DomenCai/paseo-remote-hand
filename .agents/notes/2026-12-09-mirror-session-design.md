@@ -77,7 +77,7 @@
   - v1 开放 `run`、`send`、`wait`、`logs`、`inspect`，以及 provider 和 model 的查询。禁止 `daemon`、`plugin`、`config` 这类子命令，也拦下 `--host`、`--home` 这类会把命令转到别的 daemon 的参数。不开放 `permit`。
   - 同步规则按子命令区分：查询类命令不同步；`run` 和 `send` 执行前推送；`wait` 执行后拉取。
   - 超时和 `hand_bash` 一样，单次最长 540 秒；等待时传更短的 `--timeout` 循环调用。启动的回执丢了，就先按记录查这个 agent，不自动再起一个。
-  - 在"受限"级别下也提供（用户决定）。附加保险（建议，待用户确认）：受限级别下启动的子 agent 一律用该 provider 的默认权限模式，不能指定完全访问；子 agent 要执行命令时，权限请求出现在 hand 的 Paseo 里，由用户批准。"完全"级别下按调用方指定的模式启动。
+  - 按用户裁决，「受限」档只允许 `provider ls` 和 `provider models`，拒绝 `run`、`send`、`ls`、`wait`、`logs`、`inspect` 以及 `--mode`、`--env`；「完全」档开放分工白名单：`run`、`send`、`ls`、`wait`、`logs`、`inspect`、`provider ls`、`provider models`。两档的 `hand_paseo` 都不开放 `stop`，不承诺 provider 的默认模式会请求批准。
 - **`hand_view`** 用来看 hand 上的图片。
   - 按文件头识别图片，再实际解码确认。在 hand 上缩放、重新编码：默认长边约 1568 像素，可以调；同时限制像素数、处理时间和输出字节。应用 EXIF 方向后去掉元数据；动图只取第一帧，并标明。以 MCP 图片块返回，图片字节不进文字上下文。
   - 一次可以传多张，限制张数（比如 8 张）和总字节。看一批图时先用小尺寸全看一遍，再挑几张看大图。单张图支持按区域裁剪。

@@ -1,4 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { ANNOUNCED_CAPABILITIES } from "./shared/capabilities";
 import { ConnectedDevicesScreen } from "./client/connected-devices-screen";
 import { messages } from "./client/messages";
 import { MirrorWritebacksPanel } from "./client/mirror-writebacks-panel";
@@ -17,12 +18,15 @@ export default function contribute(client: PluginClientContext) {
     icon: "Laptop",
     Component: ConnectedDevicesScreen,
   });
-  const removeMirrorWritebacks = client.addAgentPanel?.({
-    id: "mirror-writebacks",
-    title: messages.message("panels.mirrorWritebacks"),
-    icon: "RefreshCw",
-    Component: MirrorWritebacksPanel,
-  });
+  // L4 接好本机查询并启用镜像能力后，才向宿主注册面板。
+  const removeMirrorWritebacks = ANNOUNCED_CAPABILITIES.includes("mirror-v1")
+    ? client.addAgentPanel?.({
+        id: "mirror-writebacks",
+        title: messages.message("panels.mirrorWritebacks"),
+        icon: "RefreshCw",
+        Component: MirrorWritebacksPanel,
+      })
+    : undefined;
 
   return () => {
     removeRemoteMachines();

@@ -56,7 +56,9 @@ export function mergeWritebackTurns(
 ): WritebackTurn[] {
   const merged = [...existing];
   const indexByTurnId = new Map<string, number>();
-  merged.forEach((turn, index) => indexByTurnId.set(turn.turnId, index));
+  merged.forEach((turn, index) => {
+    indexByTurnId.set(turn.turnId, index);
+  });
   for (const turn of incoming) {
     const existingIndex = indexByTurnId.get(turn.turnId);
     if (existingIndex === undefined) {
@@ -84,7 +86,7 @@ export function MirrorWritebacksPanel({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasLoaded, setHasLoaded] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; cursor?: string } | null>(null);
 
   const requestSeqRef = useRef(0);
   const prevAgentIdRef = useRef(agentId);
@@ -102,29 +104,29 @@ export function MirrorWritebacksPanel({
       setHasLoaded(true);
     } catch (err) {
       if (requestSeqRef.current !== seq) return;
-      setError(errorMessage(err));
+      setError({ message: errorMessage(err) });
     } finally {
       if (requestSeqRef.current === seq) setLoading(false);
     }
   }, [agentId, listWritebacks]);
 
-  const loadNextPage = useCallback(async () => {
-    if (!nextCursor || loading || loadingMore) return;
+  const loadNextPage = useCallback(async (cursor: string) => {
+    if (loading || loadingMore) return;
     const seq = requestSeqRef.current;
     setLoadingMore(true);
     setError(null);
     try {
-      const page = await listWritebacks({ agentId, cursor: nextCursor });
+      const page = await listWritebacks({ agentId, cursor });
       if (requestSeqRef.current !== seq) return;
       setTurns((current) => mergeWritebackTurns(current, page.turns));
       setNextCursor(page.nextCursor);
     } catch (err) {
       if (requestSeqRef.current !== seq) return;
-      setError(errorMessage(err));
+      setError({ message: errorMessage(err), cursor });
     } finally {
       if (requestSeqRef.current === seq) setLoadingMore(false);
     }
-  }, [agentId, listWritebacks, loading, loadingMore, nextCursor]);
+  }, [agentId, listWritebacks, loading, loadingMore]);
 
   useEffect(() => {
     if (prevAgentIdRef.current !== agentId) {
@@ -143,6 +145,8 @@ export function MirrorWritebacksPanel({
   const hasActiveOrPending = turns.some(
     (turn) => turn.modelState === "active" || turn.status === "pending",
   );
+  const loadingFirstPage = !hasLoaded && loading;
+  const isEmpty = hasLoaded && turns.length === 0 && !error;
   const pad = layout.compact ? 12 : 16;
 
   return (
@@ -168,7 +172,7 @@ export function MirrorWritebacksPanel({
           <NoticeBox
             tone="danger"
             icon="AlertTriangle"
-            items={[t("writebacks.loadError", { message: error })]}
+            items={[t("writebacks.loadError", { message: error.message })]}
             theme={theme}
           >
             <View style={styles.noticeActions}>
@@ -179,17 +183,22 @@ export function MirrorWritebacksPanel({
                 variant="outline"
                 compact
                 disabled={loading || loadingMore}
-                onPress={() => void loadFirstPage()}
+                onPress={() => {
+                  if (error.cursor === undefined) void loadFirstPage();
+                  else void loadNextPage(error.cursor);
+                }}
               />
             </View>
           </NoticeBox>
         ) : null}
 
-        {!hasLoaded && loading ? (
+        {loadingFirstPage && (
           <SettingsCard>
             <SettingsRow label={t("writebacks.loading")} />
           </SettingsCard>
-        ) : hasLoaded && turns.length === 0 && !error ? (
+        )}
+
+        {isEmpty && (
           <EmptyStateCard
             icon="RefreshCw"
             title={t("writebacks.emptyTitle")}
@@ -197,7 +206,9 @@ export function MirrorWritebacksPanel({
             theme={theme}
             layout={layout}
           />
-        ) : (
+        )}
+
+        {!loadingFirstPage && !isEmpty && (
           <View style={styles.list}>
             {hasActiveOrPending ? (
               <NoticeBox
@@ -320,7 +331,7 @@ export function MirrorWritebacksPanel({
                   theme={theme}
                   variant="outline"
                   disabled={loading || loadingMore}
-                  onPress={() => void loadNextPage()}
+                  onPress={() => void loadNextPage(nextCursor)}
                 />
               </View>
             ) : null}

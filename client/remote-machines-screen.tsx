@@ -6,6 +6,7 @@ import {
 import { Icon, SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { ANNOUNCED_CAPABILITIES } from "../shared/capabilities";
 import { brains, type Brain } from "../shared/settings";
 import { AddBrainModal } from "./add-brain-modal";
 import { BrainDetailView, brainStatusTone, DirectFallback, isDirectFallback } from "./brain-detail";
@@ -46,6 +47,7 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
     : null;
 
   const handleBack = useCallback(() => setSelectedBrainId(null), []);
+  const waitingForBrains = !hasSnapshot && subscription.status === "connecting";
 
   // 如果正在查看的机器已被移除，自动回到列表页。
   useEffect(() => {
@@ -102,11 +104,13 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
           />
         ) : null}
 
-        {!hasSnapshot && subscription.status === "connecting" ? (
+        {waitingForBrains && (
           <SettingsCard>
             <SettingsRow label={t("remoteMachines.subscriptionConnecting")} />
           </SettingsCard>
-        ) : items.length === 0 ? (
+        )}
+
+        {!waitingForBrains && items.length === 0 && (
           <EmptyStateCard
             icon="Server"
             title={t("remoteMachines.emptyTitle")}
@@ -123,16 +127,21 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
               />
             }
           />
-        ) : (
+        )}
+
+        {!waitingForBrains && items.length > 0 && (
           <SettingsCard>
             {items.map((brain) => {
               const directFallback = isDirectFallback(brain);
               const metaText = [
                 t(osLabelKey(brain.os)),
                 t(policyShortKey(brain.policy)),
-                ...(brain.allowMirror ? [t("remoteMachines.mirrorBadge")] : []),
+                ...(brain.allowMirror && ANNOUNCED_CAPABILITIES.includes("mirror-v1")
+                  ? [t("remoteMachines.mirrorBadge")]
+                  : []),
               ].join(" · ");
               const padH = layout.compact ? 14 : 16;
+              const padV = layout.compact ? 12 : 14;
 
               return (
                 <View key={brain.brainId}>
@@ -143,8 +152,8 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
                     style={({ pressed }) => [
                       styles.row,
                       {
-                        paddingTop: layout.compact ? 12 : 14,
-                        paddingBottom: directFallback ? 8 : layout.compact ? 12 : 14,
+                        paddingTop: padV,
+                        paddingBottom: directFallback ? 8 : padV,
                         paddingHorizontal: padH,
                         opacity: pressed ? 0.75 : 1,
                       },

@@ -123,9 +123,9 @@ export const messages = defineTranslations({
         permissionsSection: "Permissions",
         policyLabel: "Permission level",
         policyHintRestricted:
-          "File tools and image viewing (hand_view) can only access authorized project directories; downscaled previews are sent to the brain and its model provider. Shell commands (hand_bash) are disabled; hand_paseo restricts subcommands and rejects explicit --mode. Mirror mode is independent and can be enabled at this level.",
+          "File tools and hand_view can only access authorized projects. hand_view sends processed previews or originals to the brain and its model provider; originals may retain metadata. hand_bash is disabled. hand_paseo allows only provider ls and provider models; it rejects run, send, ls, wait, logs, inspect, --mode, --env, and stop. When available, mirror mode can be enabled independently.",
         policyHintFull:
-          "Allows reading and writing any file your user can access, running shell commands (hand_bash), and using whitelisted hand_paseo subcommands. hand_view sends downscaled previews to the brain and its model provider. Mirror mode is independent.",
+          "Allows reading and writing any file your user can access and running shell commands (hand_bash). hand_paseo allows run, send, ls, wait, logs, inspect, provider ls, and provider models, but not stop. hand_view sends processed previews or originals to the brain and its model provider; originals may retain metadata. Mirror mode is independent.",
         policyUpdated: "Permission level updated",
         fullPolicyModalTitle: "Switch to full permissions",
         fullPolicyConfirmBody:
@@ -157,9 +157,7 @@ export const messages = defineTranslations({
         mirrorNoticeBrainBash:
           "Keeping brain native Bash to read-only commands is only a usage convention; the plugin cannot enforce it.",
         mirrorNoticeNoAppend:
-          "Messages cannot be appended while a mirror turn is running; wait for the turn to finish and write back before sending the next message.",
-        mirrorNoticeHandView:
-          "Downscaled preview images from hand_view are sent to the brain and its model provider.",
+          "Current behavior, pending user confirmation: mirror turns reject follow-up messages while running. Wait for the turn to finish and write back before sending the next message.",
         projectsSection: "Authorized projects",
         projectsEmpty:
           "No authorized projects yet. Projects are added automatically the first time you use this machine in a workspace.",
@@ -337,7 +335,7 @@ export const messages = defineTranslations({
       },
       writebacks: {
         title: "Mirror writebacks",
-        hint: "Messages cannot be appended while a mirror turn is running; wait for the turn to finish and write back before sending the next message.",
+        hint: "Current behavior, pending user confirmation: mirror turns reject follow-up messages while running. Wait for the turn to finish and write back before sending the next message.",
         loading: "Loading mirror writeback status…",
         loadError: "Unable to load mirror writebacks: {{message}}",
         emptyTitle: "No mirror writebacks",
@@ -465,9 +463,9 @@ export const messages = defineTranslations({
         permissionsSection: "权限设置",
         policyLabel: "权限档",
         policyHintRestricted:
-          "文件工具与图片查看（hand_view）仅可访问已授权项目目录；缩小后的预览图会发到 brain 和模型服务商。已禁用 shell 命令（hand_bash）；hand_paseo 限制白名单子命令并拒绝显式 --mode。允许镜像与本项独立，受限档也可开启镜像。",
+          "文件工具和 hand_view 仅可访问已授权项目。hand_view 会将处理后的预览图或原图发到 brain 和模型服务商；原图可能保留元数据。hand_bash 已禁用。hand_paseo 只允许 provider ls 和 provider models，拒绝 run、send、ls、wait、logs、inspect、--mode、--env 和 stop。镜像功能可用时可独立开启。",
         policyHintFull:
-          "允许读写你的用户可访问的任意文件、运行 shell 命令（hand_bash），并使用白名单内的 hand_paseo 子命令。hand_view 会将缩小后的预览图发到 brain 和模型服务商。允许镜像与本项独立。",
+          "允许读写你的用户可访问的任意文件和运行 shell 命令（hand_bash）。hand_paseo 允许 run、send、ls、wait、logs、inspect、provider ls 和 provider models，不开放 stop。hand_view 会将处理后的预览图或原图发到 brain 和模型服务商；原图可能保留元数据。允许镜像与本项独立。",
         policyUpdated: "已更新权限档",
         fullPolicyModalTitle: "切换到“完全”权限",
         fullPolicyConfirmBody: "这台机器上的 agent 将能以你的用户身份运行任意命令",
@@ -495,8 +493,7 @@ export const messages = defineTranslations({
         mirrorNoticeRevoke:
           "撤销项目授权或关闭允许镜像可停止后续传输，并尽力通知 brain 清理，但不能保证删掉已经复制过去的内容。",
         mirrorNoticeBrainBash: "“brain 原生 Bash 只做只读命令”只是使用约定，插件无法强制。",
-        mirrorNoticeNoAppend: "镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
-        mirrorNoticeHandView: "hand_view 缩小后的预览图会发到 brain 和模型服务商。",
+        mirrorNoticeNoAppend: "当前实现，待用户确认：镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
         projectsSection: "已授权项目",
         projectsEmpty: "暂无已授权项目。在某个工作区首次使用这台机器时会自动加入。",
         projectGrantedAt: "授权于 {{time}}",
@@ -658,7 +655,7 @@ export const messages = defineTranslations({
       },
       writebacks: {
         title: "镜像写回",
-        hint: "镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
+        hint: "当前实现，待用户确认：镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
         loading: "正在加载镜像写回状态…",
         loadError: "无法加载镜像写回状态：{{message}}",
         emptyTitle: "暂无镜像写回记录",
