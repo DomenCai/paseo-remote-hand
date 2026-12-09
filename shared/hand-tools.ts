@@ -82,7 +82,7 @@ export const handTools = {
   // L1 负责这一项的说明文字和参数细节；改动不能破坏下面 HandToolOutputs 的约定。
   hand_paseo: {
     name: "hand_paseo",
-    description: "Run the Paseo CLI on the hand machine to start, message, wait for, or inspect agents that work on the hand's project, for example to ask another provider to review changes. Pass arguments without the leading \"paseo\", as an array; no shell is involved. Allowed subcommands: run, send, wait, logs, inspect, and provider or model queries. Agents started here are attached to this session. Returns combined output and the exit code.",
+    description: "Run the Paseo CLI on the hand machine to start, message, wait for, or inspect agents that work on the hand's project, for example to ask another provider to review changes. Pass arguments without the leading \"paseo\", as an array; no shell is involved. Allowed subcommands: run, send, wait, logs, inspect, ls, provider ls and provider models. Agents started here are attached to this session. In the hand's restricted level, --mode is not allowed and agents use their provider's default mode. If a launch result is lost, look the agent up with ls before starting another. Returns combined output and the exit code.",
     input: z.strictObject({
       args: z.array(z.string().max(65_536)).min(1).max(256)
         .describe("Arguments after \"paseo\", e.g. [\"run\", \"--provider\", \"codex\", \"Review the uncommitted changes\"]."),
@@ -135,8 +135,6 @@ export interface HandToolOutputs {
   hand_paseo: HandToolOutputs["hand_bash"] & {
     /** 实际执行的子命令，例如 run、wait、provider ls。 */
     subcommand: string;
-    /** 受限档下替调用方改用了 provider 默认 mode 时为 true。 */
-    modeForced?: true;
   };
   hand_view: {
     /** 与输入顺序一一对应。 */

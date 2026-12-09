@@ -65,7 +65,7 @@ export async function executeHandTool(name: string, input: unknown, options: Han
         const cwd = await paths.authorize(args.cwd ?? defaultPath());
         if (!(await stat(cwd)).isDirectory()) throw new Error(`Expected a working directory: ${cwd}`);
         return await runPaseo(args, cwd, {
-          env: options.env, restricted: options.roots !== null, signal, onOutput: options.onOutput,
+          env: options.env, restricted: options.roots !== null, paths, signal, onOutput: options.onOutput,
         });
       }
       case "hand_view":

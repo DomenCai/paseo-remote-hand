@@ -72,6 +72,9 @@ export const MirrorSkipReasonSchema = z.enum([
   "special", // FIFO、socket、设备文件等
   "unreadable", // 读取失败，例如没有权限
   "invalid_name", // 不符合 MirrorPathSchema，或 brain 的平台无法表示
+  // 能让 brain 上的 agent 执行命令的项目配置（例如 .claude/settings*.json 的 hooks、.mcp.json、.codex/config.toml），
+  // 不进镜像，否则 hand 仓库里的命令会以 brain 用户的身份运行。清单由 L3 确定。
+  "exec_config",
 ]);
 export type MirrorSkipReason = z.infer<typeof MirrorSkipReasonSchema>;
 export const MirrorSkipSchema = z.strictObject({
