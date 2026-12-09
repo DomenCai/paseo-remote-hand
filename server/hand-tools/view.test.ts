@@ -153,6 +153,28 @@ test("hand_view 不使用解析后位于任一授权根的 PATH 编码器", { sk
   }
 });
 
+test("hand_view 先移除长 PNG 注释，再检查预览字节上限", { skip: process.platform === "win32" }, async (t) => {
+  const { dir, root } = await workspace(t);
+  const bin = path.join(dir, "bin");
+  await mkdir(bin);
+  // 模拟 ImageMagick 编码后仍保留长注释的产物，不依赖系统安装了 ImageMagick。
+  await writeFile(path.join(bin, "magick"), "#!/bin/sh\nexec /bin/cp source.png preview.png\n", { mode: 0o700 });
+  const original = png(12, 12);
+  const longComment = chunk("tEXt", Buffer.concat([Buffer.from("LongComment\0"), Buffer.alloc(HAND_VIEW_LIMITS.maxImageBytes, 0x61)]));
+  const input = path.join(root, "long-comment.png");
+  const annotated = Buffer.concat([original.subarray(0, 33), longComment, original.subarray(33)]);
+  assert.ok(annotated.length > HAND_VIEW_LIMITS.maxImageBytes);
+  await writeFile(input, annotated);
+
+  const reply = viewWithLinuxPath([root], [input], bin);
+  assert.match(reply.text, /1 of 1 image/);
+  const data = Buffer.from(reply.original, "base64");
+  assert.ok(data.length > 0 && data.length <= HAND_VIEW_LIMITS.maxImageBytes);
+  assert.equal(data.includes("LongComment"), false);
+  assert.deepEqual([data.readUInt32BE(16), data.readUInt32BE(20)], [12, 12]);
+  assert.deepEqual(firstPixel(data), [255, 0, 0]);
+});
+
 test("hand_view 限制解码前的源图像素数与文件字节", async (t) => {
   const { view, root } = await workspace(t);
   const oversized = path.join(root, "pixels.png");

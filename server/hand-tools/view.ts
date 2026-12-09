@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -10,7 +10,7 @@ import {
   HAND_VIEW_LIMITS as limits, type HandImageMimeType, type HandToolInput, type HandToolOutputs, type HandToolResult,
 } from "../../shared/hand-tools.ts";
 import { FileTooLarge, readRegular } from "./files.ts";
-import { withinCanonicalRoot, type HandPaths } from "./paths.ts";
+import { HandPaths, withinCanonicalRoot } from "./paths.ts";
 
 /** 编码器或变换规则变更时更新。 */
 export const VIEW_ENCODER_VERSION = "2";
@@ -252,8 +252,35 @@ function isSequence(bytes: Buffer) {
   return ["avis", "msf1", "hevc", "hevx", "hevm", "hevs"].some((brand) => bytes.subarray(8, Math.min(bytes.readUInt32BE(0), 256)).includes(brand));
 }
 
+// 中间文件包含稍后会删除的元数据，读取预算独立于传输预算。
+const MAX_INTERMEDIATE_PNG_BYTES = 32 * 1024 * 1024;
+const outputPaths = new HandPaths(null); // 只读取编码器私有临时目录中的产物。
+const previewChunks = new Set(["IHDR", "PLTE", "tRNS", "iCCP", "cICP", "sRGB", "gAMA", "cHRM", "IDAT", "IEND"]);
+
+async function readPreviewPng(file: string, { width, height }: Size, signal: AbortSignal): Promise<Buffer | undefined> {
+  let png: Buffer;
+  try {
+    ({ bytes: png } = await readRegular(outputPaths, file, signal, MAX_INTERMEDIATE_PNG_BYTES));
+  } catch (error) {
+    if (error instanceof FileTooLarge) return; // 与传输超限一样，可以缩小后重试。
+    throw error;
+  }
+  const actual = pngHeader(png);
+  if (actual.width !== width || actual.height !== height || actual.animated) throw invalid();
+  const kept: Buffer[] = [pngMagic];
+  let size = pngMagic.length;
+  // 保留编码器为输出像素写入的色彩描述；其余元数据不计入传输上限。
+  for (const { type, chunk } of pngChunks(png)) {
+    if (!previewChunks.has(type)) continue;
+    size += chunk.length;
+    if (size > limits.maxImageBytes) return;
+    kept.push(chunk);
+  }
+  return Buffer.concat(kept, size);
+}
+
 async function render(bytes: Buffer, kind: Kind, header: Header | undefined, encoder: Encoder, maxEdge: number, crop: Crop | undefined, signal: AbortSignal): Promise<Preview> {
-  const dir = await mkdtemp(path.join(tmpdir(), "remote-hand-view-"));
+  const dir = await realpath(await mkdtemp(path.join(tmpdir(), "remote-hand-view-")));
   const input = `source.${kind}`;
   const output = "preview.png";
   const magickInput = `${kind === "avif" ? "heic" : kind}:${input}[0]`;
@@ -306,15 +333,8 @@ async function render(bytes: Buffer, kind: Kind, header: Header | undefined, enc
           "-crop", `${region.width}x${region.height}+${region.x}+${region.y}`, "+repage", "-resize", `${width}x${height}!`,
           "-depth", "8", `PNG32:${output}`]);
       }
-      if ((await stat(out)).size <= limits.maxImageBytes) {
-        const png = await readFile(out, { signal });
-        const actual = pngHeader(png);
-        if (actual.width !== width || actual.height !== height || actual.animated) throw invalid();
-        // 保留编码器为输出像素写入的色彩描述，其余元数据（如 EXIF、文本）仍去掉。
-        const essential = new Set(["IHDR", "PLTE", "tRNS", "iCCP", "cICP", "sRGB", "gAMA", "cHRM", "IDAT", "IEND"]);
-        const data = Buffer.concat([pngMagic, ...Array.from(pngChunks(png)).filter(({ type }) => essential.has(type)).map(({ chunk }) => chunk)]);
-        return { data, mimeType: "image/png", width, height, ...(header.animated && { firstFrameOnly: true }) };
-      }
+      const data = await readPreviewPng(out, { width, height }, signal);
+      if (data) return { data, mimeType: "image/png", width, height, ...(header.animated && { firstFrameOnly: true }) };
       // 对高熵图缩小一档再试；保留透明度，不为压缩丢弃 alpha。
       const longest = Math.max(width, height);
       if (longest <= limits.minEdge) throw new PreviewError("The preview exceeds the image byte limit.");
