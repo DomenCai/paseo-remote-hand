@@ -22,7 +22,7 @@ function loopback(brain: BrainService, peers: Peer[], version = PROTOCOL_VERSION
   return hand;
 }
 
-function setup(t: TestContext) {
+function setup(t: TestContext, onRevoke?: (id: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), "remote-hand-test-"));
   const peers: Peer[] = [];
   t.after(async () => {
@@ -32,7 +32,7 @@ function setup(t: TestContext) {
   });
   const store = new StateStore(dir);
   let now = Date.now();
-  const brain = new BrainService(store, () => now);
+  const brain = new BrainService(store, () => now, undefined, undefined, onRevoke);
   const connect = (version?: number, direct?: Parameters<BrainService["accept"]>[1]) => loopback(brain, peers, version, direct);
   const nonce = async (peer: Peer) => (await peer.request("auth.challenge") as { challenge: string }).challenge;
   const fingerprint = brainFingerprint(store.current.endpoint.publicKeyB64);
@@ -116,6 +116,22 @@ test("撤销立即断开该设备的所有连接，拒绝重新认证，不影�
   const reconnect = connect();
   await assert.rejects(reconnect.request("auth.resume", signDevice(key, fingerprint, await nonce(reconnect))),
     { code: "revoked" });
+});
+
+test("主动和设备自撤销都只通知一次，普通断线不通知", async (t) => {
+  const revoked: string[] = [];
+  const { brain, connect, invite, pair } = setup(t, (id) => revoked.push(id));
+  const first = connect();
+  const { deviceId } = await pair(first, invite());
+  first.close();
+  await first.closed;
+  assert.deepEqual(revoked, []);
+  brain.revoke(deviceId);
+  brain.revoke(deviceId);
+  const second = connect();
+  const { deviceId: secondId } = await pair(second, invite());
+  await assert.rejects(second.request("self.revoke"), { code: "revoked" });
+  assert.deepEqual(revoked, [deviceId, secondId]);
 });
 
 test("有效的旧 challenge 签名不能跨连接重放", async (t) => {

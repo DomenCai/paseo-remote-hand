@@ -4,13 +4,15 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   ApplyOpSchema, EntryStateSchema, formatMirrorError, isMirrorPath, ManifestEntrySchema, MIRROR_LIMITS, mirrorRequests,
-  mirrorStreams, parseMirrorError, SyncReportSchema,
+  mirrorStreams, parseMirrorError, sameEntryState, SyncReportSchema, type SyncReport,
 } from "../../shared/mirror.ts";
-import { remoteAgentRequests, remoteAgentStreams } from "../../shared/remote-agent.ts";
+import { remoteAgentRequests, remoteAgentStreams, type RemoteAgentPort } from "../../shared/remote-agent.ts";
 import { MethodSchema } from "../frames.ts";
 import { MAX_FRAME_BYTES } from "../protocol.ts";
+import { remoteRequest } from "../remote-agent-stream.ts";
+import { STREAM_WINDOW_BYTES } from "../streams.ts";
 import { noopBrainSyncBarrier, noopHandSyncBarrier } from "./barrier.ts";
-import { mirrorError, mirrorErrorOf } from "./errors.ts";
+import { boundedSyncReport, mirrorError, mirrorErrorOf } from "./errors.ts";
 import { MIRROR_CONFLICT_DIR, mirrorLayout } from "./layout.ts";
 // 以下桩由 L3 实现；在这里导入，让 typecheck 覆盖它们的签名。
 import "./baseline.ts";
@@ -43,6 +45,66 @@ test("清单条目和批次操作的形状", () => {
   // 不能把二进制应用到对方：二进制不进镜像。
   assert.equal(ApplyOpSchema.safeParse({ path: "a.ts", expect: { type: "absent" }, next: { type: "binary", size: 1 } }).success, false);
   assert.ok(SyncReportSchema.safeParse({ status: "written_back", conflicts: [], notWrittenBack: [] }).success);
+});
+
+test("可执行位变化可被对账和 CAS 识别；跳过的目录不等于 absent", () => {
+  const text = { type: "text" as const, sha256: "f".repeat(64), size: 5, executable: false };
+  assert.equal(sameEntryState(text, { ...text, executable: true }), false);
+  assert.equal(sameEntryState(text, { ...text }), true);
+  const page = mirrorRequests["mirror.manifest"].output.parse({
+    scanId: "s", entries: [], skipped: [{ path: "private", reason: "unreadable" }],
+  });
+  assert.deepEqual(page.skipped, [{ path: "private", reason: "unreadable" }]);
+  const lease = { mirrorId: randomUUID(), generation: 2 };
+  assert.ok(mirrorRequests["mirror.release"].input.safeParse(lease).success);
+  assert.equal(mirrorRequests["mirror.release"].input.safeParse({ mirrorId: lease.mirrorId }).success, false);
+});
+
+test("批次按序列化字节分批，最大明细的 apply/batch 响应仍放得进单帧", () => {
+  const batchId = randomUUID();
+  const request = mirrorRequests["mirror.apply"].input;
+  const ops = Array.from({ length: MIRROR_LIMITS.applyOps }, (_, i) => ({
+    path: i + "😃\n".repeat(1300), expect: { type: "absent" }, next: { type: "absent" },
+  }));
+  const batch = { mirrorId: randomUUID(), generation: 2, batchId, ops };
+  assert.ok(request.safeParse({ ...batch, ops: ops.slice(0, 1) }).success);
+  assert.equal(request.safeParse(batch).success, false);
+  const result = mirrorRequests["mirror.apply"].output.parse({ batchId, results: ops.map(() => "missing_blob") });
+  const queried = mirrorRequests["mirror.batch"].output.parse({ state: "done", result });
+  for (const payload of [result, queried]) {
+    assert.ok(Buffer.byteLength(JSON.stringify({ type: "response", id: 2 ** 31, payload })) < MAX_FRAME_BYTES);
+  }
+});
+
+test("同步业务错误和真实计数随 result 返回，超限明细按 UTF-8/JSON 字节截断", () => {
+  const names = Array.from({ length: 1100 }, (_, i) => i + "中\n".repeat(1500));
+  const input: SyncReport = {
+    status: "conflict", conflicts: names,
+    notWrittenBack: names.map((path) => ({ path, reason: "unobserved" })), notWrittenBackCount: 1200,
+    error: { code: "conflict", detail: "Resolve before running the command." },
+  };
+  assert.equal(SyncReportSchema.safeParse({ ...input, conflicts: names.slice(0, 100), notWrittenBack: [] }).success, false);
+  const report = boundedSyncReport(input);
+  const event = mirrorStreams["mirror.sync"].event.parse({ type: "result", report });
+  assert.ok(Buffer.byteLength(JSON.stringify(event)) <= STREAM_WINDOW_BYTES);
+  assert.deepEqual(report.error, input.error);
+  assert.equal(report.conflictCount, 1100);
+  assert.equal(report.notWrittenBackCount, 1200);
+  assert.ok(report.conflicts.length > 0 && report.conflicts.length < input.conflicts.length);
+  assert.ok(report.notWrittenBack.length > 0 && report.notWrittenBack.length < input.notWrittenBack.length);
+});
+
+test("remoteRequest 将镜像超时和 signal 传到端口，旧调用不传选项", async () => {
+  const calls: Parameters<RemoteAgentPort["request"]>[] = [];
+  const signal = new AbortController().signal;
+  const port: RemoteAgentPort = {
+    signal, async request(...args) { calls.push(args); return { created: true }; },
+    async *open() {}, handle() { return () => {}; },
+  };
+  const input = { mirrorId: randomUUID(), generation: 1, project: "repo" };
+  await remoteRequest(port, "mirror.open", input, signal, { timeoutMs: MIRROR_LIMITS.requestTimeoutMs });
+  await remoteRequest(port, "mirror.open", input, signal);
+  assert.deepEqual(calls, [["mirror.open", input, signal, { timeoutMs: 60_000 }], ["mirror.open", input, signal]]);
 });
 
 test("镜像错误码放在 failure 的说明里，不新增协议错误码，长度不超过 error 帧上限", () => {
@@ -94,8 +156,11 @@ test("默认钩子：不支持镜像，其余不做事", async () => {
   const mirror = { mirrorId: randomUUID(), generation: 1 };
   const context = { brainId: "b", sessionId: "s", cwd: "/repo", env: {}, port, signal };
   assert.equal(await noopHandSyncBarrier.beforeCreate(context), undefined);
-  assert.equal(await noopHandSyncBarrier.beforePrompt({ ...context, agentId: "a", mirror, firstTurn: true, running: false }), undefined);
-  assert.equal(await noopHandSyncBarrier.beforeTurnEnd({ ...context, agentId: "a", mirror, turnId: "t", state: "completed" }), undefined);
+  const session = { ...context, agentId: "a", mirror: { mirrorId: mirror.mirrorId } };
+  assert.equal(await noopHandSyncBarrier.beforePrompt({ ...session, clientMessageId: "m", firstTurn: true, running: false }), undefined);
+  assert.equal(await noopHandSyncBarrier.afterPrompt({ ...session, clientMessageId: "m", receipt: { type: "turn", turnId: "t" } }), undefined);
+  assert.deepEqual(await noopHandSyncBarrier.recover({ ...session, activeTurnId: null }), []);
+  assert.equal(await noopHandSyncBarrier.beforeTurnEnd({ ...session, ending: { type: "turn", turnId: "t", state: "completed" } }), undefined);
   assert.equal(await noopBrainSyncBarrier.placeMirror({ deviceId: "d", handCwd: "/repo", handPlatform: "darwin", mirror }), undefined);
   const command = { agentId: "a", deviceId: "d", mirror, tool: "hand_bash" as const, input: {}, port, signal };
   assert.equal(await noopBrainSyncBarrier.beforeHandCommand(command), undefined);

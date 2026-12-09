@@ -33,22 +33,23 @@ export interface BrainAccess {
 }
 
 const ownerKey = "remote-hand.session";
+const toolSetKey = "remote-hand.tools";
+const toolSetSchema = z.array(z.enum(HAND_TOOL_NAMES));
 const ownerSchema = z.strictObject({
   deviceId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   handCwd: z.string(),
   handPlatform: z.enum(["darwin", "linux", "win32"]),
   delivery: z.enum(["stdio-system", "stdio-prompt"]).optional(),
-  // 下面三项只在与旧版不同时写入：远程模式、旧的 6 个工具的会话，元数据与旧版完全相同。
+  // 模式与身份只在镜像会话写入。远程 owner 仍可由旧版的 strictObject 解析。
   // 缺少 mode 一律视为远程模式，不按新的默认值重新推断。
   mode: SessionModeSchema.optional(),
   mirror: MirrorIdentitySchema.optional(),
-  // 会话创建时固定的工具集，之后不随对端能力变化。缺省为 LEGACY_HAND_TOOLS。
-  tools: z.array(z.enum(HAND_TOOL_NAMES)).optional(),
 }).refine((owner) => (owner.mode === "mirror") === (owner.mirror !== undefined));
 type Owner = z.infer<typeof ownerSchema>;
 
-function sessionOf(owner: Owner): HandMcpSession {
-  return { mode: owner.mode ?? "remote", tools: owner.tools ?? LEGACY_HAND_TOOLS, ...(owner.mirror && { mirror: owner.mirror }) };
+function sessionOf(owner: Owner, metadata: Record<string, unknown> | undefined): HandMcpSession {
+  const tools = toolSetSchema.safeParse(metadata?.[toolSetKey]).data ?? LEGACY_HAND_TOOLS;
+  return { mode: owner.mode ?? "remote", tools, ...(owner.mirror && { mirror: owner.mirror }) };
 }
 
 const sameTools = (left: readonly HandToolName[], right: readonly HandToolName[]) =>
@@ -74,8 +75,17 @@ function projectContext(handCwd: string, platform: RemoteAgentPlatform) {
   ].join("\n");
 }
 
-const toolInstructions = (tools: readonly HandToolName[]) => `Use only these tools from the ${handMcpName} MCP server for project file and command operations: ${tools.join(", ")}. ` +
+const remoteToolInstructions = (tools: readonly HandToolName[]) => `Use only these tools from the ${handMcpName} MCP server for project file and command operations: ${tools.join(", ")}. ` +
   "Match these tool names even if your provider adds a server prefix or exposes them through a tool runner. Use the hand computer's absolute paths and shell syntax. If the hand disconnects or a tool result is unknown, do not retry a write, edit or command automatically.";
+
+function toolInstructions(mode: HandMcpSession["mode"], tools: readonly HandToolName[]) {
+  if (mode === "remote") return remoteToolInstructions(tools);
+  return "Use native tools such as Read, Edit, and Grep to read, edit, and search the local mirror. " +
+    "Use the hand for git, builds, tests, and project-related Paseo commands. " +
+    "Use hand read tools for files outside the mirror or to check the hand version. " +
+    `The ${handMcpName} MCP server provides: ${tools.join(", ")}. ` +
+    "Use the hand computer's absolute paths and shell syntax for those tools. Do not automatically retry commands with unknown results.";
+}
 
 // 目录、思考档位和新建校验共用同一份读取结果；agent.catalog 不带档位，见 shared/remote-agent.ts。
 async function providerEntries(paseo: BrainApi, access: BrainAccess) {
@@ -229,20 +239,26 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     activeTools.set(agentId, calls);
     const callSignal = AbortSignal.any([signal, link.signal, stop.signal]);
     // 镜像会话里，命令类工具前推后拉。远程会话不经过钩子。
-    const command: BrainCommandContext | undefined = session.mode === "mirror" && session.mirror && HAND_COMMAND_TOOLS.has(name)
-      ? { agentId, deviceId, mirror: session.mirror, tool: name as BrainCommandContext["tool"], input, port: link.port, signal: callSignal }
-      : undefined;
     const view = name === "hand_view" ? handTools.hand_view.input.safeParse(input).data : undefined;
-    const known = view ? viewCache.known(deviceId, view) : [];
     try {
-      if (command) {
-        const blocked = await barrier.beforeHandCommand(command).catch((error: unknown) => ({
-          error: `The mirror could not sync before this command, so the command did not run. ${errorMessage(error)}`,
-        }));
-        if (signal.aborted || stop.signal.aborted) return cancelled;
-        if (blocked) return { text: blocked.error, isError: true };
+      const known = view ? viewCache.known(deviceId, view) : [];
+      let command: BrainCommandContext | undefined;
+      if (session.mode === "mirror" && session.mirror && HAND_COMMAND_TOOLS.has(name)) {
+        const identity = session.mirror;
+        try {
+          const mirror = await barrier.currentLease({ deviceId, mirror: identity, signal: callSignal });
+          callSignal.throwIfAborted();
+          command = { agentId, deviceId, mirror, tool: name as BrainCommandContext["tool"], input, port: link.port, signal: callSignal };
+          const blocked = await barrier.beforeHandCommand(command);
+          callSignal.throwIfAborted();
+          if (blocked) return { text: blocked.error, isError: true };
+        } catch (error) {
+          if (signal.aborted || stop.signal.aborted) return cancelled;
+          return { isError: true, text: `The mirror could not sync before this command, so the command did not run. ${errorMessage(error)}` };
+        }
       }
       const assembler = new ToolResultAssembler({
+        inputCount: view?.images.length ?? 0,
         resolve: (etag) => viewCache.get(deviceId, etag),
         onImage: view && ((image) => viewCache.put(deviceId, view, image)),
       });
@@ -277,7 +293,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     if (!owner.success || request.purpose !== "interactive" || isHandProviderId(request.provider)) return;
     const workspace = await workspaceOf(owner.data);
     if (!workspace || await realpath(workspace.cwd) !== await realpath(request.cwd)) return;
-    const lease = await mcp.issue(request.agentId, owner.data.deviceId, owner.data.delivery ? "stdio" : "http", sessionOf(owner.data));
+    const lease = await mcp.issue(request.agentId, owner.data.deviceId, owner.data.delivery ? "stdio" : "http", sessionOf(owner.data, request.metadata));
     return {
       ...request,
       env: { ...request.env, ...lease.env },
@@ -370,8 +386,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         const owner = ownerSchema.parse({
           deviceId, handCwd: input.handCwd, handPlatform: input.handPlatform,
           ...(family !== "claude" && { delivery: promptPrefix ? "stdio-prompt" : "stdio-system" }),
-          ...(input.mirror && { mode: "mirror", mirror: { mirrorId: input.mirror.mirrorId, generation: input.mirror.generation } }),
-          ...(!sameTools(tools, LEGACY_HAND_TOOLS) && { tools }),
+          ...(input.mirror && { mode: "mirror", mirror: { mirrorId: input.mirror.mirrorId } }),
         });
         const place = await workspaceOf(owner, input.mirror?.summary);
         if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
@@ -383,10 +398,12 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         callSignal.throwIfAborted();
         if (!allowsProvider(access, input.provider)) throw new Error("This brain provider is no longer allowed.");
         const agent = await workspace.agents.create({
-          agentId: randomUUID(), title: input.title, metadata: { [ownerKey]: owner },
+          agentId: randomUUID(), title: input.title, metadata: {
+            [ownerKey]: owner, ...(!sameTools(tools, LEGACY_HAND_TOOLS) && { [toolSetKey]: tools }),
+          },
           config: {
             provider: `${input.provider}/${input.model}`, modeId, thinkingOptionId: input.thinkingOptionId,
-            ...(!promptPrefix && { systemPrompt: `${context}\n${toolInstructions(tools)}` }),
+            ...(!promptPrefix && { systemPrompt: `${context}\n${toolInstructions(owner.mode ?? "remote", tools)}` }),
           },
         });
         return { agentId: agent.id, modeId };
@@ -405,7 +422,8 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
             if (owner.delivery === "stdio-prompt" && !state.lastUserMessageAt) {
               const place = await workspaceOf(owner);
               if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
-              const prefix = `${place.context}\n${toolInstructions(sessionOf(owner).tools)}\n\nUser request:\n`;
+              const { mode, tools } = sessionOf(owner, state.metadata);
+              const prefix = `${place.context}\n${toolInstructions(mode, tools)}\n\nUser request:\n`;
               // 先持久化边界，再让带前缀的消息进入时间线。只保存标识和长度，不复制用户正文。
               await agent.setMetadata({ [promptPrefixKey]: { clientMessageId: input.clientMessageId, length: prefix.length } });
               input = { ...input, text: prefix + input.text };
@@ -450,7 +468,12 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
 
   return {
     attach,
+    revokeDevice(deviceId: string) {
+      links.get(deviceId)?.close(); // 先取消在途调用，避免缓存清理后又写入。
+      viewCache.clear(deviceId);
+    },
     async close() {
+      for (const link of links.values()) link.close();
       viewCache.clear();
       await mcp.close();
     },

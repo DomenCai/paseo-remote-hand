@@ -8,9 +8,11 @@ export function toRemoteJson(value: unknown) {
 
 export async function remoteRequest<M extends RemoteAgentRequest>(
   port: RemoteAgentPort, method: M, params: z.input<(typeof remoteAgentRequests)[M]["input"]>, signal?: AbortSignal,
+  options?: Parameters<RemoteAgentPort["request"]>[3],
 ): Promise<z.output<(typeof remoteAgentRequests)[M]["output"]>> {
   const schema = remoteAgentRequests[method];
-  const result = await port.request(method, toRemoteJson(schema.input.parse(params)), signal);
+  const payload = toRemoteJson(schema.input.parse(params));
+  const result = await (options === undefined ? port.request(method, payload, signal) : port.request(method, payload, signal, options));
   return schema.output.parse(result) as z.output<(typeof remoteAgentRequests)[M]["output"]>;
 }
 

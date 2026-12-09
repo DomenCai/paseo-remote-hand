@@ -8,7 +8,7 @@ import { mcpContent, ToolResultAssembler, toolResultEvents } from "./tool-result
 
 const etag = (n: number) => String(n).repeat(16);
 const image = (bytes: number, n = 1): HandToolImage => ({
-  etag: etag(n), mimeType: "image/png", width: 10, height: 20, data: randomBytes(bytes), caption: `/img/${n}.png (10x20)`,
+  index: n - 1, etag: etag(n), mimeType: "image/png", width: 10, height: 20, data: randomBytes(bytes), caption: `/img/${n}.png (10x20)`,
 });
 
 test("没有图片时只有一个 result 事件，与旧版相同", () => {
@@ -24,7 +24,7 @@ test("图片逐张分块传输，每个事件都在流的单事件上限内，br
   const cached = image(100, 2);
   const events = toolResultEvents({
     text: "2 images", isError: false,
-    images: [big, { etag: cached.etag, notModified: true, caption: "cached caption" }],
+    images: [big, { index: 1, etag: cached.etag, notModified: true, caption: "cached caption" }],
   });
   assert.deepEqual(events.map(({ type }) => type), ["image", "image_chunk", "image_chunk", "image_chunk", "image_not_modified", "result"]);
   for (const event of events) {
@@ -56,8 +56,25 @@ test("缓存里已没有的图片不中断调用，正文提示模型重新查�
   assert.match(result!.text, /^done\nImage 1 is no longer cached/);
 });
 
+test("原始下标跳过第一张失败的图，缓存记录的是第二张而不是第一张的裁切", () => {
+  const second = image(5, 2);
+  const input = [{ path: "/same.png", crop: { x: 0 } }, { path: "/same.png", crop: { x: 10 } }];
+  const saved: unknown[] = [];
+  const assembler = new ToolResultAssembler({ inputCount: input.length, onImage: ({ index, etag }) => saved.push([input[index], etag]) });
+  for (const event of toolResultEvents({ text: "first failed", isError: false, images: [second] })) {
+    assembler.push(remoteToolEvents.parse(event));
+  }
+  assert.deepEqual(saved, [[input[1], second.etag]]);
+  const hit = new ToolResultAssembler({ inputCount: 1, resolve: () => second });
+  hit.push({ type: "image_not_modified", index: 0, etag: second.etag });
+  assert.equal(hit.push({ type: "result", text: "", isError: false })?.images?.[0].index, 0);
+});
+
 test("顺序错乱、超出限额或缺块时抛错，由调用方按结果未知处理", () => {
-  assert.throws(() => new ToolResultAssembler().push({ type: "image_not_modified", index: 1, etag: etag(1) }), /out of order/);
+  const order = new ToolResultAssembler();
+  order.push({ type: "image_not_modified", index: 1, etag: etag(1) });
+  assert.throws(() => order.push({ type: "image_not_modified", index: 1, etag: etag(1) }), /out of order/);
+  assert.throws(() => new ToolResultAssembler({ inputCount: 1 }).push({ type: "image_not_modified", index: 1, etag: etag(1) }), /outside the input/);
   assert.throws(() => new ToolResultAssembler().push({
     type: "image", index: 0, etag: etag(1), mimeType: "image/png", width: 1, height: 1, byteLength: HAND_VIEW_LIMITS.maxImageBytes + 1,
   }), /size limit/);

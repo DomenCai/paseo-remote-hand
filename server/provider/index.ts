@@ -1,4 +1,5 @@
 import { realpath, stat } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderModel, ProviderMode, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
@@ -7,7 +8,7 @@ import { handToolSet } from "../../shared/hand-tools.ts";
 import { formatMirrorError, MirrorIdentitySchema, type SessionMode } from "../../shared/mirror.ts";
 import {
   remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
-  type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
+  type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort, type RemoteTurnEnd,
 } from "../../shared/remote-agent.ts";
 import { handProviderId, mirrorProviderId } from "../../shared/settings.ts";
 import { DirectLinkLost } from "../direct/selected-port.ts";
@@ -41,7 +42,7 @@ const persistenceSchema = z.strictObject({
   // 只有镜像会话写入；远程会话的持久化数据与旧版相同。缺少 mode 一律视为远程模式。
   mode: z.literal("mirror").optional(),
   mirror: MirrorIdentitySchema.optional(),
-});
+}).refine(({ mode, mirror }) => (mode === "mirror") === (mirror !== undefined));
 type CreateRequest = z.input<(typeof remoteAgentRequests)["agent.create"]["input"]>;
 type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
   /** 由注册的 provider 决定：remote-hand-<id> 是 remote，remote-hand-<id>-mirror 是 mirror。 */
@@ -58,7 +59,7 @@ type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
   opened?: string;
   history: "replay" | "skip";
   cursor?: RemoteAgentCursor;
-  source?: { port: RemoteAgentPort; lifetime: AbortController; ready: boolean };
+  source?: { port: RemoteAgentPort; lifetime: AbortController; ready: boolean; syncing: boolean };
   activeTurn?: string;
   waiting: boolean;
   endedTurns: Set<string>;
@@ -71,6 +72,8 @@ type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
 };
 
 const brainDefaultMode = "remote-hand:brain-default";
+
+const mirrorUnsupported = () => formatMirrorError("unsupported", "This brain does not support mirror sessions. Update Remote Hand on the brain; pending writeback is kept.");
 
 const notices = {
   waiting: { id: "remote-hand.waiting", title: "等待本机", severity: "warning" as const },
@@ -143,13 +146,14 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
   async function settleTurnEnd(session: Session, port: RemoteAgentPort, event: RemoteAgentEvent, signal: AbortSignal): Promise<RemoteAgentEvent> {
     const { agentId, mirror } = session;
     if (session.mode !== "mirror" || !agentId || !mirror) return event;
-    const ending = event.type === "turn" && event.state !== "started" && !session.endedTurns.has(event.turnId)
-      ? { turnId: event.turnId, state: event.state }
-      : event.type === "ready" && session.activeTurn && session.activeTurn !== event.activeTurnId
-        ? { turnId: session.activeTurn, state: event.error ? "failed" as const : "completed" as const }
-        : undefined;
+    let ending: RemoteTurnEnd | undefined;
+    if (event.type === "turn" && event.state !== "started" && !session.endedTurns.has(event.turnId)) {
+      ending = { ...event, state: event.state };
+    } else if (event.type === "ready" && session.activeTurn && session.activeTurn !== event.activeTurnId) {
+      ending = { type: "turn", turnId: session.activeTurn, state: event.error ? "failed" : "completed", error: event.error, usage: event.usage };
+    }
     if (!ending) return event;
-    const outcome = await barrier.beforeTurnEnd({ ...hookContext(session, port, signal), agentId, mirror, ...ending });
+    const outcome = await barrier.beforeTurnEnd({ ...hookContext(session, port, signal), agentId, mirror, ending });
     if (!outcome?.error) return event;
     if (event.type === "turn") return { ...event, state: "failed", error: outcome.error };
     return event.type === "ready" ? { ...event, error: outcome.error } : event;
@@ -260,10 +264,18 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
       waitForHand(session);
       return;
     }
-    const source = { port, lifetime: new AbortController(), ready: false };
+    if (session.mode === "mirror" && !peerSupports(port, "mirror-v1")) {
+      // 恢复和重连都停住：不订阅、不触碰待写回记录，等支持镜像的端口回来。
+      ready(session);
+      notice(session, "waiting", mirrorUnsupported());
+      session.waiting = true;
+      return;
+    }
+    const source = { port, lifetime: new AbortController(), ready: false, syncing: false };
     session.source = source;
     const signal = AbortSignal.any([source.lifetime.signal, session.lifetime.signal, port.signal]);
     void (async () => {
+      let handlingMirrorEvent = false;
       try {
         for await (const message of port.open("agent.events", toRemoteJson({
           agentId, cursor: session.cursor, history: session.history,
@@ -272,10 +284,19 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
           signal.throwIfAborted();
           if (session.source !== source) return;
           let event = remoteAgentStreams["agent.events"].event.parse(message);
-          if (session.mode === "mirror") {
+          if (session.mode === "mirror" && session.mirror && (event.type === "ready" || (event.type === "turn" && event.state !== "started"))) {
+            // 写回期间不能接受下一条提示，否则可能把下一轮误当成上一轮的追加消息。
+            handlingMirrorEvent = true;
+            source.syncing = true;
+            if (event.type === "ready") {
+              const recovered = await barrier.recover({ ...hookContext(session, port, signal), agentId, mirror: session.mirror, activeTurnId: event.activeTurnId });
+              signal.throwIfAborted();
+              for (const ended of recovered) turn(session, ended);
+            }
             event = await settleTurnEnd(session, port, event, signal);
             signal.throwIfAborted();
-            if (session.source !== source) return;
+            source.syncing = false;
+            handlingMirrorEvent = false;
           }
           receive(session, event);
         }
@@ -283,6 +304,16 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
       } catch (error) {
         if (signal.aborted || session.source !== source) return;
         source.ready = false;
+        if (handlingMirrorEvent && !(error instanceof DirectLinkLost)) {
+          // 可重试的写回错误即使未断开 relay，也重新订阅并按持久记录恢复，不重发 prompt。
+          waitForHand(session, errorMessage(error));
+          try { await delay(1000, undefined, { signal }); } catch { return; }
+          if (signal.aborted || session.source !== source) return;
+          session.source = undefined;
+          source.lifetime.abort();
+          drive(session);
+          return;
+        }
         if (error instanceof DirectLinkLost) {
           // 断开的事件流无法保留，从最后的游标新订阅；不重发 prompt 或工具。
           session.source = undefined;
@@ -546,13 +577,12 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
     let request = create;
     if (session.mode === "mirror") {
       // 顺序固定：确认对端支持 →（钩子内）核对授权 → 拿写锁 → 首次同步完成 → 创建 agent。不降级成远程模式。
-      if (!peerSupports(port, "mirror-v1")) {
-        throw new Error(formatMirrorError("unsupported", "This brain does not support mirror sessions. Update Remote Hand on the brain, or use the remote provider."));
-      }
-      const mirror = await barrier.beforeCreate(hookContext(session, port, session.lifetime.signal));
+      if (!peerSupports(port, "mirror-v1")) throw new Error(mirrorUnsupported());
+      const signal = AbortSignal.any([session.lifetime.signal, port.signal]);
+      const mirror = await barrier.beforeCreate(hookContext(session, port, signal));
       if (!mirror) throw new Error(formatMirrorError("unsupported", "Mirror sessions are not available in this version of Remote Hand."));
-      session.lifetime.signal.throwIfAborted();
-      session.mirror = { mirrorId: mirror.mirrorId, generation: mirror.generation };
+      signal.throwIfAborted();
+      session.mirror = { mirrorId: mirror.mirrorId };
       request = { ...create, mode: "mirror", mirror };
     }
     const created = await remoteRequest(port, "agent.create", request, session.lifetime.signal);
@@ -575,9 +605,13 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
     };
     let source = session.source;
     let release: (() => void) | undefined;
+    let mirrorPromptSent = false;
     try {
       const existing = session.agentId;
+      const port = bindings.get(session.brainId)?.port;
+      if (existing && session.mode === "mirror" && port && !peerSupports(port, "mirror-v1")) throw new Error(mirrorUnsupported());
       if (existing && !source?.ready) throw new Error("等待本机：请在连接恢复后再发送提示。");
+      if (source?.syncing) throw new Error("镜像正在写回或恢复，请等同步结束再发提示。");
       if (prompt.input.type !== "message" || prompt.delivery !== "auto" || prompt.outputSchema !== undefined ||
           prompt.input.content.some(({ type }) => type !== "text" && type !== "image")) {
         throw new Error("Remote Hand currently supports text and image messages.");
@@ -589,22 +623,31 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
       source = target.source;
       const content = prompt.input.content;
       let text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
-      if (session.mode === "mirror" && session.mirror) {
-        // 每轮开始前把 hand 的改动拉进镜像；运行中追加消息时由钩子跳过。
-        const prepared = await barrier.beforePrompt({
-          ...hookContext(session, source.port, AbortSignal.any([session.lifetime.signal, source.lifetime.signal])),
-          agentId: target.agentId, mirror: session.mirror, firstTurn: !existing, running: session.activeTurn !== undefined,
-        });
+      const mirrorPrompt = session.mode === "mirror" && session.mirror && {
+        ...hookContext(session, source.port, AbortSignal.any([session.lifetime.signal, source.lifetime.signal, source.port.signal])),
+        agentId: target.agentId, mirror: session.mirror, clientMessageId: prompt.clientMessageId,
+      };
+      if (mirrorPrompt) {
+        const prepared = await barrier.beforePrompt({ ...mirrorPrompt, firstTurn: !existing, running: session.activeTurn !== undefined });
+        mirrorPrompt.signal.throwIfAborted();
         if (prepared?.prependText) text = `${prepared.prependText}\n\n${text}`;
       }
+      mirrorPromptSent = Boolean(mirrorPrompt);
       const result = await remoteRequest(source.port, "agent.prompt", {
         agentId: target.agentId, clientMessageId: prompt.clientMessageId,
         text,
         images: content.flatMap((part) => part.type === "image" ? [{ data: part.data, mimeType: part.mimeType }] : []),
       }, source.lifetime.signal);
+      if (mirrorPrompt) await barrier.afterPrompt({ ...mirrorPrompt, receipt: result });
       emit(result);
     } catch (error) {
-      emit({ type: "failed", error: { message: source?.port.signal.aborted ?
+      if (mirrorPromptSent && source && session.source === source && !source.port.signal.aborted) {
+        // 未能确认提示，重订阅以补查已持久化的 intent，而不是重发。
+        session.source = undefined;
+        source.lifetime.abort();
+        drive(session);
+      }
+      emit({ type: "failed", error: { message: mirrorPromptSent || source?.port.signal.aborted ?
         "提示发送结果未知。重连后请先核对时间线。" : errorMessage(error) } });
     } finally {
       if (release) {

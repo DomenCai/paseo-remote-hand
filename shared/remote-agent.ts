@@ -70,11 +70,14 @@ export const remoteAgentEvents = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("history_gap") }),
 ]);
 export type RemoteAgentEvent = z.infer<typeof remoteAgentEvents>;
+type TurnEvent = Extract<RemoteAgentEvent, { type: "turn" }>;
+export type RemoteTurnEnd = TurnEvent & { state: Exclude<TurnEvent["state"], "started"> };
 // 一张图拆成 image（头）和若干 image_chunk，单个流事件的 JSON 不超过 512 KiB；result 永远是最后一个事件。
 // 只有 hand_view 会产生图片事件，而 brain 只对宣告了 hand-view 的 hand 提供这个工具，旧版 brain 不会收到。
 // 编解码见 server/tool-result.ts。
 export const TOOL_IMAGE_CHUNK_BYTES = 256 * 1024;
 const etag = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/);
+// 输入 images 的原始下标，可跳过失败项；同一张图的头、分块和引用使用这一个下标。
 const imageIndex = z.int().nonnegative();
 export const remoteToolEvents = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("output"), chunk: z.string() }),
@@ -113,6 +116,16 @@ export const remoteAgentRequests = {
     output: z.discriminatedUnion("type", [
       z.strictObject({ type: z.literal("turn"), turnId: id }),
       z.strictObject({ type: z.literal("completed") }),
+    ]),
+  },
+  // L4 在 brain 端恢复已受理的提示，不重发 prompt；仅属于该设备的镜像会话可查。
+  "mirror.turn-status": {
+    input: agent.extend({ clientMessageId: id }),
+    output: z.discriminatedUnion("state", [
+      z.strictObject({ state: z.literal("unobserved") }),
+      z.strictObject({ state: z.literal("no_turn") }),
+      z.strictObject({ state: z.literal("active"), turnId: id }),
+      z.strictObject({ state: z.literal("ended"), turnId: id, outcome: z.enum(["completed", "failed", "canceled"]).optional() }),
     ]),
   },
   "agent.cancel": { input: agent, output: empty },

@@ -1,6 +1,8 @@
 import type { HandToolName, HandToolResult } from "../../shared/hand-tools.ts";
-import type { MirrorCreate, MirrorIdentity, MirrorSummary } from "../../shared/mirror.ts";
-import type { RemoteAgentPlatform, RemoteAgentPort } from "../../shared/remote-agent.ts";
+import type { MirrorCreate, MirrorIdentity, MirrorLease, MirrorSummary } from "../../shared/mirror.ts";
+import type { z } from "zod";
+import type { RemoteAgentPlatform, RemoteAgentPort, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
+import { mirrorError } from "./errors.ts";
 
 // 镜像会话的同步时机。调用点已经插在真实位置上，只对镜像会话调用，远程会话完全不经过这里：
 // - hand：server/provider/index.ts 的 createRemoteAgent（beforeCreate）、sendPrompt（beforePrompt）、
@@ -25,6 +27,9 @@ export interface HandSessionContext {
   signal: AbortSignal;
 }
 
+type MirrorSession = HandSessionContext & { agentId: string; mirror: MirrorIdentity };
+export type MirrorPromptReceipt = z.output<(typeof remoteAgentRequests)["agent.prompt"]["output"]>;
+
 export interface HandSyncBarrier {
   /**
    * createRemoteAgent 里、agent.create 之前。调用前已确认 brain 宣告了 mirror-v1。
@@ -34,20 +39,24 @@ export interface HandSyncBarrier {
   beforeCreate(context: HandSessionContext): Promise<MirrorCreate | undefined>;
   /**
    * sendPrompt 里、agent.prompt 之前，含第一轮（firstTurn 为 true，此时刚做完首次同步）。
-   * 会话运行中追加消息时 running 为 true，按设计跳过同步。
-   * 返回 prependText 时放在这次提示正文前面，例如上一轮写回冲突的说明。
+   * 非运行中：L4 按当前锁记录拿锁/续用，重新拿锁则先用 mirror.open 发布新代次再拉取；运行中追加不重拿锁。
+   * 发送前按 clientMessageId 持久化待确认提示。prependText 可附上上一轮冲突说明。
    */
-  beforePrompt(context: HandSessionContext & {
-    agentId: string; mirror: MirrorIdentity; firstTurn: boolean; running: boolean;
+  beforePrompt(context: MirrorSession & {
+    clientMessageId: string; firstTurn: boolean; running: boolean;
   }): Promise<{ prependText?: string } | undefined>;
+  /** 收到确认、允许后续流事件交付之前：持久化 turnId 的待写回记录，或确认无需开启轮次。 */
+  afterPrompt(context: MirrorSession & { clientMessageId: string; receipt: MirrorPromptReceipt }): Promise<void>;
+  /** 初订阅及重连收到 ready 时、允许新提示前：从持久记录补查并同步已结束轮次。
+   * 返回已处理的结束事件（含写回失败需改报 failed 的事件）；尚活跃的轮次只保留记录。
+   * 只把可重试的错误抛给调用方；不能依赖事件流重放 turn_completed。 */
+  recover(context: MirrorSession & { activeTurnId: string | null }): Promise<readonly RemoteTurnEnd[]>;
   /**
    * brain 报告一轮结束（completed、failed、canceled）后、交给 hand 的界面之前：先写回，再报告结束。
    * 返回 error 时这一轮以 failed 报告，文案应写明「模型已经完成，不要重跑，先处理写回」。
-   * 抛错表示没能处理（例如断线）：这个事件不交给界面，事件流按原有逻辑等待重连，重放时会再次调用。
+   * 写回前先持久化终态。抛出可重试错误时不交付事件；下次由 recover 按记录续接。
    */
-  beforeTurnEnd(context: HandSessionContext & {
-    agentId: string; mirror: MirrorIdentity; turnId: string; state: "completed" | "failed" | "canceled";
-  }): Promise<{ error?: { message: string; code?: string } } | undefined>;
+  beforeTurnEnd(context: MirrorSession & { ending: RemoteTurnEnd }): Promise<{ error?: { message: string; code?: string } } | undefined>;
 }
 
 /** brain 端放置镜像会话所需的信息，来自 agent.create 或 owner 元数据。 */
@@ -67,6 +76,8 @@ export interface BrainSyncBarrier {
    * 返回 undefined 表示这个版本不支持镜像，agent.create 报 mirror.unsupported。
    */
   placeMirror(owner: BrainMirrorOwner): Promise<{ cwd: string; project: string; context: string } | undefined>;
+  /** 每次执行命令类工具前从 brain 持久化存储读当前租约；由 mirror.open 更新，不缓存进 MCP lease。 */
+  currentLease(context: { deviceId: string; mirror: MirrorIdentity; signal: AbortSignal }): Promise<MirrorLease>;
   /**
    * 镜像会话里 hand_bash、hand_paseo 执行之前（brain MCP 的工具调用外层）。按工具和参数决定是否先推：
    * hand_bash 总是推；hand_paseo 用 classifyPaseoArgs 判断。返回 error 时不执行工具，把它作为工具错误交给模型。
@@ -79,7 +90,8 @@ export interface BrainSyncBarrier {
 export interface BrainCommandContext {
   agentId: string;
   deviceId: string;
-  mirror: MirrorIdentity;
+  /** 同一次工具执行的前后钩子复用同一份租约；过期时 hand 必须拒绝。 */
+  mirror: MirrorLease;
   tool: Extract<HandToolName, "hand_bash" | "hand_paseo">;
   /** 模型给的原始参数，尚未校验。 */
   input: unknown;
@@ -90,11 +102,14 @@ export interface BrainCommandContext {
 export const noopHandSyncBarrier: HandSyncBarrier = {
   async beforeCreate() { return undefined; },
   async beforePrompt() { return undefined; },
+  async afterPrompt() {},
+  async recover() { return []; },
   async beforeTurnEnd() { return undefined; },
 };
 
 export const noopBrainSyncBarrier: BrainSyncBarrier = {
   async placeMirror() { return undefined; },
+  async currentLease() { throw mirrorError("unsupported", "This brain does not support mirror sessions yet."); },
   async beforeHandCommand() { return undefined; },
   async afterHandCommand() { return undefined; },
 };

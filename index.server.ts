@@ -22,7 +22,7 @@ export default function contribute(server: PluginServerContext) {
   };
   const brain = new BrainService(state, Date.now, (deviceId, port) => {
     agents.attach({ deviceId, paseo: local.api, access: accessPolicy, port });
-  }, agents.activeSessions);
+  }, agents.activeSessions, agents.revokeDevice);
   const unsubscribeSessions = agents.onActiveSessionsChange(() => brain.snapshots.changed());
   const hand = new HandService(state);
   const provider = createHandProvider({

@@ -13,7 +13,8 @@ const isRef = (image: HandToolImage | HandToolImageRef): image is HandToolImageR
 export function toolResultEvents(result: HandToolResult): RemoteToolEvent[] {
   const { images, ...rest } = result;
   const events: RemoteToolEvent[] = [];
-  images?.forEach((image, index) => {
+  images?.forEach((image) => {
+    const { index } = image;
     const caption = image.caption === undefined ? {} : { caption: image.caption };
     if (isRef(image)) {
       events.push({ type: "image_not_modified", index, etag: image.etag, ...caption });
@@ -42,18 +43,22 @@ export class ToolResultAssembler {
   #images: HandToolImage[] = [];
   #missing: number[] = [];
   #pending?: Pending;
-  #next = 0;
+  #last = -1;
+  readonly #inputCount: number;
   #total = 0;
   readonly #resolve: (etag: string) => HandToolImage | undefined;
   readonly #onImage?: (image: HandToolImage) => void;
 
   constructor(options: {
     resolve?: (etag: string) => HandToolImage | undefined;
+    /** 当前 hand_view 输入的张数；供校验返回的原始下标。 */
+    inputCount?: number;
     /** 每收齐一张新图调用一次，例如写进 brain 的缓存。 */
     onImage?: (image: HandToolImage) => void;
   } = {}) {
     this.#resolve = options.resolve ?? (() => undefined);
     this.#onImage = options.onImage;
+    this.#inputCount = Math.min(options.inputCount ?? HAND_VIEW_LIMITS.maxImages, HAND_VIEW_LIMITS.maxImages);
   }
 
   push(event: RemoteToolEvent): HandToolResult | undefined {
@@ -75,9 +80,9 @@ export class ToolResultAssembler {
         pending.parts.push(part);
         pending.received += part.byteLength;
         if (pending.received === pending.header.byteLength) {
-          const { etag, mimeType, width, height, caption } = pending.header;
+          const { index, etag, mimeType, width, height, caption } = pending.header;
           const image: HandToolImage = {
-            etag, mimeType, width, height, data: Buffer.concat(pending.parts), ...(caption !== undefined && { caption }),
+            index, etag, mimeType, width, height, data: Buffer.concat(pending.parts), ...(caption !== undefined && { caption }),
           };
           this.#pending = undefined;
           this.#images.push(image);
@@ -93,7 +98,9 @@ export class ToolResultAssembler {
           return;
         }
         this.#count(cached.data.byteLength);
-        this.#images.push(event.caption === undefined ? cached : { ...cached, caption: event.caption });
+        // 同一个 etag 可能出现在别的输入位置，甚至路径不同，不沿用上一次位置和说明。
+        const { caption: _previousCaption, ...image } = cached;
+        this.#images.push({ ...image, index: event.index, ...(event.caption !== undefined && { caption: event.caption }) });
         return;
       }
       case "result": {
@@ -111,9 +118,9 @@ export class ToolResultAssembler {
 
   #start(index: number) {
     if (this.#pending) throw new Error("The hand started an image before finishing the previous one.");
-    if (index !== this.#next) throw new Error("Hand images arrived out of order.");
-    if (index >= HAND_VIEW_LIMITS.maxImages) throw new Error("The hand returned too many images.");
-    this.#next++;
+    if (index <= this.#last) throw new Error("Hand images arrived out of order.");
+    if (index >= this.#inputCount) throw new Error("Hand image index is outside the input.");
+    this.#last = index;
   }
 
   #count(bytes: number) {

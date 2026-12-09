@@ -1,5 +1,5 @@
 import type {
-  ApplyOp, BatchResult, ManifestEntry, MirrorIdentity, MirrorSkip, MirrorSummary,
+  BatchResult, MirrorBatch, MirrorLease, MirrorScan, MirrorSkip, MirrorSummary,
 } from "../../shared/mirror.ts";
 import { NotImplementedError } from "../not-implemented.ts";
 import type { MirrorLayout } from "./layout.ts";
@@ -30,27 +30,28 @@ export type BatchState =
   | { state: "in_progress" }
   | { state: "done"; result: BatchResult };
 
-/** 一个镜像目录。除 open 和 release 外，修改操作都要核对代次：比记录的旧就抛 mirror.stale_generation。 */
+/** open 之外的租约操作必须精确匹配代次；应用和清理的校验与修改须在同一临界区。 */
 export interface MirrorStore {
   readonly layout: MirrorLayout;
   /** 建立或找回镜像，记录代次。 */
-  open(identity: MirrorIdentity): Promise<{ created: boolean }>;
+  open(lease: MirrorLease): Promise<{ created: boolean }>;
   /**
    * 扫描镜像目录得到当前清单（跳过 MIRROR_CONFLICT_DIR），按游标分页，单页响应不超过 MIRROR_LIMITS.responseBytes。
    * 用 mtime + size 缓存哈希加速，但不作为覆盖依据。
    */
-  manifest(identity: MirrorIdentity, cursor: string | undefined, limit: number | undefined, signal: AbortSignal):
-    Promise<{ scanId: string; entries: ManifestEntry[]; nextCursor?: string }>;
-  /** 逐项 CAS 应用批次，按 batchId 记住结果；同一 batchId 再来时直接返回记录。 */
-  apply(identity: MirrorIdentity, batchId: string, ops: readonly ApplyOp[], cache: BlobCache, signal: AbortSignal): Promise<BatchResult>;
+  manifest(lease: MirrorLease, cursor: string | undefined, limit: number | undefined, signal: AbortSignal):
+    Promise<MirrorScan & { scanId: string; nextCursor?: string }>;
+  /** 持久化批次进度及逐项 CAS 结果；同一 batchId 再来时只续接未确认项或返回记录，不重复已确认的操作。 */
+  apply(batch: MirrorBatch, cache: BlobCache, signal: AbortSignal): Promise<BatchResult>;
+  /** 只读查询；open 推进代次后仍可以查旧批次结果，不能以旧代次执行 unknown 的批次。 */
   batch(batchId: string): Promise<BatchState>;
   /** 读镜像里文件的一段原始字节；文件不存在返回 undefined。 */
-  read(identity: MirrorIdentity, path: string, offset: number, length: number, signal: AbortSignal):
+  read(lease: MirrorLease, path: string, offset: number, length: number, signal: AbortSignal):
     Promise<{ data: Uint8Array; eof: boolean } | undefined>;
   /** 跳过清单和摘要写到 layout.meta，供 system prompt 和 agent 查询明细。 */
-  writeMetadata(identity: MirrorIdentity, page: number, final: boolean, skipped: readonly MirrorSkip[], summary?: MirrorSummary): Promise<void>;
-  /** 删除镜像目录和元数据；不存在时返回 false。 */
-  release(): Promise<boolean>;
+  writeMetadata(lease: MirrorLease, page: number, final: boolean, skipped: readonly MirrorSkip[], summary?: MirrorSummary): Promise<void>;
+  /** 匹配当前代次且无在途修改时删除，保留代次水位；不存在返回 false，代次不匹配抛 stale_generation。 */
+  release(lease: MirrorLease): Promise<boolean>;
 }
 
 /** layout 由 mirrorLayout 算出；只有 mirror.open 带项目名，brain 要把它记在 layout.meta 里，后续请求据 mirrorId 找回。 */

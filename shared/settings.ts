@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { WritebackModelStateSchema, WritebackStatusSchema } from "./mirror.ts";
 
 export const DEFAULT_RELAY = "relay.paseo.sh:443";
 
@@ -226,6 +227,21 @@ export const brains = {
     name: "brains.watch",
     input: emptyInput,
     event: z.array(BrainSchema),
+  }),
+};
+
+// L4 在 hand 注册 handler，F1 的 agent panel 用本机 params.agentId 查询。不经 relay。
+export const writebacks = {
+  list: defineRpc({
+    name: "mirror.writebacks.list",
+    input: z.strictObject({ agentId: nonEmptyString, cursor: nonEmptyString.max(1024).optional() }),
+    output: z.strictObject({
+      turns: z.array(z.strictObject({
+        agentId: nonEmptyString, turnId: nonEmptyString, at: timestamp,
+        modelState: WritebackModelStateSchema, status: WritebackStatusSchema, message: z.string().max(2000).optional(),
+      })).max(50),
+      nextCursor: nonEmptyString.max(1024).optional(),
+    }),
   }),
 };
 

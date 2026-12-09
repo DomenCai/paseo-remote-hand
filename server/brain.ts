@@ -68,15 +68,17 @@ export class BrainService {
   readonly #now: () => number;
   readonly #attach?: (deviceId: string, port: ConnectionPort) => void;
   readonly #activeSessions?: (deviceId: string) => number;
+  readonly #onRevoke?: (deviceId: string) => void;
 
   constructor(
     store: StateStore, now = Date.now, attach?: (deviceId: string, port: ConnectionPort) => void,
-    activeSessions?: (deviceId: string) => number,
+    activeSessions?: (deviceId: string) => number, onRevoke?: (deviceId: string) => void,
   ) {
     this.#store = store;
     this.#now = now;
     this.#attach = attach;
     this.#activeSessions = activeSessions;
+    this.#onRevoke = onRevoke;
   }
 
   start(): void {
@@ -160,6 +162,7 @@ export class BrainService {
     this.#store.update((state) => { delete state.devices[deviceId]; });
     const peers = this.#peers.get(deviceId);
     this.#peers.delete(deviceId);
+    this.#onRevoke?.(deviceId);
     for (const peer of peers ?? []) void peer.notifyRevoked();
     this.snapshots.changed();
   }

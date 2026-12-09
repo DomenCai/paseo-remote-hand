@@ -147,6 +147,8 @@ export interface HandToolOutputs {
 
 /** 一张缩放后的图片。data 是原始字节，不是 base64。 */
 export interface HandToolImage {
+  /** 在 hand_view 原始 images 输入里的位置（从 0 开始）；失败的图片可以跳过。 */
+  index: number;
   /** hand 算出的结果标识：原图哈希、尺寸、裁剪、格式和编码器版本共同决定。brain 用它做缓存键。 */
   etag: string;
   mimeType: HandImageMimeType;
@@ -159,6 +161,7 @@ export interface HandToolImage {
 
 /** hand 判定 brain 已缓存的结果没变，只回标识，由 brain 从缓存里取图。 */
 export interface HandToolImageRef {
+  index: number;
   etag: string;
   notModified: true;
   caption?: string;

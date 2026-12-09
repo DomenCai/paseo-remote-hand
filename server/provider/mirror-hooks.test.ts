@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { ProviderEventSchema, type ProviderEvent } from "@getpaseo/plugin/server/provider";
-import type { MirrorCreate } from "../../shared/mirror.ts";
+import { ProviderEventSchema, type ProviderEvent, type ProviderInput } from "@getpaseo/plugin/server/provider";
+import { mirrorStreams, type MirrorCreate } from "../../shared/mirror.ts";
 import { createBrainAgentService } from "../brain/index.ts";
-import type { BrainSyncBarrier, HandSyncBarrier } from "../mirror/barrier.ts";
+import { legacyAgentCreate, legacyOwner, legacyToolCall } from "../legacy-wire-fixture.ts";
+import { noopBrainSyncBarrier, noopHandSyncBarrier, type BrainSyncBarrier, type HandSyncBarrier } from "../mirror/barrier.ts";
+import type { RemoteAgentPort, RemoteTurnEnd } from "../../shared/remote-agent.ts";
+import type { ViewCache } from "../brain/view-cache.ts";
 import { createHandProvider, type HandBrainDirectory } from "./index.ts";
 import { eventually, fakePaseo, loopback } from "./test-harness.ts";
 
@@ -21,39 +24,69 @@ const allTools = ["hand-paseo", "hand-view"];
 async function setup(t: TestContext, options: {
   brainCapabilities: string[]; handCapabilities: string[];
   brainBarrier?: BrainSyncBarrier; handBarrier?: HandSyncBarrier; mode?: "remote" | "mirror";
+  acp?: boolean; legacyWire?: boolean; viewCache?: ViewCache;
 }) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "mirror-hooks-test-")));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cwd = path.join(dir, "hand project");
   await mkdir(cwd);
-  const fake = fakePaseo();
-  const service = createBrainAgentService({ paseoHome: path.join(dir, "brain"), cancelAgent: async () => {}, barrier: options.brainBarrier });
+  const fake = fakePaseo([], options.acp ? { "claude-sub": "acp" } : {});
+  const service = createBrainAgentService({ paseoHome: path.join(dir, "brain"), cancelAgent: async () => {}, barrier: options.brainBarrier, viewCache: options.viewCache });
   t.after(service.registerHook(fake.hook));
   t.after(service.close);
-  const pair = loopback({ hand: options.handCapabilities, brain: options.brainCapabilities });
-  service.attach({
-    deviceId: "device-1", paseo: fake.api, port: pair.brain,
-    access: { providers: ["claude-sub"], allowDeviceModes: false, maxConcurrentPerDevice: 2 },
-  });
+  const listeners = new Set<() => void>();
+  const pairs: ReturnType<typeof loopback>[] = [];
+  let port: RemoteAgentPort;
+  function connectPair(brainCapabilities = options.brainCapabilities) {
+    const pair = loopback({ hand: options.handCapabilities, brain: brainCapabilities });
+    pairs.push(pair);
+    const brain = pair.brain;
+    service.attach({
+      deviceId: "device-1", paseo: fake.api, port: !options.legacyWire ? brain : {
+        ...brain, open(method, params, signal) {
+          if (method === "tool.call") legacyToolCall.parse(params);
+          return brain.open(method, params, signal);
+        },
+      },
+      access: { providers: ["claude-sub"], allowDeviceModes: false, maxConcurrentPerDevice: 2 },
+    });
+    const hand = pair.hand;
+    port = !options.legacyWire ? hand : {
+      ...hand, request(method, params, signal, requestOptions) {
+        if (method === "agent.create") legacyAgentCreate.parse(params);
+        return hand.request(method, params, signal, requestOptions);
+      },
+    };
+    for (const listener of listeners) listener();
+    return pair;
+  }
+  const pair = connectPair();
   const directory: HandBrainDirectory = {
-    listBrains: () => [{ id: "mini", allowedModels: null, port: pair.hand }],
-    subscribe: () => () => {},
+    listBrains: () => [{ id: "mini", allowedModels: null, port }],
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     async readPolicy() { return { mode: "full" }; },
     async authorizeProject() {},
   };
-  const hand = createHandProvider(directory, { barrier: options.handBarrier });
-  t.after(async () => { pair.disconnect(); await hand.dispose(); });
+  function buildProvider() {
+    const hand = createHandProvider(directory, { barrier: options.handBarrier });
+    t.after(hand.dispose);
+    return hand;
+  }
+  const hand = buildProvider();
+  t.after(() => { for (const pair of pairs) pair.disconnect(); });
   const registration = hand.registration("mini", "Mac mini", options.mode ?? "remote");
-  const connection = await registration.connect({ versions: [1], capabilities: ["prompt.message", "permission", "session.persistence"] });
+  const connectProvider = (reg = registration) => reg.connect({ versions: [1], capabilities: ["prompt.message", "permission", "session.persistence"] });
+  const connection = await connectProvider();
   const events: ProviderEvent[] = [];
   connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
   const get = <K extends ProviderEvent["type"]>(type: K, predicate: (event: Extract<ProviderEvent, { type: K }>) => boolean = () => true) =>
     events.find((event): event is Extract<ProviderEvent, { type: K }> =>
       event.type === type && predicate(event as Extract<ProviderEvent, { type: K }>));
-  await connection.send({
-    type: "session.open", requestId: "open", sessionId: "s1", history: "skip",
+  const open = (target = connection, persistence?: Extract<ProviderInput, { type: "session.open" }>["persistence"]) => target.send({
+    type: "session.open", requestId: "open", sessionId: "s1", history: "skip", persistence,
     config: { cwd, model: "claude-sub/claude/sonnet", env: {}, mcpServers: {}, settings: {}, persist: true },
   });
+  await open();
   await eventually(() => get("session.ready"), JSON.stringify(events));
   async function prompt(id: string, text: string) {
     await connection.send({ type: "session.prompt", sessionId: "s1", prompt: {
@@ -61,7 +94,7 @@ async function setup(t: TestContext, options: {
     } });
     return get("session.prompt_result", (event) => event.clientMessageId === id)!.result;
   }
-  return { dir, cwd, fake, pair, registration, events, get, prompt };
+  return { dir, cwd, fake, service, pair, registration, events, get, prompt, hand, open, buildProvider, connectProvider, connectPair };
 }
 
 async function mcpClient(t: TestContext, launch: PluginSessionOpenRequest) {
@@ -82,17 +115,19 @@ test("远程会话：不宣告新能力时元数据、工具集与旧版相同�
     get: (object, key) => (...args: unknown[]) => { calls.push(`${name}.${String(key)}`); return (object as never)[key]?.call(object, ...args); },
   });
   const { fake, prompt, registration } = await setup(t, {
-    brainCapabilities: [], handCapabilities: [],
+    brainCapabilities: [], handCapabilities: [], legacyWire: true,
     brainBarrier: spy("brain", {} as BrainSyncBarrier), handBarrier: spy("hand", {} as HandSyncBarrier),
   });
   assert.equal(registration.id, "remote-hand-mini");
   assert.equal((await prompt("m1", "hi")).type, "turn");
   const [record] = fake.records.values();
-  assert.deepEqual(Object.keys(ownerOf(record)).sort(), ["deviceId", "handCwd", "handPlatform"]);
+  assert.deepEqual(legacyOwner.parse(ownerOf(record)), ownerOf(record));
+  assert.equal(record.opts.config.systemPrompt, remotePrompt(record.snapshot().metadata!, ""));
   const client = await mcpClient(t, record.launch!);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), ["hand_bash", "hand_edit", "hand_glob", "hand_grep", "hand_read", "hand_write"]);
-  await client.callTool({ name: "hand_bash", arguments: { command: "true" } });
+  const result = await client.callTool({ name: "hand_glob", arguments: { pattern: "*" } });
+  assert.equal(result.isError, false);
   assert.deepEqual(calls, []);
 });
 
@@ -101,11 +136,20 @@ test("远程会话：hand 宣告新能力时工具集在创建时固定写入元
   await prompt("m1", "hi");
   const [record] = fake.records.values();
   const expected = ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view"];
-  assert.deepEqual(ownerOf(record).tools, expected);
+  assert.deepEqual(legacyOwner.parse(ownerOf(record)), ownerOf(record));
+  assert.deepEqual(record.opts.metadata!["remote-hand.tools"], expected);
   assert.match(record.opts.config.systemPrompt ?? "", /hand_bash, hand_paseo, hand_view\./);
   const client = await mcpClient(t, record.launch!);
   assert.deepEqual((await client.listTools()).tools.map(({ name }) => name), expected);
 });
+
+const remotePrompt = (metadata: Record<string, unknown>, suffix: string) => {
+  const { handPlatform, handCwd } = legacyOwner.parse(metadata["remote-hand.session"]);
+  return `The project is on the user's hand computer (${handPlatform}). The absolute project path is ${JSON.stringify(handCwd)}.\n` +
+    "Your current working directory on the brain is an empty placeholder. It does not contain the project.\n" +
+    "Use only these tools from the remote-hand MCP server for project file and command operations: hand_read, hand_write, hand_edit, hand_glob, hand_grep, hand_bash. " +
+    "Match these tool names even if your provider adds a server prefix or exposes them through a tool runner. Use the hand computer's absolute paths and shell syntax. If the hand disconnects or a tool result is unknown, do not retry a write, edit or command automatically." + suffix;
+};
 
 const summary = {
   textFiles: 1, textBytes: 1, skipped: {},
@@ -117,17 +161,21 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   const mirror: MirrorCreate = { mirrorId: randomUUID(), generation: 3, summary };
   let mirrorRoot = "";
   const brainBarrier: BrainSyncBarrier = {
+    ...noopBrainSyncBarrier,
+    async currentLease({ mirror: identity }) { return { ...identity, generation: mirror.generation }; },
     async placeMirror(owner) {
-      calls.push(`brain.placeMirror:${owner.mirror.generation}:${owner.summary ? "summary" : "-"}`);
+      calls.push(`brain.placeMirror:${owner.summary ? "summary" : "-"}`);
       return { cwd: mirrorRoot, project: "hand project", context: "MIRROR CONTEXT" };
     },
     async beforeHandCommand({ tool }) { calls.push(`brain.beforeHandCommand:${tool}`); return undefined; },
     async afterHandCommand({ tool, result }) { calls.push(`brain.afterHandCommand:${tool}:${result.isError}`); return { appendText: "pulled 0 files" }; },
   };
   const handBarrier: HandSyncBarrier = {
+    ...noopHandSyncBarrier,
     async beforeCreate({ cwd }) { calls.push(`hand.beforeCreate:${path.basename(cwd)}`); return mirror; },
-    async beforePrompt({ firstTurn, running }) { calls.push(`hand.beforePrompt:${firstTurn}:${running}`); return { prependText: "NOTE" }; },
-    async beforeTurnEnd({ turnId, state }) {
+    async beforePrompt({ clientMessageId, firstTurn, running }) { calls.push(`hand.beforePrompt:${clientMessageId}:${firstTurn}:${running}`); return { prependText: "NOTE" }; },
+    async afterPrompt({ clientMessageId, receipt }) { calls.push(`hand.afterPrompt:${clientMessageId}:${receipt.type === "turn" ? receipt.turnId : "-"}`); },
+    async beforeTurnEnd({ ending: { turnId, state } }) {
       calls.push(`hand.beforeTurnEnd:${turnId}:${state}`);
       return { error: { message: "模型已经完成，不要重跑，先处理写回。", code: "mirror.conflict" } };
     },
@@ -140,14 +188,17 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   assert.equal((await ctx.prompt("m1", "hello")).type, "turn");
   const [record] = ctx.fake.records.values();
   assert.deepEqual(ownerOf(record).mode, "mirror");
-  assert.deepEqual(ownerOf(record).mirror, { mirrorId: mirror.mirrorId, generation: 3 });
-  assert.match(record.opts.config.systemPrompt ?? "", /^MIRROR CONTEXT\n.*hand_read, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view\./);
+  assert.deepEqual(ownerOf(record).mirror, { mirrorId: mirror.mirrorId });
+  const prompt = record.opts.config.systemPrompt ?? "";
+  assert.match(prompt, /^MIRROR CONTEXT\nUse native tools such as Read, Edit, and Grep/);
+  assert.match(prompt, /hand_read, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view\./);
+  assert.doesNotMatch(prompt, /Use only these tools/);
   const row = (record.handle.timeline as unknown as { refetch: () => Promise<{ entries: { item: { type: string; text?: string } }[] }> });
   const [message] = (await row.refetch()).entries;
   assert.equal(message.item.text, "NOTE\n\nhello");
   const persisted = ctx.get("session.persistence")!.persistence.data as Record<string, unknown>;
   assert.equal(persisted.mode, "mirror");
-  assert.deepEqual(persisted.mirror, { mirrorId: mirror.mirrorId, generation: 3 });
+  assert.deepEqual(persisted.mirror, { mirrorId: mirror.mirrorId });
 
   const client = await mcpClient(t, record.launch!);
   const names = (await client.listTools()).tools.map(({ name }) => name);
@@ -168,9 +219,10 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   assert.match(ended.error?.message ?? "", /不要重跑/);
   assert.deepEqual(calls, [
     "hand.beforeCreate:hand project",
-    "brain.placeMirror:3:summary",
-    "brain.placeMirror:3:-", // 创建 agent 时 openHook 核对工作目录
-    "hand.beforePrompt:true:false",
+    "brain.placeMirror:summary",
+    "brain.placeMirror:-", // 创建 agent 时 openHook 核对工作目录
+    "hand.beforePrompt:m1:true:false",
+    "hand.afterPrompt:m1:turn-1",
     "brain.beforeHandCommand:hand_bash",
     "brain.afterHandCommand:hand_bash:false",
     "hand.beforeTurnEnd:turn-1:completed",
@@ -181,7 +233,7 @@ test("镜像会话：brain 没宣告 mirror-v1 时在同步之前就报错，不
   let created = false;
   const ctx = await setup(t, {
     brainCapabilities: [], handCapabilities: [], mode: "mirror",
-    handBarrier: { async beforeCreate() { created = true; return undefined; }, async beforePrompt() { return undefined; }, async beforeTurnEnd() { return undefined; } },
+    handBarrier: { ...noopHandSyncBarrier, async beforeCreate() { created = true; return undefined; } },
   });
   const result = await ctx.prompt("m1", "hello");
   assert.equal(result.type, "failed");
@@ -199,4 +251,168 @@ test("镜像会话：默认钩子下 hand 报不支持；brain 默认拒绝 mirr
     mode: "mirror", mirror: { mirrorId: randomUUID(), generation: 1, summary },
   }), /mirror\.unsupported/);
   assert.equal(ctx.fake.records.size, 0);
+});
+
+test("镜像会话：第二轮重拿锁后，同一个 MCP 使用新代次，迟到请求被拒", { timeout: 10_000 }, async (t) => {
+  const mirrorId = randomUUID();
+  let generation = 0;
+  let held = false;
+  let firstLease: { mirrorId: string; generation: number } | undefined;
+  let mirrorRoot = "";
+  const handBarrier: HandSyncBarrier = {
+    ...noopHandSyncBarrier,
+    async beforeCreate() { held = true; return { mirrorId, generation: ++generation, summary }; },
+    async beforePrompt({ firstTurn }) { if (!firstTurn) { assert.equal(held, false); held = true; generation++; } return undefined; },
+    async beforeTurnEnd() { held = false; return undefined; },
+  };
+  const brainBarrier: BrainSyncBarrier = {
+    ...noopBrainSyncBarrier,
+    async placeMirror() { return { cwd: mirrorRoot, project: "repo", context: "Mirror" }; },
+    async currentLease({ mirror }) { return { ...mirror, generation }; },
+    async beforeHandCommand({ agentId, mirror, port, signal }) {
+      firstLease ??= mirror;
+      const params = mirrorStreams["mirror.sync"].input.parse({ ...mirror, agentId, reason: "before_command", direction: "push" });
+      for await (const raw of port.open("mirror.sync", params, signal)) {
+        const event = mirrorStreams["mirror.sync"].event.parse(raw);
+        if (event.type === "result" && event.report.error) return { error: event.report.error.detail };
+      }
+      return undefined;
+    },
+  };
+  const ctx = await setup(t, { mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"], handBarrier, brainBarrier });
+  mirrorRoot = path.join(ctx.dir, "mirror");
+  t.after(ctx.pair.hand.handle("mirror.sync", async function* (params) {
+    const lease = mirrorStreams["mirror.sync"].input.parse(params);
+    const current = held && lease.mirrorId === mirrorId && lease.generation === generation;
+    yield { type: "result", report: {
+      status: current ? "written_back" : "failed", conflicts: [], notWrittenBack: [],
+      ...(!current && { error: { code: "stale_generation", detail: "Lease is no longer current." } }),
+    } };
+  }));
+  assert.equal((await ctx.prompt("m1", "one")).type, "turn");
+  const [record] = ctx.fake.records.values();
+  const client = await mcpClient(t, record.launch!);
+  const run = () => client.callTool({ name: "hand_bash", arguments: { command: process.platform === "win32" ? "Write-Output ran" : "printf ran" } });
+  assert.equal((await run()).isError, false);
+  assert.equal(firstLease?.generation, 1);
+  record.finish("completed");
+  await eventually(() => ctx.get("session.turn", ({ state }) => state === "completed"), "first turn settled");
+  assert.equal(held, false);
+  assert.equal((await ctx.prompt("m2", "two")).type, "turn");
+  assert.equal(generation, 2);
+  const delayed = ctx.pair.brain.open("mirror.sync", { ...firstLease!, agentId: record.handle.id, reason: "before_command", direction: "push" });
+  let delayedCode: string | undefined;
+  for await (const raw of delayed) {
+    const event = mirrorStreams["mirror.sync"].event.parse(raw);
+    if (event.type === "result") delayedCode = event.report.error?.code;
+  }
+  assert.equal(delayedCode, "stale_generation");
+  assert.equal((await run()).isError, false);
+});
+
+test("镜像会话：在线写回失败后重订阅，从待写回记录补推而不等结束事件重放", { timeout: 10_000 }, async (t) => {
+  let pending: RemoteTurnEnd | undefined;
+  const ctx = await setup(t, {
+    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    brainBarrier: { ...noopBrainSyncBarrier, async placeMirror() { return { cwd: ctx.dir, project: "repo", context: "Mirror" }; } },
+    handBarrier: {
+      ...noopHandSyncBarrier,
+      async beforeCreate() { return { mirrorId: randomUUID(), generation: 1, summary }; },
+      async beforeTurnEnd({ ending }) { pending = ending; throw new Error("retry on this relay"); },
+      async recover() { if (!pending) return []; const saved = pending; pending = undefined; return [saved]; },
+    },
+  });
+  assert.equal((await ctx.prompt("m1", "hi")).type, "turn");
+  const [record] = ctx.fake.records.values();
+  await eventually(() => ctx.get("session.turn", (event) => event.state === "started"), "turn started");
+  record.finish("completed");
+  await eventually(() => pending, "writeback persisted");
+  assert.equal(ctx.get("session.turn", (event) => event.state === "completed"), undefined);
+  await eventually(() => ctx.get("session.turn", (event) => event.state === "completed"), "recovered ending");
+  assert.equal(ctx.pair.hand.signal.aborted, false);
+  assert.equal(ctx.pair.opened.filter((method) => method === "agent.events").length, 2);
+});
+
+test("镜像会话：重启后遇到降级端不订阅；支持镜像的端口回来才从磁盘续接", { timeout: 10_000 }, async (t) => {
+  let calls = 0;
+  let wrotePending = false;
+  const ctx = await setup(t, {
+    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    brainBarrier: { ...noopBrainSyncBarrier, async placeMirror() { return { cwd: ctx.dir, project: "repo", context: "Mirror" }; } },
+    handBarrier: {
+      ...noopHandSyncBarrier,
+      async beforeCreate() { return { mirrorId: randomUUID(), generation: 1, summary }; },
+      async beforeTurnEnd({ ending }) {
+        await writeFile(path.join(ctx.dir, "pending.json"), JSON.stringify(ending));
+        wrotePending = true;
+        throw new Error("writeback interrupted");
+      },
+      async recover() {
+        calls++;
+        const pending = await readFile(path.join(ctx.dir, "pending.json"), "utf8").catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (!pending) return [];
+        await rm(path.join(ctx.dir, "pending.json"));
+        return [JSON.parse(pending) as RemoteTurnEnd];
+      },
+    },
+  });
+  assert.equal((await ctx.prompt("m1", "hi")).type, "turn");
+  const [record] = ctx.fake.records.values();
+  await eventually(() => ctx.get("session.turn", (event) => event.state === "started"), "turn started");
+  const persistence = ctx.get("session.persistence")!.persistence;
+  record.finish("completed");
+  await eventually(() => wrotePending, "pending ending persisted");
+  await ctx.hand.dispose(); // 丢掉 activeTurn、游标和内存中的结束记录。
+  const downgrade = ctx.connectPair([]);
+  const restarted = ctx.buildProvider();
+  const connection = await ctx.connectProvider(restarted.registration("mini", "Mini", "mirror"));
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  const before = calls;
+  await ctx.open(connection, persistence);
+  assert.equal(downgrade.opened.length, 0);
+  assert.ok(events.some((event) => event.type === "session.notice" && event.notice.description?.startsWith("mirror.unsupported:")));
+  assert.equal(calls, before);
+  await readFile(path.join(ctx.dir, "pending.json"));
+  const upgraded = ctx.connectPair();
+  await eventually(() => events.find((event) => event.type === "session.turn" && event.turnId === "turn-1" && event.state === "completed"), "recover from disk");
+  assert.deepEqual(upgraded.opened, ["agent.events"]);
+  assert.equal(calls, before + 1);
+  const laterDowngrade = ctx.connectPair([]);
+  assert.equal(laterDowngrade.opened.length, 0);
+});
+
+test("ACP 首条提示按模式生成，远程前缀逐字不变", { timeout: 10_000 }, async (t) => {
+  for (const mode of ["remote", "mirror"] as const) {
+    const ctx = await setup(t, {
+      acp: true, mode, brainCapabilities: ["mirror-v1"], handCapabilities: [],
+      brainBarrier: { ...noopBrainSyncBarrier, async placeMirror() { return { cwd: ctx.dir, project: "repo", context: "Mirror" }; } },
+      handBarrier: { ...noopHandSyncBarrier, async beforeCreate() { return { mirrorId: randomUUID(), generation: 1, summary }; } },
+    });
+    assert.equal((await ctx.prompt("m1", "hi")).type, "turn");
+    const [record] = ctx.fake.records.values();
+    assert.equal(record.opts.config.systemPrompt, undefined);
+    const row = (await record.handle.timeline.refetch({ direction: "tail", limit: 1 })).entries[0].item;
+    assert.equal(row.type, "user_message");
+    if (mode === "remote") assert.equal(row.text, remotePrompt(record.snapshot().metadata!, "\n\nUser request:\nhi"));
+    else {
+      assert.match(row.text, /^Mirror\nUse native tools such as Read, Edit, and Grep/);
+      assert.doesNotMatch(row.text, /Use only these tools/);
+      assert.match(row.text, /\n\nUser request:\nhi$/);
+    }
+  }
+});
+
+test("设备撤销只清理该设备的图片缓存，不因普通换线清理", { timeout: 10_000 }, async (t) => {
+  const cleared: Array<string | undefined> = [];
+  const ctx = await setup(t, {
+    brainCapabilities: [], handCapabilities: [],
+    viewCache: { known: () => [], get: () => undefined, put() {}, clear(deviceId) { cleared.push(deviceId); } },
+  });
+  ctx.connectPair();
+  assert.deepEqual(cleared, []);
+  ctx.service.revokeDevice("device-1");
+  assert.deepEqual(cleared, ["device-1"]);
 });

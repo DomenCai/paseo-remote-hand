@@ -6,7 +6,7 @@ import { createViewCache } from "./view-cache.ts";
 test("默认的 hand_view 缓存不缓存任何结果", () => {
   const cache = createViewCache();
   const input = { images: [{ path: "/a.png" }] };
-  cache.put("device-1", input, { etag: "e".repeat(64), mimeType: "image/png", width: 1, height: 1, data: new Uint8Array([1]) });
+  cache.put("device-1", input, { index: 0, etag: "e".repeat(64), mimeType: "image/png", width: 1, height: 1, data: new Uint8Array([1]) });
   assert.deepEqual(cache.known("device-1", input), []);
   assert.equal(cache.get("device-1", "e".repeat(64)), undefined);
 });

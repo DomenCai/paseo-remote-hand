@@ -53,6 +53,7 @@ export interface HandMcpSession {
   mode: SessionMode;
   /** 只注册这些工具。 */
   tools: readonly HandToolName[];
+  /** 只保存稳定身份，不能在 MCP lease 里保存写锁代次。 */
   mirror?: MirrorIdentity;
 }
 

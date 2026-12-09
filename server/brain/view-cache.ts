@@ -8,7 +8,7 @@ export interface ViewCache {
   /** 这次调用要附带给 hand 的 etag（tool.call 的 ifNoneMatch）。返回空数组时不发送该字段。 */
   known(deviceId: string, input: HandToolInput<"hand_view">): string[];
   get(deviceId: string, etag: string): HandToolImage | undefined;
-  /** 收齐一张新图后调用。input 是这次调用的参数，供实现记录「路径和参数 → etag」以便下次 known。 */
+  /** 收齐一张新图后调用。用 input.images[image.index]（原始下标）与 max_edge 记录「路径和参数 → etag」。 */
   put(deviceId: string, input: HandToolInput<"hand_view">, image: HandToolImage): void;
   /** 设备撤销或插件关闭时清掉。 */
   clear(deviceId?: string): void;

@@ -4,6 +4,8 @@ import { test, type TestContext } from "node:test";
 import { SelectedPort } from "./direct/selected-port.ts";
 import { ProtocolError } from "./frames.ts";
 import { Peer } from "./protocol.ts";
+import { mirrorRequests } from "../shared/mirror.ts";
+import { legacyHello } from "./legacy-wire-fixture.ts";
 import { CONNECTION_WINDOW_BYTES, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES } from "./streams.ts";
 
 type Packet = { type: string; streamId?: string; bytes?: number; chunk?: string };
@@ -190,11 +192,12 @@ test("没有能力要宣告时 hello 与旧版逐字相同，双方读到空集"
 });
 
 test("新端宣告能力、对端是旧版：照常握手，新端读到空集，旧端看不到新字段", { timeout: 2000 }, async (t) => {
-  const { hand, brain, frames } = await pair(t, undefined, { hand: ["hand-paseo", "mirror-v1"] });
+  const { hand, brain, frames } = await pair(t, undefined, { hand: ["hand-paseo", "mirror-v1"], brain: [] });
   assert.deepEqual([...brain.peerCapabilities].sort(), ["hand-paseo", "mirror-v1"]);
   assert.equal(hand.peerCapabilities.size, 0);
   const hellos = frames.filter(({ type }) => type === "hello") as Array<Packet & { capabilities?: string[] }>;
   assert.deepEqual(hellos.map(({ capabilities }) => capabilities), [["hand-paseo", "mirror-v1"], undefined]);
+  assert.deepEqual(legacyHello.parse(hellos[0]), hellos[1]);
   // 握手后端口照常可用。
   brain.handle("echo", async (value) => value);
   assert.deepEqual(await hand.request("echo", { ok: true }), { ok: true });
@@ -209,7 +212,7 @@ test("双方都宣告能力时各自读到对端的集合，SelectedPort 沿用 
 
 test("hello 按非严格 schema 解析：旧版据此忽略 capabilities，本版也忽略不认识的字段并保留未知能力名", { timeout: 2000 }, async (t) => {
   const sent: string[] = [];
-  const peer = new Peer(async (text) => { sent.push(text); }, () => {});
+  const peer = new Peer(async (text) => { sent.push(text); }, () => {}, undefined, []);
   t.after(() => peer.close());
   peer.start();
   peer.receive(JSON.stringify({
@@ -227,6 +230,37 @@ test("能力名格式不对算协议错误", { timeout: 2000 }, async (t) => {
   peer.start();
   peer.receive(JSON.stringify({ type: "hello", protocolVersion: 1, pluginVersion: "9.9.9", port: true, capabilities: ["Bad Name"] }));
   await assert.rejects(peer.ready, { code: "invalid" });
+});
+
+test("批次应答丢失后复用持久化的 batchId 在新端口查询，不重复应用", { timeout: 2000 }, async (t) => {
+  const batch = { mirrorId: "e78f2cbc-8358-4334-aa18-5f24c822bab7", generation: 1,
+    batchId: "b3e1d625-9c20-47e2-926f-2c888e8a82d8", ops: [{ path: "a", expect: { type: "absent" }, next: { type: "absent" } }] };
+  const journal = JSON.stringify(batch);
+  const first = await pair(t, (from, frame, deliver) => {
+    if (from !== "brain" || frame.type !== "response") deliver();
+  });
+  const saved = new Map<string, ReturnType<(typeof mirrorRequests)["mirror.apply"]["output"]["parse"]>>();
+  let applied!: () => void;
+  const ready = new Promise<void>((resolve) => { applied = resolve; });
+  first.brain.handle("mirror.apply", async (input) => {
+    const { batchId, ops } = mirrorRequests["mirror.apply"].input.parse(input);
+    const result = mirrorRequests["mirror.apply"].output.parse({ batchId, results: ops.map(() => "applied") });
+    saved.set(batchId, result);
+    applied();
+    return result;
+  });
+  const lost = assert.rejects(first.hand.request("mirror.apply", batch), { code: "disconnected" });
+  await ready;
+  await settle(); // handler 已应用并尝试发应答，回环丢弃这一帧。
+  first.left.close();
+  await lost;
+  const second = await pair(t);
+  second.brain.handle("mirror.batch", async (input) => {
+    const query = mirrorRequests["mirror.batch"].input.parse(input);
+    return { state: "done", result: saved.get(query.batchId)! };
+  });
+  const { mirrorId, batchId } = mirrorRequests["mirror.apply"].input.parse(JSON.parse(journal));
+  assert.deepEqual(await second.hand.request("mirror.batch", { mirrorId, batchId }), { state: "done", result: { batchId, results: ["applied"] } });
 });
 
 test("普通请求可以按需改超时", { timeout: 2000 }, async (t) => {

@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { mirrorRequests } from "../../shared/mirror.ts";
+import type { MirrorIdentity, MirrorLease, mirrorRequests } from "../../shared/mirror.ts";
 import { NotImplementedError } from "../not-implemented.ts";
 
 // brain 端 mirror.* 请求的处理函数：把校验过的输入交给 store.ts。L3 实现，L4 在 brain/index.ts 的 attach 里
@@ -13,6 +13,12 @@ export type MirrorRequestHandlers = {
     input: z.output<(typeof mirrorRequests)[M]["input"]>, signal: AbortSignal,
   ) => Promise<z.input<(typeof mirrorRequests)[M]["output"]>>;
 };
+
+/** 读 mirror.open 持久化的当前代次；未找到/已释放则抛 mirror.not_found。供 L4 的 brain barrier 使用。 */
+export async function readMirrorLease(paseoHome: string, deviceId: string, mirror: MirrorIdentity, signal: AbortSignal): Promise<MirrorLease> {
+  void paseoHome; void deviceId; void mirror; void signal;
+  throw new NotImplementedError("readMirrorLease");
+}
 
 export function createMirrorRequestHandlers(options: { paseoHome: string; deviceId: string }): MirrorRequestHandlers {
   void options;

@@ -1,16 +1,12 @@
-import type { ApplyOp, ApplyResult, EntryState, ManifestEntry, MirrorSkip, MirrorSummary } from "../../shared/mirror.ts";
+import type { ApplyOp, ApplyResult, EntryState, MirrorScan, MirrorSummary } from "../../shared/mirror.ts";
 import { NotImplementedError } from "../not-implemented.ts";
 
 // hand 端的镜像来源：选材、清单、读内容、把 brain 的改动写回工作树。L3 实现，L4 接线。
 // 所有 git 调用都用参数数组、不经 shell，并且不改 hand 的暂存区（不执行 git add、git reset，也不写 index）。
 
-export interface Selection {
+export interface Selection extends MirrorScan {
   /** 绑定工作树的根目录（git rev-parse --show-toplevel 之下的当前目录也可以，见 isGitWorktree）。已 realpath。 */
   root: string;
-  /** 文本、二进制和工作树内的符号链接，按 path 排序。 */
-  entries: ManifestEntry[];
-  /** 跳过且要报告的路径（含 binary），写进镜像外的元数据。 */
-  skipped: MirrorSkip[];
   summary: MirrorSummary;
 }
 
@@ -63,7 +59,8 @@ export type HandApplyOp = ApplyOp & { staged?: string };
 
 /**
  * 把 brain 的改动写回 hand 工作树。逐文件 CAS：当前状态与 expect 不符就不动它，结果记为 conflict。
- * 只替换文件内容和可执行位，不碰暂存区：同一个文件已暂存和未暂存的修改，写回后都要原样保留（验收用例）。
+ * 比较使用 sameEntryState（包括可执行位）；未观察和实际二进制文件不能覆盖。
+ * 只替换工作树文件内容和可执行位，不碰暂存区。
  * 不整批原子；调用方根据每项结果推进基线。
  */
 export async function applyToHand(root: string, ops: readonly HandApplyOp[], signal: AbortSignal): Promise<ApplyResult[]> {
