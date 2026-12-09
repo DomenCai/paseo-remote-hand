@@ -3,8 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { ANNOUNCED_CAPABILITIES, CAPABILITIES, peerSupports } from "../shared/capabilities.ts";
-import { HAND_COMMAND_TOOLS, HAND_TOOL_CAPABILITY, handTools, handToolSet, LEGACY_HAND_TOOLS } from "../shared/hand-tools.ts";
+import { HAND_COMMAND_TOOLS, handTools, handToolSet, LEGACY_HAND_TOOLS } from "../shared/hand-tools.ts";
 import { remoteAgentRequests, remoteAgentStreams, remoteToolEvents } from "../shared/remote-agent.ts";
 import { BrainSchema, brains, handProviderId, isHandProviderId, mirrorProviderId } from "../shared/settings.ts";
 import { HandService } from "./hand.ts";
@@ -13,28 +12,11 @@ import { StateStore } from "./state.ts";
 
 // 公共框架的约定：工具集、新工具的输入、provider ID、agent.create 的模式字段、镜像设置的存取。
 
-const all = ["hand-paseo", "hand-view", "mirror-v1"];
-
-test("工具集：远程模式无新能力时就是旧的 6 个，顺序不变", () => {
-  assert.deepEqual(handToolSet("remote", []), [...LEGACY_HAND_TOOLS]);
+test("工具集按模式固定，旧会话缺快照仍使用原来的六个工具", () => {
   assert.deepEqual(LEGACY_HAND_TOOLS, ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash"]);
-});
-
-test("工具集：新工具只在对端宣告了对应能力时提供；镜像模式去掉 hand_write、hand_edit", () => {
-  assert.deepEqual(handToolSet("remote", all), [...LEGACY_HAND_TOOLS, "hand_paseo", "hand_view"]);
-  assert.deepEqual(handToolSet("remote", new Set(["hand-view", "future-x"])), [...LEGACY_HAND_TOOLS, "hand_view"]);
-  assert.deepEqual(handToolSet("mirror", []), ["hand_read", "hand_glob", "hand_grep", "hand_bash"]);
-  assert.deepEqual(handToolSet("mirror", all), ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view"]);
-  // 每个要求能力的工具都对应一个已定义的能力名。
-  for (const capability of Object.values(HAND_TOOL_CAPABILITY)) assert.ok(CAPABILITIES.includes(capability!));
+  assert.deepEqual(handToolSet("remote"), [...LEGACY_HAND_TOOLS, "hand_paseo", "hand_view"]);
+  assert.deepEqual(handToolSet("mirror"), ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view"]);
   assert.deepEqual([...HAND_COMMAND_TOOLS].sort(), ["hand_bash", "hand_paseo"]);
-});
-
-test("能力查询：旧版对端和测试替身没有 peerCapabilities 时一律不支持", () => {
-  assert.equal(peerSupports(undefined, "mirror-v1"), false);
-  assert.equal(peerSupports({}, "mirror-v1"), false);
-  assert.equal(peerSupports({ peerCapabilities: new Set(["mirror-v1"]) }, "mirror-v1"), true);
-  assert.ok(ANNOUNCED_CAPABILITIES.every((name) => CAPABILITIES.includes(name)));
 });
 
 test("hand_paseo、hand_view 的输入是严格的", () => {

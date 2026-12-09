@@ -6,7 +6,7 @@ import {
 import { Icon, SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { ANNOUNCED_CAPABILITIES } from "../shared/capabilities";
+import { MIRROR_V1_ENABLED } from "../shared/mirror-release";
 import { brains, type Brain } from "../shared/settings";
 import { AddBrainModal } from "./add-brain-modal";
 import { BrainDetailView, brainStatusTone, DirectFallback, isDirectFallback } from "./brain-detail";
@@ -136,7 +136,7 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
               const metaText = [
                 t(osLabelKey(brain.os)),
                 t(policyShortKey(brain.policy)),
-                ...(brain.allowMirror && ANNOUNCED_CAPABILITIES.includes("mirror-v1")
+                ...(brain.allowMirror && MIRROR_V1_ENABLED
                   ? [t("remoteMachines.mirrorBadge")]
                   : []),
               ].join(" · ");

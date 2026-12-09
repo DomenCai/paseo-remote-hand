@@ -288,26 +288,22 @@ export class HandService {
           if (!active()) throw new ProtocolError("disconnected");
           if (link.failure) throw link.failure;
           slot.peer = link;
-          link.activate("hand");
+          const port = link.activate("hand");
           slot.view = { status: "connected", transport: "relay" };
-          if (link.port) {
-            const route = slot.route = new SelectedPort(link.port);
-            // 发布稳定端口，让 provider 先安装 tool.call handler。
-            this.snapshots.changed();
-            slot.direct = handDirect({
-              relay: link, route, brain, stateDir: this.#store.dir, settings: () => this.#store.current.direct,
-              status: (transport, lastError, directRetryAt) => {
-                if (!active() || slot.peer !== link || link.failure) return;
-                const { view } = slot;
-                if (view.transport === transport && view.lastError === lastError && view.directRetryAt === directRetryAt) return;
-                slot.view = { ...view, transport, lastError, directRetryAt };
-                this.snapshots.changed();
-              },
-            });
-            void this.#loadModels(brainId, slot, route);
-          } else {
-            this.snapshots.changed();
-          }
+          const route = slot.route = new SelectedPort(port);
+          // 发布稳定端口，让 provider 先安装 tool.call handler。
+          this.snapshots.changed();
+          slot.direct = handDirect({
+            relay: link, route, brain, stateDir: this.#store.dir, settings: () => this.#store.current.direct,
+            status: (transport, lastError, directRetryAt) => {
+              if (!active() || slot.peer !== link || link.failure) return;
+              const { view } = slot;
+              if (view.transport === transport && view.lastError === lastError && view.directRetryAt === directRetryAt) return;
+              slot.view = { ...view, transport, lastError, directRetryAt };
+              this.snapshots.changed();
+            },
+          });
+          void this.#loadModels(brainId, slot, route);
         };
         if (paired) {
           peer = paired;
@@ -320,8 +316,8 @@ export class HandService {
           await admitted;
         }
         retries = 0;
-        const port = slot.route;
-        failure = await maintain(peer, () => { if (port) void this.#loadModels(brainId, slot, port); });
+        const port = slot.route!;
+        failure = await maintain(peer, () => void this.#loadModels(brainId, slot, port));
       } catch (error) {
         failure = error instanceof ProtocolError ? error : new ProtocolError("disconnected");
       } finally {

@@ -13,7 +13,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { ANNOUNCED_CAPABILITIES } from "../shared/capabilities";
+import { MIRROR_V1_ENABLED } from "../shared/mirror-release";
 import {
   brains,
   DEFAULT_RELAY,
@@ -380,7 +380,7 @@ export function BrainDetailView({
     (!directFallback && Boolean(brain.lastError)) || brain.status === "disconnected";
   const relayHasChanges = relayDraft.trim() !== brain.relay;
 
-  const mirrorAvailable = ANNOUNCED_CAPABILITIES.includes("mirror-v1");
+  const mirrorAvailable = MIRROR_V1_ENABLED;
   const mirrorNoticeItems = useMemo(
     () => [
       t("remoteMachines.mirrorNoticeDisk"),

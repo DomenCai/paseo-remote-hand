@@ -5,7 +5,6 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { peerSupports } from "../../shared/capabilities.ts";
 import {
   ApplyOpSchema, EntryStateSchema, MIRROR_LIMITS, MirrorBatchSchema, MirrorLeaseSchema, TurnWritebackSchema,
   mirrorJsonBytes, mirrorStreams, sameEntryState, type ApplyOp, type ApplyResult, type BatchResult, type EntryState, type MirrorBatch,
@@ -656,7 +655,7 @@ export function createHandMirrorSessions(dir: string, access: {
         if (allowed(old.brainId, old.cwd)) {
           // 重载或取消后，尚未关联 agent 的初始写者不可能已有模型改动。续接原批次再释放，不耗着锁。
           const { writer } = old;
-          if (writer && !writer.agentId && port && !port.signal.aborted && peerSupports(port, "mirror-v1")) {
+          if (writer && !writer.agentId && port && !port.signal.aborted) {
             const signal = AbortSignal.any([port.signal, lifetime]);
             const context = { brainId: old.brainId, cwd: old.cwd, sessionId: writer.sessionId, env: {}, port, signal };
             if (!creating.has(reservation(context))) await treeSerial(old.tree, async () => {
@@ -677,7 +676,7 @@ export function createHandMirrorSessions(dir: string, access: {
             releaseWriter(log, record);
             return record;
           });
-          if (!row || row.writer || !port || !peerSupports(port, "mirror-v1") || port.signal.aborted) return;
+          if (!row || row.writer || !port || port.signal.aborted) return;
           // 成功回执（含已不存在）才是删除证据。旧代请求被拒、掉线或没有回执，都保留基线和原租约。
           const lease = { ...row.lease, generation: row.releaseGeneration! };
           lifetime.throwIfAborted();

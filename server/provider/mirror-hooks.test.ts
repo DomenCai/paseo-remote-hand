@@ -12,7 +12,6 @@ import { mirrorStreams, type MirrorCreate, type MirrorLease } from "../../shared
 import { createBrainAgentService } from "../brain/index.ts";
 import { Peer, type ConnectionPort } from "../protocol.ts";
 import { mirrorError } from "../mirror/errors.ts";
-import { legacyAgentCreate, legacyOwner, legacyToolCall } from "../legacy-wire-fixture.ts";
 import { noopBrainSyncBarrier, noopHandSyncBarrier, type BrainSyncBarrier, type HandSyncBarrier } from "../mirror/barrier.ts";
 import { remoteAgentRequests, type MirrorPromptRejection, type RemoteAgentPort, type RemoteAgentStream, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
 import type { ViewCache } from "../brain/view-cache.ts";
@@ -23,16 +22,14 @@ const handAgentId = "hand-host-agent";
 
 // 公共框架的挂载点：镜像会话在真实调用位置依次经过各个钩子；远程会话不经过它们，元数据也不变。
 
-const allTools = ["hand-paseo", "hand-view"];
-
 type WireFilter = (from: "hand" | "brain", frame: { type: string; id?: number; method?: string }) => boolean;
-async function wiredPair(capabilities: { hand: string[]; brain: string[] }, forward: WireFilter): Promise<ReturnType<typeof loopback>> {
+async function wiredPair(forward: WireFilter): Promise<ReturnType<typeof loopback>> {
   const opened: RemoteAgentStream[] = [];
   const send = (from: "hand" | "brain", getPeer: () => Peer) => async (text: string) => {
     if (forward(from, JSON.parse(text))) queueMicrotask(() => getPeer().receive(text));
   };
-  const left: Peer = new Peer(send("hand", () => right), () => queueMicrotask(() => right.close()), undefined, capabilities.hand);
-  const right: Peer = new Peer(send("brain", () => left), () => queueMicrotask(() => left.close()), undefined, capabilities.brain);
+  const left: Peer = new Peer(send("hand", () => right), () => queueMicrotask(() => right.close()));
+  const right: Peer = new Peer(send("brain", () => left), () => queueMicrotask(() => left.close()));
   left.start();
   right.start();
   try {
@@ -51,9 +48,8 @@ async function wiredPair(capabilities: { hand: string[]; brain: string[] }, forw
 }
 
 async function setup(t: TestContext, options: {
-  brainCapabilities: string[]; handCapabilities: string[];
   brainBarrier?: BrainSyncBarrier; handBarrier?: HandSyncBarrier; mode?: "remote" | "mirror";
-  acp?: boolean; legacyWire?: boolean; viewCache?: ViewCache; maxConcurrentPerDevice?: number;
+  acp?: boolean; viewCache?: ViewCache; maxConcurrentPerDevice?: number;
   wire?: WireFilter;
 }) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "mirror-hooks-test-")));
@@ -67,27 +63,14 @@ async function setup(t: TestContext, options: {
   const listeners = new Set<() => void>();
   const pairs: ReturnType<typeof loopback>[] = [];
   let port: RemoteAgentPort;
-  async function connectPair(brainCapabilities = options.brainCapabilities) {
-    const capabilities = { hand: options.handCapabilities, brain: brainCapabilities };
-    const pair = options.wire ? await wiredPair(capabilities, options.wire) : loopback(capabilities);
+  async function connectPair() {
+    const pair = options.wire ? await wiredPair(options.wire) : loopback();
     pairs.push(pair);
-    const brain = pair.brain;
     service.attach({
-      deviceId: "device-1", paseo: fake.api, port: !options.legacyWire ? brain : {
-        ...brain, open(method, params, signal) {
-          if (method === "tool.call") legacyToolCall.parse(params);
-          return brain.open(method, params, signal);
-        },
-      },
+      deviceId: "device-1", paseo: fake.api, port: pair.brain,
       access: { providers: ["claude-sub"], allowDeviceModes: false, maxConcurrentPerDevice: options.maxConcurrentPerDevice ?? 2 },
     });
-    const hand = pair.hand;
-    port = !options.legacyWire ? hand : {
-      ...hand, request(method, params, signal, requestOptions) {
-        if (method === "agent.create") legacyAgentCreate.parse(params);
-        return hand.request(method, params, signal, requestOptions);
-      },
-    };
+    port = pair.hand;
     for (const listener of listeners) listener();
     return pair;
   }
@@ -157,45 +140,35 @@ const mirrorHand: HandSyncBarrier = {
 
 const ownerOf = (record: { opts: { metadata?: Record<string, unknown> } }) => record.opts.metadata!["remote-hand.session"] as Record<string, unknown>;
 
-test("远程会话：不宣告新能力时元数据、工具集与旧版相同，钩子一个也不调用", { timeout: 10_000 }, async (t) => {
+test("远程会话的工具集在创建时固定，且不调用镜像钩子", { timeout: 10_000 }, async (t) => {
   const calls: string[] = [];
   const spy = <T extends object>(name: string, target: T) => new Proxy(target, {
     get: (object, key) => (...args: unknown[]) => { calls.push(`${name}.${String(key)}`); return (object as never)[key]?.call(object, ...args); },
   });
   const { fake, prompt, registration } = await setup(t, {
-    brainCapabilities: [], handCapabilities: [], legacyWire: true,
     brainBarrier: spy("brain", {} as BrainSyncBarrier), handBarrier: spy("hand", {} as HandSyncBarrier),
   });
   assert.equal(registration.id, "remote-hand-mini");
   assert.equal((await prompt("m1", "hi")).type, "turn");
   const [record] = fake.records.values();
-  assert.deepEqual(legacyOwner.parse(ownerOf(record)), ownerOf(record));
+  assert.equal(ownerOf(record).mode, undefined);
+  assert.equal(ownerOf(record).mirror, undefined);
+  const expected = ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view"];
+  assert.deepEqual(record.opts.metadata!["remote-hand.tools"], expected);
   assert.equal(record.opts.config.systemPrompt, remotePrompt(record.snapshot().metadata!, ""));
   const client = await mcpClient(t, record.launch!);
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(({ name }) => name).sort(), ["hand_bash", "hand_edit", "hand_glob", "hand_grep", "hand_read", "hand_write"]);
+  assert.deepEqual(tools.map(({ name }) => name), expected);
   const result = await client.callTool({ name: "hand_glob", arguments: { pattern: "*" } });
   assert.equal(result.isError, false);
   assert.deepEqual(calls, []);
 });
 
-test("远程会话：hand 宣告新能力时工具集在创建时固定写入元数据和 system prompt", { timeout: 10_000 }, async (t) => {
-  const { fake, prompt } = await setup(t, { brainCapabilities: [], handCapabilities: allTools });
-  await prompt("m1", "hi");
-  const [record] = fake.records.values();
-  const expected = ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view"];
-  assert.deepEqual(legacyOwner.parse(ownerOf(record)), ownerOf(record));
-  assert.deepEqual(record.opts.metadata!["remote-hand.tools"], expected);
-  assert.match(record.opts.config.systemPrompt ?? "", /hand_bash, hand_paseo, hand_view\./);
-  const client = await mcpClient(t, record.launch!);
-  assert.deepEqual((await client.listTools()).tools.map(({ name }) => name), expected);
-});
-
 const remotePrompt = (metadata: Record<string, unknown>, suffix: string) => {
-  const { handPlatform, handCwd } = legacyOwner.parse(metadata["remote-hand.session"]);
+  const { handPlatform, handCwd } = metadata["remote-hand.session"] as { handPlatform: string; handCwd: string };
   return `The project is on the user's hand computer (${handPlatform}). The absolute project path is ${JSON.stringify(handCwd)}.\n` +
     "Your current working directory on the brain is an empty placeholder. It does not contain the project.\n" +
-    "Use only these tools from the remote-hand MCP server for project file and command operations: hand_read, hand_write, hand_edit, hand_glob, hand_grep, hand_bash. " +
+    "Use only these tools from the remote-hand MCP server for project file and command operations: hand_read, hand_write, hand_edit, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view. " +
     "Match these tool names even if your provider adds a server prefix or exposes them through a tool runner. Use the hand computer's absolute paths and shell syntax. If the hand disconnects or a tool result is unknown, do not retry a write, edit or command automatically." + suffix;
 };
 
@@ -232,7 +205,7 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
     },
   };
   const ctx = await setup(t, {
-    brainCapabilities: ["mirror-v1"], handCapabilities: allTools, brainBarrier, handBarrier, mode: "mirror",
+    brainBarrier, handBarrier, mode: "mirror",
   });
   mirrorRoot = path.join(ctx.dir, "mirror-root");
   assert.equal(ctx.registration.id, "remote-hand-mini-mirror");
@@ -280,21 +253,8 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   ]);
 });
 
-test("镜像会话：brain 没宣告 mirror-v1 时在同步之前就报错，不降级成远程模式", { timeout: 10_000 }, async (t) => {
-  let created = false;
-  const ctx = await setup(t, {
-    brainCapabilities: [], handCapabilities: [], mode: "mirror",
-    handBarrier: { ...noopHandSyncBarrier, async beforeCreate() { created = true; return undefined; } },
-  });
-  const result = await ctx.prompt("m1", "hello");
-  assert.equal(result.type, "failed");
-  assert.match(result.type === "failed" ? result.error.message : "", /^mirror\.unsupported: /);
-  assert.equal(created, false);
-  assert.equal(ctx.fake.records.size, 0);
-});
-
 test("镜像会话：默认钩子下 hand 报不支持；brain 默认拒绝 mirror 的 agent.create", { timeout: 10_000 }, async (t) => {
-  const ctx = await setup(t, { brainCapabilities: ["mirror-v1"], handCapabilities: [], mode: "mirror" });
+  const ctx = await setup(t, { mode: "mirror" });
   const result = await ctx.prompt("m1", "hello");
   assert.match(result.type === "failed" ? result.error.message : "", /^mirror\.unsupported: Mirror sessions are not available/);
   await assert.rejects(ctx.pair.hand.request("agent.create", {
@@ -333,7 +293,7 @@ test("镜像会话：第二轮重拿锁后，同一个 MCP 使用新代次，迟
       return undefined;
     },
   };
-  const ctx = await setup(t, { mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"], handBarrier, brainBarrier });
+  const ctx = await setup(t, { mode: "mirror", handBarrier, brainBarrier });
   mirrorRoot = path.join(ctx.dir, "mirror");
   t.after(ctx.pair.hand.handle("mirror.sync", async function* (params) {
     const lease = mirrorStreams["mirror.sync"].input.parse(params);
@@ -371,7 +331,7 @@ test("镜像会话：在线写回失败后重订阅，从待写回记录补推�
   const allowRecovery = new Promise<void>((resolve) => { releaseRecovery = resolve; });
   t.after(releaseRecovery);
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    mode: "mirror",
     brainBarrier: mirrorBrain(() => ctx.dir),
     handBarrier: {
       ...mirrorHand,
@@ -403,11 +363,11 @@ test("镜像会话：在线写回失败后重订阅，从待写回记录补推�
   assert.equal(ctx.pair.opened.filter((method) => method === "agent.events").length, 2);
 });
 
-test("镜像会话：重启后遇到降级端不订阅；支持镜像的端口回来才从磁盘续接", { timeout: 10_000 }, async (t) => {
+test("镜像会话：重启时离线保留待写回；重新连接后从磁盘续接", { timeout: 10_000 }, async (t) => {
   let calls = 0;
   let wrotePending = false;
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    mode: "mirror",
     brainBarrier: mirrorBrain(() => ctx.dir),
     handBarrier: {
       ...mirrorHand,
@@ -434,7 +394,7 @@ test("镜像会话：重启后遇到降级端不订阅；支持镜像的端口�
   record.finish("completed");
   await eventually(() => wrotePending, "pending ending persisted");
   await ctx.hand.dispose(); // 丢掉 activeTurn、游标和内存中的结束记录。
-  const downgrade = await ctx.connectPair([]);
+  ctx.pair.disconnect();
   const restarted = ctx.buildProvider();
   const connection = await ctx.connectProvider(restarted.registration("mini", "Mini", "mirror"));
   const events: ProviderEvent[] = [];
@@ -443,14 +403,7 @@ test("镜像会话：重启后遇到降级端不订阅；支持镜像的端口�
   await ctx.open(connection, persistence);
   const status = watchSessionConnection(restarted, ctx.fake.api, handAgentId);
   t.after(status.close);
-  assert.equal(status.latest()?.status, "disconnected");
-  assert.equal(downgrade.opened.length, 0);
-  const warnings = () => events.flatMap((event) => event.type === "session.notice" ? [event.notice] : []);
-  assert.deepEqual(warnings().map(({ id }) => id), ["mirror.unsupported"]);
-  assert.match(warnings()[0].description!, /升级 Brain.*待写回内容仍保留/);
-  const stillUnsupported = await ctx.connectPair([]);
-  assert.equal(stillUnsupported.opened.length, 0);
-  assert.deepEqual(warnings().map(({ id }) => id), ["mirror.unsupported"]);
+  await status.waitFor("reconnecting");
   assert.equal(calls, before);
   await readFile(path.join(ctx.dir, "pending.json"));
   const upgraded = await ctx.connectPair();
@@ -458,16 +411,12 @@ test("镜像会话：重启后遇到降级端不订阅；支持镜像的端口�
   assert.ok(events.some((event) => event.type === "session.turn" && event.turnId === "turn-1" && event.state === "completed"));
   assert.deepEqual(upgraded.opened, ["agent.events"]);
   assert.equal(calls, before + 1);
-  const laterDowngrade = await ctx.connectPair([]);
-  assert.equal(laterDowngrade.opened.length, 0);
-  assert.equal(status.latest()?.status, "disconnected");
-  assert.deepEqual(warnings().map(({ id }) => id), ["mirror.unsupported", "mirror.unsupported"]);
 });
 
 test("ACP 首条提示按模式生成，远程前缀逐字不变", { timeout: 10_000 }, async (t) => {
   for (const mode of ["remote", "mirror"] as const) {
     const ctx = await setup(t, {
-      acp: true, mode, brainCapabilities: ["mirror-v1"], handCapabilities: [],
+      acp: true, mode,
       brainBarrier: mirrorBrain(() => ctx.dir),
       handBarrier: mirrorHand,
     });
@@ -488,7 +437,7 @@ test("ACP 首条提示按模式生成，远程前缀逐字不变", { timeout: 10
 test("建镜像 agent 前核对代次，旧租约不会触及 workspace", { timeout: 10_000 }, async (t) => {
   let placements = 0;
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    mode: "mirror",
     brainBarrier: {
       ...mirrorBrain(() => ctx.dir),
       async currentLease({ mirror, deviceId }) { assert.equal(deviceId, "device-1"); return { ...mirror, generation: 2 }; },
@@ -510,7 +459,7 @@ test("建镜像 agent 前核对代次，旧租约不会触及 workspace", { time
 test("镜像追加使用 steer，跨过轮界时按实际受理的轮次记录",  { timeout: 10_000 }, async (t) => {
   const intents: unknown[] = [];
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"], brainBarrier: mirrorBrain(() => ctx.dir),
+    mode: "mirror", brainBarrier: mirrorBrain(() => ctx.dir),
     handBarrier: {
       ...mirrorHand,
       async beforePrompt(context) { intents.push(context.intent); return mirrorHand.beforePrompt(context); },
@@ -534,7 +483,7 @@ test("ready 没有轮次终态证据时不启动写回，也不报告已完成",
   const observations: Array<string | null> = [];
   let writebacks = 0;
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"], brainBarrier: mirrorBrain(() => ctx.dir),
+    mode: "mirror", brainBarrier: mirrorBrain(() => ctx.dir),
     handBarrier: {
       ...mirrorHand,
       async recover({ activeTurnId }) { observations.push(activeTurnId); return recoveryEvidence ? [recoveryEvidence] : []; },
@@ -565,7 +514,7 @@ test("并发上限拒绝送达日志；真正调用宿主后没拿到回执才�
   const journal = new Set<string>();
   const receipts = new Map<string, string>();
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"], maxConcurrentPerDevice: 1,
+    mode: "mirror", maxConcurrentPerDevice: 1,
     brainBarrier: mirrorBrain(() => ctx.dir),
     handBarrier: {
       ...mirrorHand,
@@ -603,7 +552,7 @@ test("开新轮核对会话绑定和当前租约：串镜像、过期或释放�
   let released = false;
   let prepared: MirrorLease | undefined;
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    mode: "mirror",
     brainBarrier: {
       ...mirrorBrain(() => ctx.dir),
       async currentLease({ mirror }) {
@@ -644,7 +593,7 @@ test("真实协议：超限镜像提示未发帧，关闭本地意图而不重�
   const journal = new Set<string>();
   const cleared = new Map<string, string>();
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    mode: "mirror",
     brainBarrier: mirrorBrain(() => ctx.dir),
     handBarrier: {
       ...mirrorHand,
@@ -670,7 +619,7 @@ test("真实协议：拒绝回执丢失后按 clientMessageId 查回原错误，
   let rejected: MirrorPromptRejection | undefined;
   const pending = new Set<string>();
   const ctx = await setup(t, {
-    mode: "mirror", brainCapabilities: ["mirror-v1"], handCapabilities: ["mirror-v1"],
+    mode: "mirror",
     brainBarrier: {
       ...mirrorBrain(() => ctx.dir),
       async recordPromptRejection(key, error) {
@@ -733,7 +682,7 @@ test("真实协议：拒绝回执丢失后按 clientMessageId 查回原错误，
 test("设备撤销只清理该设备的图片缓存，不因普通换线清理", { timeout: 10_000 }, async (t) => {
   const cleared: Array<string | undefined> = [];
   const ctx = await setup(t, {
-    brainCapabilities: [], handCapabilities: [],
+
     viewCache: { known: () => [], get: () => undefined, put() {}, clear(deviceId) { cleared.push(deviceId); } },
   });
   await ctx.connectPair();

@@ -36,7 +36,9 @@ function relaySocket(target: Target, role: "server" | "client", connectionId?: s
   return socket;
 }
 
-export function protectedPeer(socket: WebSocket, key: { daemonKeyPair: DaemonKey } | { daemonPublicKeyB64: string }): Peer {
+export function protectedPeer(socket: WebSocket, key: { daemonKeyPair: DaemonKey } | { daemonPublicKeyB64: string },
+  version?: { version: number; pluginVersion: string },
+): Peer {
   socket.binaryType = "arraybuffer";
   let channel: SecureChannel | undefined;
   const early: string[] = [];
@@ -60,6 +62,7 @@ export function protectedPeer(socket: WebSocket, key: { daemonKeyPair: DaemonKey
       if (socket.readyState !== WebSocket.CLOSED)
         setTimeout(() => socket.terminate(), 500).unref();
     },
+    { ...version, role: "daemonKeyPair" in key ? "brain" : "hand" },
   );
   socket.on("message", (data, isBinary) => {
     if (isBinary && !(data instanceof ArrayBuffer)) {

@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { Capability } from "./capabilities.ts";
 import type { SessionMode } from "./mirror.ts";
 
 // 共享层只描述协议；绝对路径按 hand 的平台在执行时校验。
@@ -184,13 +183,7 @@ export type HandToolResult<N extends HandToolName = HandToolName> = {
   images?: Array<HandToolImage | HandToolImageRef>;
 };
 
-// ---------- 按会话模式和对端能力确定工具集 ----------
-
-/** 新工具要求对端宣告的能力。没有列出的工具任何版本都有。 */
-export const HAND_TOOL_CAPABILITY: Partial<Record<HandToolName, Capability>> = {
-  hand_paseo: "hand-paseo",
-  hand_view: "hand-view",
-};
+// ---------- 按会话模式确定工具集 ----------
 
 /** 旧会话（owner 元数据里没有工具集）的工具，顺序也决定 system prompt 里的列表。 */
 export const LEGACY_HAND_TOOLS: readonly HandToolName[] = ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash"];
@@ -203,13 +196,8 @@ const MIRROR_EXCLUDED: ReadonlySet<HandToolName> = new Set(["hand_write", "hand_
  * 权限级别不影响工具集：hand_bash 总是注册、受限档调用时报错；hand_paseo、hand_view 受限档也提供。
  * brain 不知道 hand 的权限级别，所以这里也不接收它。
  */
-export function handToolSet(mode: SessionMode, peerCapabilities: ReadonlySet<string> | readonly string[]): HandToolName[] {
-  const peer = new Set(peerCapabilities);
-  return HAND_TOOL_NAMES.filter((name) => {
-    if (mode === "mirror" && MIRROR_EXCLUDED.has(name)) return false;
-    const required = HAND_TOOL_CAPABILITY[name];
-    return required === undefined || peer.has(required);
-  });
+export function handToolSet(mode: SessionMode): HandToolName[] {
+  return HAND_TOOL_NAMES.filter((name) => mode !== "mirror" || !MIRROR_EXCLUDED.has(name));
 }
 
 /** 会在 hand 上执行命令的工具。镜像会话里，brain 在它们前后请 hand 同步。 */

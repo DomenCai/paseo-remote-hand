@@ -1,9 +1,8 @@
 import { z } from "zod";
-import { ANNOUNCED_CAPABILITIES, CAPABILITY_NAME, MAX_CAPABILITIES } from "../shared/capabilities.ts";
 import { ErrorCodeSchema, JsonSchema, MethodSchema, ProtocolError, RequestIdSchema, RequestNotSent, type Json, validate } from "./frames.ts";
 import { streamFrame, Streams } from "./streams.ts";
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 // Paseo 0.17.3 不允许插件模块导入根目录的 package.json；发布时同步 package.json。
 const PLUGIN_VERSION = "0.0.1";
 export const MAX_FRAME_BYTES = 128 * 1024;
@@ -19,8 +18,6 @@ const frameSchema = z.discriminatedUnion("type", [
     protocolVersion: z.int().positive(),
     pluginVersion: z.string().regex(/^[a-zA-Z0-9.+-]{1,64}$/),
     port: z.literal(true).optional(),
-    // 可选能力位，见 shared/capabilities.ts。旧版的 hello 是非严格 schema，会忽略它。
-    capabilities: z.array(z.string().regex(CAPABILITY_NAME)).max(MAX_CAPABILITIES).optional(),
   }),
   z.object({ type: z.literal("request"), id: RequestIdSchema, method: MethodSchema, payload: z.unknown() }),
   z.object({ type: z.literal("request.cancel"), id: RequestIdSchema }),
@@ -47,8 +44,6 @@ export interface RequestOptions {
 
 export interface ConnectionPort {
   readonly signal: AbortSignal;
-  /** 对端在 hello 里宣告的能力；旧版对端为空集。 */
-  readonly peerCapabilities: ReadonlySet<string>;
   request(method: string, params: Json, signal?: AbortSignal, options?: RequestOptions): Promise<Json>;
   open(method: string, params: Json, signal?: AbortSignal): AsyncIterable<Json>;
   handle(method: string, handler: Handler): () => void;
@@ -75,8 +70,8 @@ export class Peer {
   #nextId = 1;
   #sentHello = false;
   #receivedHello = false;
-  #supportsPort = false;
-  #peerCapabilities: ReadonlySet<string> = new Set();
+  #helloWrite?: Promise<void>;
+  #versionFailure?: ProtocolError;
   #failure?: ProtocolError;
   #handler?: ControlHandler;
   #port?: ConnectionPort;
@@ -92,31 +87,35 @@ export class Peer {
   readonly #sendText: (text: string) => Promise<void>;
   readonly #closeTransport: () => void;
   readonly #version: number;
-  readonly #capabilities: readonly string[];
+  readonly #pluginVersion: string;
+  readonly #role?: "brain" | "hand";
 
-  // version、capabilities 只供测试模拟别的版本。
   constructor(
-    sendText: (text: string) => Promise<void>, closeTransport: () => void, version = PROTOCOL_VERSION,
-    capabilities: readonly string[] = ANNOUNCED_CAPABILITIES,
+    sendText: (text: string) => Promise<void>, closeTransport: () => void,
+    { role, version = PROTOCOL_VERSION, pluginVersion = PLUGIN_VERSION }: {
+      role?: "brain" | "hand"; version?: number; pluginVersion?: string;
+    } = {},
   ) {
     this.#sendText = sendText;
     this.#closeTransport = closeTransport;
+    this.#role = role;
     this.#version = version;
-    this.#capabilities = capabilities;
+    this.#pluginVersion = pluginVersion;
     void this.ready.catch(() => {});
   }
 
   get failure() { return this.#failure; }
   get port() { return this.#lifetime.signal.aborted ? undefined : this.#port; }
-  get peerCapabilities() { return this.#peerCapabilities; }
 
   serve(handler: ControlHandler): void {
     this.#handler = handler;
   }
 
-  // 仅在设备认证已确认时调用。旧版仍可配对和重连，但不会收到自己不认识的端口帧。
-  activate(role: "brain" | "hand"): void {
-    if (!this.#supportsPort || this.#lifetime.signal.aborted || this.#port) return;
+  // 仅在设备认证已确认时调用。
+  activate(role: "brain" | "hand"): ConnectionPort {
+    if (this.#failure) throw this.#failure;
+    if (!this.#receivedHello) throw new ProtocolError("invalid");
+    if (this.#port) return this.#port;
     const streams = this.#streams = new Streams({
       role, send: (frame) => this.#send(frame), fail: () => this.close(),
       handle: (method, payload, signal) => {
@@ -130,7 +129,6 @@ export class Peer {
     });
     this.#port = {
       signal: this.#lifetime.signal,
-      peerCapabilities: this.#peerCapabilities,
       request: async (method, params, signal, options) => {
         try { this.#checkMethod(method); } catch (error) {
           throw error instanceof ProtocolError ? new RequestNotSent(error) : error;
@@ -152,19 +150,17 @@ export class Peer {
         };
       },
     };
+    return this.#port;
   }
 
   start(): void {
-    if (this.#failure) return;
-    // 没有能力要宣告时不带这个字段，线上格式与旧版完全一致。
-    const capabilities = this.#capabilities.length ? { capabilities: [...this.#capabilities] } : {};
-    void this.#send({ type: "hello", protocolVersion: this.#version, pluginVersion: PLUGIN_VERSION, port: true, ...capabilities })
-      .then(() => { this.#sentHello = true; this.#checkReady(); })
-      .catch(() => this.close());
+    if (this.#failure || this.#helloWrite) return;
+    this.#helloWrite = this.#send({ type: "hello", protocolVersion: this.#version, pluginVersion: this.#pluginVersion, port: true });
+    void this.#helloWrite.then(() => { this.#sentHello = true; this.#checkReady(); }, () => this.close());
   }
 
   receive(text: string): void {
-    if (this.#failure) return;
+    if (this.#failure || this.#versionFailure) return;
     try {
       if (Buffer.byteLength(text) > MAX_FRAME_BYTES) throw new ProtocolError("invalid");
       const frame = validate(frameSchema, JSON.parse(text));
@@ -172,12 +168,17 @@ export class Peer {
         case "hello":
           if (this.#receivedHello) throw new ProtocolError("invalid");
           if (frame.protocolVersion !== this.#version) {
-            throw new ProtocolError("version",
-              `Incompatible Remote hand protocol: brain v${frame.protocolVersion} (plugin ${frame.pluginVersion}), local v${this.#version}.`);
+            const remoteRole = this.#role === undefined ? "peer" : this.#role === "hand" ? "brain" : "hand";
+            const update = this.#version < frame.protocolVersion ? this.#role ?? "local side" : remoteRole;
+            const error = this.#versionFailure = new ProtocolError("version",
+              `Incompatible Remote Hand protocol: local ${this.#role ?? "side"} plugin ${this.#pluginVersion} (protocol v${this.#version}), ${remoteRole} plugin ${frame.pluginVersion} (protocol v${frame.protocolVersion}). Update Remote Hand on the ${update}.`);
+            // Noise 可能先交付对端的 hello。拒绝应用层，但先让自己的 hello 发出去。
+            this.start();
+            void this.#helloWrite?.then(() => this.close(error), () => this.close(error));
+            return;
           }
+          if (frame.port !== true) throw new ProtocolError("invalid");
           this.#receivedHello = true;
-          this.#supportsPort = frame.port === true;
-          this.#peerCapabilities = new Set(frame.capabilities);
           this.#checkReady();
           return;
         case "revoked":
@@ -189,7 +190,7 @@ export class Peer {
           void this.#respond(frame).catch(() => this.close());
           return;
         case "request.cancel":
-          if (!this.#receivedHello || !this.#supportsPort) throw new ProtocolError("invalid");
+          if (!this.#receivedHello) throw new ProtocolError("invalid");
           this.#incoming.get(frame.id)?.abort(new ProtocolError("canceled"));
           return;
         case "response":
@@ -228,8 +229,7 @@ export class Peer {
     const cancel = (error: ProtocolError) => {
       cleanup();
       pending.reject(error);
-      if (this.#supportsPort)
-        void this.#send({ type: "request.cancel", id }).catch(() => this.close());
+      void this.#send({ type: "request.cancel", id }).catch(() => this.close());
     };
     const abort = () => cancel(new ProtocolError("canceled"));
     const timer = setTimeout(() => cancel(new ProtocolError("timeout")), timeout);
@@ -262,6 +262,7 @@ export class Peer {
 
   close(error = new ProtocolError("disconnected")): void {
     if (this.#failure) return;
+    error = this.#versionFailure ?? error;
     this.#failure = error;
     this.#lifetime.abort(error);
     this.#streams?.close(error);

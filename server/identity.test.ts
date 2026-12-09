@@ -13,7 +13,7 @@ function loopback(brain: BrainService, peers: Peer[], version = PROTOCOL_VERSION
   const transfer = (receiver: () => Peer) => async (text: string) => {
     queueMicrotask(() => receiver().receive(text));
   };
-  const hand: Peer = new Peer(transfer(() => remote), () => queueMicrotask(() => remote.close()), version);
+  const hand: Peer = new Peer(transfer(() => remote), () => queueMicrotask(() => remote.close()), { role: "hand", version });
   const remote: Peer = new Peer(transfer(() => hand), () => queueMicrotask(() => hand.close()));
   brain.accept(remote, direct);
   remote.start();
@@ -147,8 +147,8 @@ test("有效的旧 challenge 签名不能跨连接重放", async (t) => {
 
 test("版本不兼容时不开放 RPC，并报告协议版本", async (t) => {
   const { connect } = setup(t);
-  const peer = connect(PROTOCOL_VERSION + 1);
-  await assert.rejects(peer.request("describe"), { code: "version", message: /protocol: brain v1/ });
+  const peer = connect(PROTOCOL_VERSION - 1);
+  await assert.rejects(peer.request("describe"), { code: "version", message: /brain plugin .*protocol v2.*on the hand/ });
 });
 
 test("直连只接受协商 relay 的设备身份，不消费邀请", { timeout: 5_000 }, async (t) => {

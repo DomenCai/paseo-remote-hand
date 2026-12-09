@@ -13,13 +13,11 @@ export class SelectedPort implements ConnectionPort {
   #handlers = new Map<string, { handler: Handler; relay: () => void; direct?: () => void }>();
   readonly signal: AbortSignal;
   // 直连与 relay 连着同一个对端插件，能力以认证过的 relay 连接为准。
-  readonly peerCapabilities: ReadonlySet<string>;
   readonly #relay: ConnectionPort;
 
   constructor(relay: ConnectionPort) {
     this.#relay = relay;
     this.signal = relay.signal;
-    this.peerCapabilities = relay.peerCapabilities;
   }
 
   setDirect(port: ConnectionPort) {

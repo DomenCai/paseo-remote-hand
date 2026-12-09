@@ -1,18 +1,15 @@
 import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import { SelectedPort } from "./direct/selected-port.ts";
 import { ProtocolError, RequestNotSent } from "./frames.ts";
-import { MAX_FRAME_BYTES, Peer } from "./protocol.ts";
+import { MAX_FRAME_BYTES, Peer, PROTOCOL_VERSION } from "./protocol.ts";
 import { mirrorRequests } from "../shared/mirror.ts";
-import { legacyHello } from "./legacy-wire-fixture.ts";
 import { CONNECTION_WINDOW_BYTES, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES } from "./streams.ts";
 
 type Packet = { type: string; streamId?: string; bytes?: number; chunk?: string };
 
 async function pair(
   t: TestContext, route?: (from: "brain" | "hand", frame: Packet, deliver: () => void) => void,
-  capabilities: { hand?: string[]; brain?: string[] } = {},
 ) {
   const frames: Packet[] = [];
   function send(from: "brain" | "hand", receive: () => Peer) {
@@ -24,8 +21,8 @@ async function pair(
       else deliver();
     };
   }
-  const left: Peer = new Peer(send("hand", () => right), () => queueMicrotask(() => right.close()), undefined, capabilities.hand);
-  const right: Peer = new Peer(send("brain", () => left), () => queueMicrotask(() => left.close()), undefined, capabilities.brain);
+  const left: Peer = new Peer(send("hand", () => right), () => queueMicrotask(() => right.close()));
+  const right: Peer = new Peer(send("brain", () => left), () => queueMicrotask(() => left.close()));
   t.after(() => { left.close(); right.close(); });
   left.start();
   right.start();
@@ -181,55 +178,24 @@ test("插件构造的错误把说明传给对端，其他异常只回 failure", 
   await assert.rejects(hand.request("crash", null), { code: "failure", message: "The peer could not complete the Remote hand operation." });
 });
 
-test("没有能力要宣告时 hello 与旧版逐字相同，双方读到空集", { timeout: 2000 }, async (t) => {
-  // 显式传空集：各任务打开自己的能力后，这条仍然检验「不宣告时线上格式不变」。
-  const { hand, brain, frames } = await pair(t, undefined, { hand: [], brain: [] });
+test("同版 hello 要求应用端口，不再协商 capabilities", { timeout: 2000 }, async (t) => {
+  const { frames } = await pair(t);
   const hellos = frames.filter(({ type }) => type === "hello");
-  assert.equal(hellos.length, 2);
-  for (const hello of hellos) assert.deepEqual(Object.keys(hello).sort(), ["pluginVersion", "port", "protocolVersion", "type"]);
-  assert.equal(hand.peerCapabilities.size, 0);
-  assert.equal(brain.peerCapabilities.size, 0);
-});
-
-test("新端宣告能力、对端是旧版：照常握手，新端读到空集，旧端看不到新字段", { timeout: 2000 }, async (t) => {
-  const { hand, brain, frames } = await pair(t, undefined, { hand: ["hand-paseo", "mirror-v1"], brain: [] });
-  assert.deepEqual([...brain.peerCapabilities].sort(), ["hand-paseo", "mirror-v1"]);
-  assert.equal(hand.peerCapabilities.size, 0);
-  const hellos = frames.filter(({ type }) => type === "hello") as Array<Packet & { capabilities?: string[] }>;
-  assert.deepEqual(hellos.map(({ capabilities }) => capabilities), [["hand-paseo", "mirror-v1"], undefined]);
-  assert.deepEqual(legacyHello.parse(hellos[0]), hellos[1]);
-  // 握手后端口照常可用。
-  brain.handle("echo", async (value) => value);
-  assert.deepEqual(await hand.request("echo", { ok: true }), { ok: true });
-});
-
-test("双方都宣告能力时各自读到对端的集合，SelectedPort 沿用 relay 连接的能力", { timeout: 2000 }, async (t) => {
-  const { hand, brain } = await pair(t, undefined, { hand: ["hand-view"], brain: ["mirror-v1"] });
-  assert.deepEqual([...hand.peerCapabilities], ["mirror-v1"]);
-  assert.deepEqual([...brain.peerCapabilities], ["hand-view"]);
-  assert.deepEqual([...new SelectedPort(hand).peerCapabilities], ["mirror-v1"]);
-});
-
-test("hello 按非严格 schema 解析：旧版据此忽略 capabilities，本版也忽略不认识的字段并保留未知能力名", { timeout: 2000 }, async (t) => {
-  const sent: string[] = [];
-  const peer = new Peer(async (text) => { sent.push(text); }, () => {}, undefined, []);
-  t.after(() => peer.close());
-  peer.start();
-  peer.receive(JSON.stringify({
-    type: "hello", protocolVersion: 1, pluginVersion: "9.9.9", port: true,
-    capabilities: ["mirror-v1", "future-x"], future: { anything: true },
-  }));
-  await peer.ready;
-  assert.deepEqual([...peer.peerCapabilities].sort(), ["future-x", "mirror-v1"]);
-  assert.equal(JSON.parse(sent[0]).capabilities, undefined);
-});
-
-test("能力名格式不对算协议错误", { timeout: 2000 }, async (t) => {
+  assert.deepEqual(hellos, Array(2).fill({ type: "hello", protocolVersion: PROTOCOL_VERSION, pluginVersion: "0.0.1", port: true }));
   const peer = new Peer(async () => {}, () => {});
   t.after(() => peer.close());
   peer.start();
-  peer.receive(JSON.stringify({ type: "hello", protocolVersion: 1, pluginVersion: "9.9.9", port: true, capabilities: ["Bad Name"] }));
+  peer.receive(JSON.stringify({ type: "hello", protocolVersion: PROTOCOL_VERSION, pluginVersion: "0.0.1" }));
   await assert.rejects(peer.ready, { code: "invalid" });
+});
+
+test("先收到无 port 的旧 hello 也先交付本端 hello，再拒绝连接", { timeout: 2000 }, async () => {
+  const sent: string[] = [];
+  const peer = new Peer(async (text) => { sent.push(text); }, () => {
+    assert.equal(sent.length, 1);
+  }, { role: "hand" });
+  peer.receive(JSON.stringify({ type: "hello", protocolVersion: 1, pluginVersion: "0.0.1" }));
+  await assert.rejects(peer.ready, { code: "version", message: /local hand plugin .*protocol v2.*brain plugin .*protocol v1.*on the brain/ });
 });
 
 test("批次应答丢失后复用持久化的 batchId 在新端口查询，不重复应用", { timeout: 2000 }, async (t) => {

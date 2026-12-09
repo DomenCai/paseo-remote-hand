@@ -250,24 +250,22 @@ export class BrainService {
         let peers = this.#peers.get(id);
         if (!peers) this.#peers.set(id, peers = new Set());
         peers.add(peer);
-        peer.activate("brain");
-        if (peer.port) {
-          const route = new SelectedPort(peer.port);
-          const target = this.#store.current.endpoint;
-          const link: { route: SelectedPort; refresh: () => void; error?: string } = {
-            route, refresh: brainDirect({
-              relay: peer, route, settings: () => this.#store.current.direct, stateDir: this.#store.dir,
-              keys: { publicKey: importPublicKey(target.publicKeyB64), secretKey: importSecretKey(target.secretKeyB64) },
-              accept: (candidate, signal, ready) => this.accept(candidate, { deviceId: id, signal, ready }),
-              status: (error) => {
-                link.error = error;
-                this.endpointSnapshots.changed();
-              },
-            }),
-          };
-          this.#direct.set(peer, link);
-          this.#attach?.(id, route);
-        }
+        const port = peer.activate("brain");
+        const route = new SelectedPort(port);
+        const target = this.#store.current.endpoint;
+        const link: { route: SelectedPort; refresh: () => void; error?: string } = {
+          route, refresh: brainDirect({
+            relay: peer, route, settings: () => this.#store.current.direct, stateDir: this.#store.dir,
+            keys: { publicKey: importPublicKey(target.publicKeyB64), secretKey: importSecretKey(target.secretKeyB64) },
+            accept: (candidate, signal, ready) => this.accept(candidate, { deviceId: id, signal, ready }),
+            status: (error) => {
+              link.error = error;
+              this.endpointSnapshots.changed();
+            },
+          }),
+        };
+        this.#direct.set(peer, link);
+        this.#attach?.(id, route);
         this.snapshots.changed();
         return { deviceId: id };
       }

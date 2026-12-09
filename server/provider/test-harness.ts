@@ -11,16 +11,14 @@ import type { createHandProvider } from "./index.ts";
 
 type Handler = Parameters<RemoteAgentPort["handle"]>[1];
 
-/** 两端的 peerCapabilities 分别是对端宣告的能力：hand 端口读到 brain 的，brain 端口读到 hand 的。 */
-export function loopback(capabilities: { hand?: readonly string[]; brain?: readonly string[] } = {}) {
+export function loopback() {
   const link = new AbortController();
   const left = new Map<string, Handler>();
   const right = new Map<string, Handler>();
   const opened: RemoteAgentStream[] = [];
-  function endpoint(own: Map<string, Handler>, peer: Map<string, Handler>, peerCapabilities: readonly string[] = []): RemoteAgentPort {
+  function endpoint(own: Map<string, Handler>, peer: Map<string, Handler>): RemoteAgentPort {
     return {
       signal: link.signal,
-      peerCapabilities: new Set(peerCapabilities),
       handle(method, handler) {
         assert.ok(!own.has(method), `duplicate handler: ${method}`);
         own.set(method, handler);
@@ -51,7 +49,7 @@ export function loopback(capabilities: { hand?: readonly string[]; brain?: reado
       },
     };
   }
-  return { brain: endpoint(left, right, capabilities.hand), hand: endpoint(right, left, capabilities.brain), opened, disconnect: () => link.abort() };
+  return { brain: endpoint(left, right), hand: endpoint(right, left), opened, disconnect: () => link.abort() };
 }
 
 type State = NonNullable<Awaited<ReturnType<PaseoAgentHandle["refresh"]>>>["agent"];

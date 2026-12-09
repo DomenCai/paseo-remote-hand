@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { ANNOUNCED_CAPABILITIES } from "./shared/capabilities.ts";
+import { MIRROR_V1_ENABLED } from "./shared/mirror-release.ts";
 import { sessionConnectionWatch } from "./shared/session-connection.ts";
 import { access, brains, devices, direct, easyTier, endpoint, handProviderId, mirrorProviderId, writebacks } from "./shared/settings.ts";
 import { BrainService } from "./server/brain.ts";
@@ -18,7 +18,7 @@ export default function contribute(server: PluginServerContext) {
   const paseoHome = resolvePaseoHome();
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
-  const mirrorEnabled = ANNOUNCED_CAPABILITIES.includes("mirror-v1");
+  const mirrorEnabled = MIRROR_V1_ENABLED;
   const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent,
     barrier: mirrorEnabled ? createBrainSyncBarrier(paseoHome) : undefined });
   const accessPolicy = {

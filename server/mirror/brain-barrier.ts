@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
-import { peerSupports } from "../../shared/capabilities.ts";
 import { handTools } from "../../shared/hand-tools.ts";
 import { mirrorStreams, type SyncReport } from "../../shared/mirror.ts";
 import { classifyPaseoArgs } from "../hand-tools/paseo.ts";
@@ -43,7 +42,6 @@ function needsSync({ tool, input }: BrainCommandContext, direction: "push" | "pu
 
 async function sync(context: BrainCommandContext, direction: "push" | "pull"): Promise<SyncReport> {
   const { agentId, mirror, port, signal } = context;
-  if (!peerSupports(port, "mirror-v1")) throw mirrorError("unsupported", "The hand no longer supports mirror sync.");
   const method = mirrorStreams["mirror.sync"];
   const params = { agentId, ...mirror, direction, reason: direction === "push" ? "before_command" : "after_command" };
   for await (const data of port.open("mirror.sync", toRemoteJson(method.input.parse(params)), signal)) {

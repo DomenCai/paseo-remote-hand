@@ -25,7 +25,7 @@ test("negotiated hand_paseo is listed and executes on the hand via MCP", { skip:
   await mkdir(bin);
   await writeFile(path.join(bin, "paseo"), '#!/usr/bin/env node\nconsole.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), parent: process.env.PASEO_AGENT_ID }));\n', { mode: 0o755 });
 
-  const pair = loopback({ hand: ["hand-paseo"] });
+  const pair = loopback();
   t.after(pair.disconnect);
   const fake = fakePaseo();
   const brain = createBrainAgentService({ paseoHome: path.join(dir, "brain"), cancelAgent: async () => {} });

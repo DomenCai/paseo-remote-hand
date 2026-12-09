@@ -113,7 +113,7 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   await client.connect(new StreamableHTTPClientTransport(mcp.url, { requestInit: { headers: mcp.headers } }));
   t.after(() => client.close());
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(({ name }) => name).sort(), ["hand_bash", "hand_edit", "hand_glob", "hand_grep", "hand_read", "hand_write"]);
+  assert.deepEqual(tools.map(({ name }) => name).sort(), ["hand_bash", "hand_edit", "hand_glob", "hand_grep", "hand_paseo", "hand_read", "hand_view", "hand_write"]);
   assert.match(agent.opts.config.systemPrompt ?? "", /\bhand_read\b/);
   assert.doesNotMatch(agent.opts.config.systemPrompt ?? "", /mcp__/);
   async function tool(name: string, input: object, signal?: AbortSignal) {
@@ -420,7 +420,7 @@ test("brain limits running sessions per device, including simultaneous requests"
   assert.equal(restarted.activeSessions("device-2"), 1);
 });
 
-test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不带档位", { timeout: 10_000 }, async (t) => {
+test("新建会话可选 brain 提供的思考档位，没有档位的模型保持无档位", { timeout: 10_000 }, async (t) => {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "remote-agent-thinking-test-")));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const cwd = path.join(dir, "hand");
@@ -439,22 +439,14 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
   const pair = loopback();
   service.attach({ deviceId: "device-1", paseo: fake.api, port: pair.brain,
     access: { providers: [], allowDeviceModes: false, maxConcurrentPerDevice: 2 } });
-  // 旧版 brain：没有 agent.thinking，真实协议对未知方法回 invalid。
-  const old = loopback();
-  const oldCreates: unknown[] = [];
-  old.brain.handle("agent.catalog", async () => ({ providers: [{
-    id: "claude", label: "Claude", models: [{ id: "opus", label: "Opus" }], modes: [], defaultMode: undefined,
-  }] }));
-  old.brain.handle("agent.thinking", async () => { throw new ProtocolError("invalid"); });
-  old.brain.handle("agent.create", async (params) => { oldCreates.push(params); throw new ProtocolError("failure"); });
   let allowedModels: string[] | null = null;
   const hand = createHandProvider({
-    listBrains: () => [{ id: "new", allowedModels, port: pair.hand }, { id: "old", allowedModels: null, port: old.hand }],
+    listBrains: () => [{ id: "new", allowedModels, port: pair.hand }],
     subscribe: () => () => {},
     async readPolicy() { return { mode: "restricted", projects: [cwd] }; },
     async authorizeProject() {},
   });
-  t.after(async () => { pair.disconnect(); old.disconnect(); await hand.dispose(); });
+  t.after(async () => { pair.disconnect(); await hand.dispose(); });
   const events: ProviderEvent[] = [];
   async function connect(brainId: string, name: string) {
     const connection = await hand.registration(brainId, name).connect({ versions: [1], capabilities: ["prompt.message", "session.persistence"] });
@@ -462,7 +454,6 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
     return connection;
   }
   const connection = await connect("new", "VPS");
-  const oldConnection = await connect("old", "Old");
   async function catalogOf(target: typeof connection, requestId: string) {
     await target.send({ type: "catalog", requestId });
     const event = events.find((candidate) => candidate.type === "catalog" && candidate.requestId === requestId);
@@ -475,8 +466,6 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
   assert.deepEqual(byId.get("codex-sub/gpt-6.2")?.thinkingOptions?.map(({ id }) => id), ["low", "high"]);
   assert.equal(byId.get("codex-sub/gpt-6.2")?.defaultThinkingOptionId, "high");
   assert.equal(byId.get("claude-sub/claude/sonnet")?.thinkingOptions, undefined);
-  assert.deepEqual((await catalogOf(oldConnection, "catalog-old")).models.map(({ id, thinkingOptions }) => ({ id, thinkingOptions })),
-    [{ id: "claude/opus", thinkingOptions: undefined }]);
   // hand 端只勾选部分模型时，目录只给这些模型。
   allowedModels = ["codex-sub/gpt-6.2"];
   assert.deepEqual((await catalogOf(connection, "catalog-allowed")).models.map(({ id }) => id), ["codex-sub/gpt-6.2"]);
@@ -496,14 +485,6 @@ test("新建会话可选 brain 提供的思考档位，旧版 brain 的模型不
   const { agentId, thinkingOptionId } = persisted.data as { agentId: string; thinkingOptionId?: string };
   assert.equal(thinkingOptionId, "low");
   assert.equal(fake.records.get(agentId)!.opts.config.thinkingOptionId, "low");
-
-  // 模型没有提供的档位不发送，旧版 brain 不会因为多出的字段拒绝新建。
-  await oldConnection.send({ type: "session.open", requestId: "open-old", sessionId: "s2", history: "skip", config: config("claude/opus", "low") });
-  await eventually(() => events.some((event) => event.type === "session.ready" && event.requestId === "open-old"), JSON.stringify(events));
-  await oldConnection.send({ type: "session.prompt", sessionId: "s2", prompt: prompt("s2-first") });
-  assert.ok(events.some((event) => event.type === "session.prompt_result" && event.clientMessageId === "s2-first" && event.result.type === "failed"));
-  assert.equal(oldCreates.length, 1);
-  assert.equal((oldCreates[0] as { thinkingOptionId?: string }).thinkingOptionId, undefined);
 
   await assert.rejects(pair.hand.request("agent.create", toRemoteJson({
     provider: "codex-sub", model: "gpt-6.2", thinkingOptionId: "max", handCwd: cwd, handPlatform: process.platform,

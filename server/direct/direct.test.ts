@@ -155,10 +155,10 @@ async function relayPair(t: TestContext) {
   return { relayHand, relayBrain };
 }
 
-test("对端返回不合当前契约的 ready 时停在版本不匹配，不自动重试", async (t) => {
+test("同版 brain 返回坏 offer 时报告参数无效，不自动重试", async (t) => {
   const { relayHand, relayBrain } = await relayPair(t);
   let offers = 0;
-  // 旧版 brain 忽略 localSubnets，仍返回不带 probePort 的 ready。
+  // 缺少必要的 probePort。
   relayBrain.port!.handle("direct.offer", async () => {
     offers++;
     return { kind: "ready", network: newDirectNetwork([]), brainPort: 1 };
@@ -172,7 +172,7 @@ test("对端返回不合当前契约的 ready 时停在版本不匹配，不自�
   });
   await eventually(async () => !!latest.error, "协商结束");
   await delay(300);
-  assert.match(latest.error!, /update remote-hand on both machines/);
+  assert.match(latest.error!, /invalid direct connection offer/);
   assert.equal(latest.retryAt, undefined);
   assert.equal(offers, 1);
 });

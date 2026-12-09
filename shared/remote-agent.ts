@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { CapabilityHolder } from "./capabilities.ts";
 import { HAND_IMAGE_MIME_TYPES, HAND_TOOL_NAMES } from "./hand-tools.ts";
 import { MirrorCreateSchema, MirrorLeaseSchema, mirrorRequests, mirrorStreams, SessionModeSchema } from "./mirror.ts";
 
@@ -27,8 +26,7 @@ const catalog = z.strictObject({
     id: providerId, label: id, models: z.array(model), modes: z.array(mode), defaultMode: id.optional(),
   })),
 });
-// 思考档位不放进 agent.catalog：旧版 hand 按 strictObject 校验目录，多一个字段整个目录都会失败。
-// 旧版 brain 没有 agent.thinking，会回 invalid，hand 据此当作没有档位。
+// 思考档位由 agent.thinking 提供，按 provider 和 model 匹配。
 const thinking = z.strictObject({
   providers: z.array(z.strictObject({
     id: providerId,
@@ -73,7 +71,7 @@ export type RemoteAgentEvent = z.infer<typeof remoteAgentEvents>;
 type TurnEvent = Extract<RemoteAgentEvent, { type: "turn" }>;
 export type RemoteTurnEnd = TurnEvent & { state: Exclude<TurnEvent["state"], "started"> };
 // 一张图拆成 image（头）和若干 image_chunk，单个流事件的 JSON 不超过 512 KiB；result 永远是最后一个事件。
-// 只有 hand_view 会产生图片事件，而 brain 只对宣告了 hand-view 的 hand 提供这个工具，旧版 brain 不会收到。
+// 只有 hand_view 会产生图片事件。
 // 编解码见 server/tool-result.ts。
 export const TOOL_IMAGE_CHUNK_BYTES = 256 * 1024;
 const etag = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/);
@@ -115,10 +113,10 @@ export const remoteAgentRequests = {
   "agent.thinking": { input: empty, output: thinking },
   "agent.create": {
     input: z.strictObject({
-      // 只有用户选了档位才发送；档位只来自新版 brain 的 agent.thinking，所以不会发给旧版 brain。
+      // 只有用户选了档位才发送；档位必须来自 brain 的 agent.thinking。
       provider: providerId, model: id, modeId: id.optional(), thinkingOptionId: id.optional(), handCwd: id.max(32767),
       handPlatform: platform, title: z.string().optional(),
-      // 远程模式不发送这两个字段：旧版 brain 按 strictObject 校验，多一个字段整个请求都会失败。
+      // 远程模式不需要镜像身份。
       // mirror 只发给宣告了 mirror-v1 的 brain，并且必须同时带上 mirror。
       mode: SessionModeSchema.optional(), mirror: MirrorCreateSchema.optional(),
     }).refine((input) => (input.mode === "mirror") === (input.mirror !== undefined), "mode and mirror must be sent together."),
@@ -157,7 +155,7 @@ export const remoteAgentStreams = {
   "tool.call": {
     input: agent.extend({
       name: z.enum(HAND_TOOL_NAMES), input: remoteAgentObject,
-      // brain 已缓存的结果标识（目前只有 hand_view 用）。为空时不发送，旧版 hand 按 strictObject 校验。
+      // brain 已缓存的结果标识（目前只有 hand_view 用）。为空时不发送。
       ifNoneMatch: z.array(etag).min(1).max(64).optional(),
     }),
     event: remoteToolEvents,
@@ -172,7 +170,7 @@ export type RemoteBrainThinking = z.infer<typeof thinking>;
 // 一个端口只代表一次已认证连接。关闭端口或调用方取消时，request/open 须及时拒绝，
 // 并取消对端 handler 的 signal；提前释放迭代器也取消远端流。
 // 断线后不得重试请求或流，由应用决定是否重新发起。
-export interface RemoteAgentPort extends CapabilityHolder {
+export interface RemoteAgentPort {
   readonly signal: AbortSignal;
   /** timeoutMs 默认 10 秒，见 server/protocol.ts 的 MAX_REQUEST_TIMEOUT_MS。 */
   request(method: RemoteAgentRequest, params: RemoteAgentJson, signal?: AbortSignal, options?: { timeoutMs?: number }): Promise<RemoteAgentJson>;

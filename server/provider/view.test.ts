@@ -51,7 +51,7 @@ test("hand_view 回环：MCP 图片、原始下标、逐图分块、复用缓存
   const service = createBrainAgentService({ paseoHome: path.join(dir, "brain"), async cancelAgent() {} });
   t.after(service.registerHook(fake.hook));
   t.after(service.close);
-  const pair = loopback({ hand: ["hand-view"] });
+  const pair = loopback();
   const batches: Array<{ request: ReturnType<typeof remoteAgentStreams["tool.call"]["input"]["parse"]>; events: RemoteToolEvent[] }> = [];
   const brain: RemoteAgentPort = { ...pair.brain, async *open(method, params, signal) {
     const batch = method === "tool.call" ? { request: remoteAgentStreams["tool.call"].input.parse(params), events: [] as RemoteToolEvent[] } : undefined;

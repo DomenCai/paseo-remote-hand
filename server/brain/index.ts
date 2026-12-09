@@ -4,9 +4,8 @@ import path from "node:path";
 import type { PaseoApi, PaseoAgentHandle } from "@getpaseo/client";
 import type { PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { peerSupports } from "../../shared/capabilities.ts";
 import {
-  HAND_COMMAND_TOOLS, HAND_TOOL_CAPABILITY, HAND_TOOL_NAMES, handTools, handToolSet, LEGACY_HAND_TOOLS,
+  HAND_COMMAND_TOOLS, HAND_TOOL_NAMES, handTools, handToolSet, LEGACY_HAND_TOOLS,
   type HandToolName, type HandToolResult,
 } from "../../shared/hand-tools.ts";
 import { MirrorIdentitySchema, SessionModeSchema, mirrorRequests, type MirrorLease, type MirrorSummary } from "../../shared/mirror.ts";
@@ -42,7 +41,7 @@ const ownerSchema = z.strictObject({
   handCwd: z.string(),
   handPlatform: z.enum(["darwin", "linux", "win32"]),
   delivery: z.enum(["stdio-system", "stdio-prompt"]).optional(),
-  // 模式与身份只在镜像会话写入。远程 owner 仍可由旧版的 strictObject 解析。
+  // 模式与身份只在镜像会话写入。读到旧 owner 缺少模式时仍表示远程会话。
   // 缺少 mode 一律视为远程模式，不按新的默认值重新推断。
   mode: SessionModeSchema.optional(),
   mirror: MirrorIdentitySchema.optional(),
@@ -246,10 +245,6 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
   const mcp = createHandMcp(async ({ agentId, deviceId, session }, name, input, signal): Promise<HandToolResult> => {
     const link = links.get(deviceId);
     if (!link || link.signal.aborted) return { text: "The hand is disconnected. Wait for it to reconnect.", isError: true };
-    // 工具集在会话创建时固定；hand 之后降级、不再宣告对应能力时，明确报错，不发出旧版不认识的调用。
-    const required = HAND_TOOL_CAPABILITY[name];
-    if (required && !peerSupports(link.port, required))
-      return { text: `The hand no longer supports ${name}. Update Remote Hand on the hand machine.`, isError: true };
     const cancelled = { text: "Tool execution cancelled.", isError: true };
     if (signal.aborted || stopping.has(agentId)) return cancelled;
     const stop = new AbortController();
@@ -432,7 +427,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     }
 
     try {
-      if (barrier !== noopBrainSyncBarrier && peerSupports(port, "mirror-v1")) {
+      if (barrier !== noopBrainSyncBarrier) {
         const handlers = createMirrorRequestHandlers({ paseoHome, deviceId });
         // 一一对应的解析和输出校验仍用和 agent 请求相同的入口。
         for (const method of Object.keys(mirrorRequests) as (keyof typeof mirrorRequests)[]) {
@@ -471,7 +466,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         // 没有默认 mode 时省略，让 provider 自己决定，例如 Grok 和 Pi。
         const modeId = input.modeId ?? provider.defaultMode;
         // 工具集在这里按会话模式和 hand 宣告的能力定下来，之后不变。
-        const tools = handToolSet(input.mode ?? "remote", port.peerCapabilities ?? []);
+        const tools = handToolSet(input.mode ?? "remote");
         const owner = ownerSchema.parse({
           deviceId, handCwd: input.handCwd, handPlatform: input.handPlatform,
           ...(family !== "claude" && { delivery: promptPrefix ? "stdio-prompt" : "stdio-system" }),

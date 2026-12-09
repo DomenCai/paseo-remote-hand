@@ -17,7 +17,6 @@ import { remoteRequest } from "../remote-agent-stream.ts";
 import { createHandProvider } from "./index.ts";
 import { awaitFile, eventually, fakePaseo, loopback, watchSessionConnection } from "./test-harness.ts";
 
-const caps = ["mirror-v1", "hand-paseo", "hand-view"];
 const never = new AbortController().signal;
 type Persistence = Extract<ProviderInput, { type: "session.open" }>["persistence"];
 
@@ -27,7 +26,7 @@ function latch() {
   return { resolve, promise };
 }
 
-async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPort) => RemoteAgentPort; oldBrain?: boolean } = {}) {
+async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPort) => RemoteAgentPort } = {}) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "mirror-session-")));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const cwd = path.join(dir, "project");
@@ -65,8 +64,8 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
   }
   let brain = buildBrain();
   let port: RemoteAgentPort;
-  function pair(brainCapabilities = caps, transform = options.handPort) {
-    const pair = loopback({ hand: caps, brain: brainCapabilities });
+  function pair(transform = options.handPort) {
+    const pair = loopback();
     t.after(pair.disconnect);
     brain.attach({ deviceId: "device-1", paseo: fake.api, port: pair.brain, access: {
       allowDeviceModes: false, maxConcurrentPerDevice: 2, providers: ["claude-sub"],
@@ -75,7 +74,7 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
     change();
     return pair;
   }
-  const initial = pair(options.oldBrain ? [] : caps);
+  const initial = pair();
   function buildHand(wrap?: (sessions: ReturnType<typeof createHandMirrorSessions>) => void) {
     const mirrors = createHandMirrorSessions(handDir, access);
     wrap?.(mirrors);
@@ -238,7 +237,7 @@ test("轮末写回进行中才等待；运行中 steer，最后一轮保持完�
   assert.equal(await awaitFile(path.join(c.cwd, "base")), "user during download");
 });
 
-test("断线错过终态、两端重启与降级：从提示和终态证据补推，不依赖事件重放", { timeout: 15000 }, async (t) => {
+test("断线错过终态、两端重启：从提示和终态证据补推，不依赖事件重放", { timeout: 15000 }, async (t) => {
   const c = await setup(t);
   let hand = c.buildHand();
   let s = await hand.open();
@@ -249,15 +248,12 @@ test("断线错过终态、两端重启与降级：从提示和终态证据补�
   await c.record().finish("completed", { silent: true });
   await hand.hand.dispose();
   await c.restartBrain();
-  const old = c.pair([]);
   hand = c.buildHand();
   const stableAgentId = s.id;
   s = await hand.open(persisted, "new-provider-handle", c.cwd, stableAgentId);
   assert.equal((await hand.mirrors.list(stableAgentId)).turns[0].status, "pending");
   assert.deepEqual(await hand.mirrors.list(s.id), { turns: [] });
-  assert.ok(!old.opened.includes("agent.events"));
-  failed(await s.prompt("unsupported"), /mirror\.unsupported/);
-  old.disconnect();
+  failed(await s.prompt("offline"), /连接恢复/);
   c.pair();
   assert.equal((await s.ended(id)).state, "completed");
   assert.equal(await awaitFile(path.join(c.cwd, "base")), "brain final while disconnected");
@@ -581,7 +577,7 @@ test("离线撤销后，只清理原代次的已写回镜像", { timeout: 12000 
   c.revoke();
   assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
   let release: unknown;
-  c.pair(caps, (port) => ({ ...port, async request(method, params, signal, options) {
+  c.pair((port) => ({ ...port, async request(method, params, signal, options) {
     const result = await port.request(method, params, signal, options);
     if (method === "mirror.release") release = params;
     return result;
@@ -647,15 +643,3 @@ for (const deletedOnBrain of [false, true]) {
     }
   });
 }
-
-test("brain 降级时不尝试授权、写锁或文件传输", { timeout: 8000 }, async (t) => {
-  const methods: string[] = [];
-  const c = await setup(t, { oldBrain: true, handPort: (port) => ({ ...port, request(method, params, signal, options) {
-    methods.push(method);
-    return port.request(method, params, signal, options);
-  } }) });
-  const s = await c.buildHand().open();
-  failed(await s.prompt("unsupported"), /mirror\.unsupported/);
-  assert.equal(c.projects.size, 0);
-  assert.deepEqual(methods, []);
-});

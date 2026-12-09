@@ -32,7 +32,6 @@ const installMs = 15 * 60_000;
 const offerMs = installMs + 10_000;
 const noLocalPeers = "No rendezvous peers are configured on this machine.";
 const remoteOff = "Direct connection is off on the remote machine, or it has no rendezvous peers.";
-const remoteUnsupported = "The remote machine does not support this direct connection version; update remote-hand on both machines.";
 // 平台不支持和文件校验失败重试也不会成功；其余失败（打洞、协商、下载、进程退出）都按临时性处理。
 const permanentError = /^EasyTier (SHA-256 verification failed|archive |v?2\.6\.4 is unsupported)|^Invalid EasyTier cache/;
 const retryDelays = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
@@ -250,14 +249,10 @@ export function handDirect({
     let peer: Peer | undefined;
     let connected = false;
     try {
-      let offer: z.infer<typeof offerSchema>;
-      try {
-        offer = validate(offerSchema, await relay.request(offerMethod, { id, localSubnets: localSubnets() }, offerMs, scope));
-      } catch (error) {
-        // 未实现直连的旧版 brain 拒绝 offer，契约不同的版本返回不合当前格式的 offer；都停在版本不匹配，仍可走 relay。
-        if (error instanceof ProtocolError && error.code === "invalid") return { error: remoteUnsupported, permanent: true };
-        throw error;
-      }
+      const response = await relay.request(offerMethod, { id, localSubnets: localSubnets() }, offerMs, scope);
+      const parsed = offerSchema.safeParse(response);
+      if (!parsed.success) return { error: "The brain returned an invalid direct connection offer.", permanent: true };
+      const offer = parsed.data;
       scope.throwIfAborted();
       if (offer.kind === "off") return { error: remoteOff, permanent: true };
       if (offer.kind === "error") return { error: offer.message, permanent: permanentError.test(offer.message) };
@@ -305,6 +300,8 @@ export function handDirect({
       return { error: stopped, dropped: true };
     } catch (error) {
       if (connected) return { error: stopped, dropped: true };
+      if (error instanceof ProtocolError && error.code === "invalid")
+        return { error: "The brain rejected the direct connection offer.", permanent: true };
       const message = safeError(error);
       return { error: message, permanent: permanentError.test(message) };
     } finally {
