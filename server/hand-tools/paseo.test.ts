@@ -192,6 +192,40 @@ test("restricted provider queries refuse the executable or JS entry in any autho
   }
 });
 
+test("restricted Paseo CLI resolves helpers only from outside authorized projects", { skip: windows }, async (t) => {
+  const { dir, root, options } = await fixture(t);
+  const otherRoot = path.join(dir, "other project");
+  const projectBin = path.join(otherRoot, "bin");
+  const alias = path.join(dir, "alias to project bin");
+  const safeBin = path.join(dir, "trusted bin");
+  const safeTail = path.join(dir, "another external bin");
+  const helper = "remote-hand-test-helper";
+  await mkdir(projectBin, { recursive: true });
+  await mkdir(safeBin);
+  await mkdir(safeTail);
+  await symlink(projectBin, alias);
+  await writeFile(path.join(safeBin, "paseo"), `#!/bin/sh\n${helper}\nprintf '%s\\n' "$HAND_TEST_MARKER" "$PATH"\n`, { mode: 0o755 });
+  await writeFile(path.join(safeBin, helper), "#!/bin/sh\nprintf 'outside helper\\n'\n", { mode: 0o755 });
+  for (const bin of [projectBin, root]) {
+    await writeFile(path.join(bin, helper), "#!/bin/sh\nprintf 'project helper\\n'\n", { mode: 0o755 });
+  }
+
+  const args = ["provider", "ls"];
+  for (const projectEntry of [projectBin, alias, ".", ""]) {
+    const result = await executeHandTool("hand_paseo", { args }, {
+      ...options, roots: [root, otherRoot], allowShell: false,
+      env: { ...options.env, PATH: [projectEntry, safeBin, safeTail].join(path.delimiter) },
+    });
+    assert.equal(result.isError, false, result.text);
+    assert.equal(result.structured?.output, `outside helper\nhand-env\n${safeBin}:${safeTail}\n`, JSON.stringify(projectEntry));
+  }
+  const full = await executeHandTool("hand_paseo", { args }, {
+    ...options, env: { ...options.env, PATH: [projectBin, safeBin].join(path.delimiter) },
+  });
+  assert.equal(full.isError, false, full.text);
+  assert.match(full.structured?.output ?? "", /^project helper\n/);
+});
+
 test("reports a missing executable without falling back to the daemon PATH", async (t) => {
   const { root, options } = await fixture(t);
   const result = await executeHandTool("hand_paseo", { args: ["ls"] }, { ...options, env: { PATH: root } });

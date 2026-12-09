@@ -4,7 +4,7 @@ import type { HandToolInput, HandToolOutputs, HandToolResult } from "../../share
 import { resolvePaseoHome } from "../daemon-location.mjs";
 import { STREAM_WINDOW_BYTES } from "../streams.ts";
 import { findPathExecutable } from "./executables.ts";
-import { hasCode, withinCanonicalRoot, type HandPaths } from "./paths.ts";
+import { absolutePath, hasCode, withinCanonicalRoot, type HandPaths } from "./paths.ts";
 import { runCommands } from "./shell.ts";
 
 export interface PaseoCommand {
@@ -127,22 +127,46 @@ async function paseoExecutable(args: readonly string[], env: NodeJS.ProcessEnv) 
   }
 }
 
-async function checkPaseoExecutable(files: readonly string[], roots: readonly string[]) {
-  const canonicalFiles = await Promise.all(files.map((file) => realpath(file))).catch(() => {
-    throw new Error("Could not verify the Paseo CLI against authorized projects.");
-  });
-  const candidates = [...files, ...canonicalFiles];
+async function canonicalProjectRoots(roots: readonly string[]): Promise<string[]> {
+  const resolved = await Promise.all(roots.map((root) => realpath(root).catch((error: unknown) => {
+    if (!hasCode(error, "ENOENT", "ENOTDIR")) throw new Error("Could not verify the Paseo CLI against authorized projects.");
+  })));
+  return resolved.filter((root) => root !== undefined);
+}
+
+async function isProjectPath(candidate: string, canonical: string, roots: readonly string[]) {
   for (const root of roots) {
-    const canonicalRoot = await realpath(root).catch((error: unknown) => {
-      if (!hasCode(error, "ENOENT", "ENOTDIR")) throw new Error("Could not verify the Paseo CLI against authorized projects.");
+    if (await withinCanonicalRoot(root, candidate) || (candidate !== canonical && await withinCanonicalRoot(root, canonical))) return true;
+  }
+  return false;
+}
+
+async function checkPaseoExecutable(files: readonly string[], roots: readonly string[]) {
+  for (const file of files) {
+    const canonical = await realpath(file).catch(() => {
+      throw new Error("Could not verify the Paseo CLI against authorized projects.");
     });
-    if (!canonicalRoot) continue;
-    for (const file of candidates) {
-      if (await withinCanonicalRoot(canonicalRoot, file)) {
-        throw new Error("Paseo executable or JavaScript entry point is inside an authorized project. Use a CLI installed outside authorized projects.");
-      }
+    if (await isProjectPath(file, canonical, roots)) {
+      throw new Error("Paseo executable or JavaScript entry point is inside an authorized project. Use a CLI installed outside authorized projects.");
     }
   }
+}
+
+async function restrictedPaseoPath(value: string, roots: readonly string[]) {
+  const kept: string[] = [];
+  for (const entry of value.split(path.delimiter)) {
+    let directory: string;
+    try {
+      // 跟可执行文件查找一样不接受相对项；空项也可能让子进程从工作目录查找程序。
+      directory = absolutePath(process.platform === "win32" ? entry.replace(/^"(.*)"$/, "$1") : entry);
+    } catch {
+      continue;
+    }
+    // 不保留无法确认真实位置的目录，也拦下指向项目目录的外部符号链接。
+    const canonical = await realpath(directory).catch(() => undefined);
+    if (canonical && !(await isProjectPath(directory, canonical, roots))) kept.push(entry);
+  }
+  return kept.join(path.delimiter);
 }
 
 type PaseoResult = HandToolResult<"hand_paseo"> & { structured: HandToolOutputs["hand_paseo"] };
@@ -182,7 +206,13 @@ export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, 
   const command = await paseoExecutable(input.args, env);
   signal.throwIfAborted();
   if (!command) throw new Error(missing);
-  if (options.roots !== null) await checkPaseoExecutable(command.files, options.roots);
+  if (options.roots !== null) {
+    const roots = await canonicalProjectRoots(options.roots);
+    await checkPaseoExecutable(command.files, roots);
+    env.PATH = await restrictedPaseoPath(env.PATH ?? (process.platform === "win32" ? "" : "/usr/bin:/bin"), roots);
+    // PATH="" 会被不少程序解释为搜索 cwd，不将「无安全目录」传成空搜索路径。
+    if (!env.PATH) throw new Error("No usable PATH directories outside authorized projects for the Paseo CLI.");
+  }
   const result = await runCommands([command], cwd, {
     env, signal, onOutput: options.onOutput, timeoutMs: input.timeout_ms, notFound: missing,
   }).catch((error: unknown) => {
