@@ -2,7 +2,7 @@ import { BlockList } from "node:net";
 import { hostname, networkInterfaces, platform } from "node:os";
 import { importPublicKey, importSecretKey } from "@getpaseo/relay/e2ee";
 import { z } from "zod";
-import { BrainOsSchema, type Access, type BrainPreview, type Device, type Endpoint } from "../shared/settings.ts";
+import { BrainOsSchema, type Access, type BrainPreview, type Device, type Endpoint, type TunnelSettings } from "../shared/settings.ts";
 import {
   brainFingerprint, DeviceProofSchema, digest, encodePairCode, INVITE_TTL_MS, randomToken, verifyDevice,
 } from "./identity.ts";
@@ -11,6 +11,7 @@ import { SelectedPort } from "./direct/selected-port.ts";
 import { ProtocolError, validate } from "./frames.ts";
 import type { ConnectionPort, Peer } from "./protocol.ts";
 import { startRelay } from "./relay.ts";
+import { startTunnelServer } from "./tunnel.ts";
 import { Snapshots } from "./snapshots.ts";
 import { MAX_CONCURRENT_LIMIT, type StateStore } from "./state.ts";
 
@@ -56,6 +57,8 @@ function description(relay: string): BrainPreview {
 
 export class BrainService {
   #stopRelay?: () => void;
+  #stopTunnel?: () => void;
+  #tunnelError?: string;
   #status: Endpoint["status"] = "disconnected";
   #lastError?: string;
   #changingRelay = false;
@@ -63,6 +66,7 @@ export class BrainService {
   #peers = new Map<string, Set<Peer>>();
   readonly snapshots = new Snapshots(() => this.devices());
   readonly endpointSnapshots = new Snapshots(() => this.endpoint());
+  readonly tunnelSnapshots = new Snapshots(() => this.tunnel());
 
   readonly #store: StateStore;
   readonly #now: () => number;
@@ -82,23 +86,55 @@ export class BrainService {
   start(): void {
     this.#stopRelay?.();
     const target = this.#store.current.endpoint;
-    this.#stopRelay = startRelay(target, {
+    const daemonKeyPair = {
       publicKey: importPublicKey(target.publicKeyB64),
       secretKey: importSecretKey(target.secretKeyB64),
-    }, (peer) => this.accept(peer), (status, lastError) => {
+    };
+    this.#stopRelay = startRelay(target, daemonKeyPair, (peer) => this.accept(peer), (status, lastError) => {
       this.#status = status;
       this.#lastError = lastError;
+      this.endpointSnapshots.changed();
+    });
+    this.#startTunnel(target, daemonKeyPair);
+  }
+
+  #startTunnel(target = this.#store.current.endpoint, daemonKeyPair?: { publicKey: ReturnType<typeof importPublicKey>; secretKey: ReturnType<typeof importSecretKey> }): void {
+    this.#stopTunnel?.();
+    this.#stopTunnel = undefined;
+    this.#tunnelError = undefined;
+    const cfg = this.#store.current.tunnel;
+    if (!cfg.enabled) return;
+    const keys = daemonKeyPair ?? {
+      publicKey: importPublicKey(target.publicKeyB64),
+      secretKey: importSecretKey(target.secretKeyB64),
+    };
+    this.#stopTunnel = startTunnelServer(target, cfg.port, keys, (peer) => this.accept(peer), (error) => {
+      if (this.#tunnelError === error) return;
+      this.#tunnelError = error;
       this.endpointSnapshots.changed();
     });
   }
 
   stop(): void {
     this.#stopRelay?.();
+    this.#stopTunnel?.();
+    this.#stopTunnel = undefined;
+  }
+
+  tunnel(): TunnelSettings {
+    return this.#store.current.tunnel;
+  }
+
+  setTunnel(input: TunnelSettings): void {
+    if (JSON.stringify(input) === JSON.stringify(this.#store.current.tunnel)) return;
+    this.#store.update((state) => { state.tunnel = input; });
+    this.#startTunnel();
+    this.tunnelSnapshots.changed();
   }
 
   endpoint(): Endpoint {
     const { relay, serverId, publicKeyB64 } = this.#store.current.endpoint;
-    const lastError = this.#lastError ?? [...this.#direct.values()].find((link) => link.error)?.error;
+    const lastError = this.#lastError ?? this.#tunnelError ?? [...this.#direct.values()].find((link) => link.error)?.error;
     return {
       relay, serverId, fingerprint: brainFingerprint(publicKeyB64), status: this.#status,
       ...(lastError === undefined ? {} : { lastError }),

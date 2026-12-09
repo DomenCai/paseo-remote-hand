@@ -3,7 +3,10 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { join } from "node:path";
 import { exportPublicKey, exportSecretKey, generateKeyPair } from "@getpaseo/relay/e2ee";
 import { z } from "zod";
-import { AccessSchema, BrainOsSchema, BrainPolicySchema, BrainSchema, DEFAULT_DIRECT, DEFAULT_RELAY, DirectSettingsSchema, RelayAddressSchema } from "../shared/settings.ts";
+import {
+  AccessSchema, BrainOsSchema, BrainPolicySchema, BrainSchema, DEFAULT_DIRECT, DEFAULT_RELAY, DEFAULT_TUNNEL,
+  DirectSettingsSchema, RelayAddressSchema, TunnelPortSchema, TunnelSettingsSchema,
+} from "../shared/settings.ts";
 import { DeviceKeySchema } from "./identity.ts";
 import { resolvePaseoHome } from "./daemon-location.mjs";
 
@@ -19,8 +22,10 @@ const StateSchema = z.object({
   invites: z.record(z.string(), z.object({ label: z.string().optional(), expiresAt: z.iso.datetime() })),
   access: AccessSchema,
   direct: DirectSettingsSchema.default(DEFAULT_DIRECT),
+  tunnel: TunnelSettingsSchema.default(DEFAULT_TUNNEL),
   brains: z.record(z.string(), z.object({
     relay: RelayAddressSchema,
+    tunnelPort: TunnelPortSchema.nullable().optional(),
     serverId: z.uuid(),
     publicKeyB64: z.string().length(44),
     name: z.string(),
@@ -73,6 +78,7 @@ export class StateStore {
           publicKeyB64: exportPublicKey(keys.publicKey), secretKeyB64: exportSecretKey(keys.secretKey),
         },
         devices: {}, invites: {}, brains: {}, direct: structuredClone(DEFAULT_DIRECT),
+        tunnel: structuredClone(DEFAULT_TUNNEL),
         access: { providers: [], allowDeviceModes: false, maxConcurrentPerDevice: DEFAULT_MAX_CONCURRENT },
       };
       this.#save(this.#state);

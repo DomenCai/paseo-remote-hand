@@ -12,6 +12,7 @@ import { ProtocolError, validate } from "./frames.ts";
 import type { ConnectionPort, Peer } from "./protocol.ts";
 import { remoteRequest } from "./remote-agent-stream.ts";
 import { connectBrain, reconnectDelay } from "./relay.ts";
+import { connectTunnel } from "./tunnel.ts";
 import { Snapshots } from "./snapshots.ts";
 import type { StateStore, StoredBrain } from "./state.ts";
 
@@ -56,8 +57,8 @@ export class HandService {
   }
 
   brains(): Brain[] {
-    return Object.entries(this.#store.current.brains).map(([brainId, { name, os, relay, policy, projects, allowedModels, revoked }]) => ({
-      brainId, name, os, relay, policy, projects, allowedModels,
+    return Object.entries(this.#store.current.brains).map(([brainId, { name, os, relay, tunnelPort, policy, projects, allowedModels, revoked }]) => ({
+      brainId, name, os, relay, tunnelPort: tunnelPort ?? null, policy, projects, allowedModels,
       ...(this.#slots.get(brainId)?.view ?? {
         status: revoked ? "revoked" : "connecting", transport: null,
         ...(revoked && { lastError: new ProtocolError("revoked").message }),
@@ -65,9 +66,11 @@ export class HandService {
     }));
   }
 
-  async preview(code: string): Promise<BrainPreview> {
+  async preview(code: string, tunnelPort?: number): Promise<BrainPreview> {
     const target = parsePairCode(code);
-    const peer = connectBrain(target, this.#stop.signal);
+    const peer = tunnelPort !== undefined
+      ? connectTunnel(tunnelPort, target, this.#stop.signal)
+      : connectBrain(target, this.#stop.signal);
     try {
       const description = validate(BrainPreviewSchema, await peer.request("describe"));
       return { ...description, relay: target.relay };
@@ -76,7 +79,7 @@ export class HandService {
     }
   }
 
-  async add(code: string, name: string, acknowledgedRiskCodes: string[]): Promise<{ brainId: string }> {
+  async add(code: string, name: string, acknowledgedRiskCodes: string[], tunnelPort?: number): Promise<{ brainId: string }> {
     const { inviteSecret, expiresAt: _, v: __, ...target } = parsePairCode(code);
     const brainId = brainFingerprint(target.publicKeyB64);
     if (Object.hasOwn(this.#store.current.brains, brainId) || this.#adding.has(brainId))
@@ -84,7 +87,9 @@ export class HandService {
     this.#adding.add(brainId);
     let peer: Peer | undefined;
     try {
-      peer = connectBrain(target, this.#stop.signal);
+      peer = tunnelPort !== undefined
+        ? connectTunnel(tunnelPort, target, this.#stop.signal)
+        : connectBrain(target, this.#stop.signal);
       const description = validate(BrainPreviewSchema, await peer.request("describe"));
       if (description.risks.some(({ code }) => !acknowledgedRiskCodes.includes(code)))
         throw new Error(RISKS_NOT_ACKNOWLEDGED);
@@ -97,7 +102,8 @@ export class HandService {
         validate(DeviceIdSchema, result);
         this.#store.update((state) => {
           state.brains[brainId] = {
-            ...target, name, os: description.os, policy: "restricted", projects: [], allowedModels: null, key, revoked: false,
+            ...target, tunnelPort: tunnelPort ?? null, name, os: description.os, policy: "restricted",
+            projects: [], allowedModels: null, key, revoked: false,
           };
         });
         this.#startBrain(brainId, paired);
@@ -130,6 +136,12 @@ export class HandService {
   setRelay(brainId: string, relay: string): void {
     if (this.#brain(brainId).relay === relay) return;
     this.#store.update((state) => { state.brains[brainId].relay = relay; });
+    this.#startBrain(brainId);
+  }
+
+  setTunnel(brainId: string, port: number | null): void {
+    if (this.#brain(brainId).tunnelPort === port) return;
+    this.#store.update((state) => { state.brains[brainId].tunnelPort = port; });
     this.#startBrain(brainId);
   }
 
@@ -199,7 +211,9 @@ export class HandService {
       if (brain.revoked) return { remoteRevoked: true };
       if (!peer || peer.failure) {
         const signal = AbortSignal.any([this.#stop.signal, AbortSignal.timeout(4_000)]);
-        peer = connectBrain(brain, signal);
+        peer = brain.tunnelPort != null
+          ? connectTunnel(brain.tunnelPort, brain, signal)
+          : connectBrain(brain, signal);
         await resume(peer, brain);
       }
       await peer.request("self.revoke", null, 4_000);
@@ -270,26 +284,29 @@ export class HandService {
       let peer: Peer | undefined;
       let failure: ProtocolError;
       try {
+        const useTunnel = brain.tunnelPort != null;
         const connected = (link: Peer) => {
           if (!active()) throw new ProtocolError("disconnected");
           if (link.failure) throw link.failure;
           slot.peer = link;
           link.activate("hand");
-          slot.view = { status: "connected", transport: "relay" };
+          slot.view = { status: "connected", transport: useTunnel ? "tunnel" : "relay" };
           if (link.port) {
             const route = slot.route = new SelectedPort(link.port);
             // 发布稳定端口，让 provider 先安装 tool.call handler。
             this.snapshots.changed();
-            slot.direct = handDirect({
-              relay: link, route, brain, stateDir: this.#store.dir, settings: () => this.#store.current.direct,
-              status: (transport, lastError, directRetryAt) => {
-                if (!active() || slot.peer !== link || link.failure) return;
-                const { view } = slot;
-                if (view.transport === transport && view.lastError === lastError && view.directRetryAt === directRetryAt) return;
-                slot.view = { ...view, transport, lastError, directRetryAt };
-                this.snapshots.changed();
-              },
-            });
+            if (!useTunnel) {
+              slot.direct = handDirect({
+                relay: link, route, brain, stateDir: this.#store.dir, settings: () => this.#store.current.direct,
+                status: (transport, lastError, directRetryAt) => {
+                  if (!active() || slot.peer !== link || link.failure) return;
+                  const { view } = slot;
+                  if (view.transport === transport && view.lastError === lastError && view.directRetryAt === directRetryAt) return;
+                  slot.view = { ...view, transport, lastError, directRetryAt };
+                  this.snapshots.changed();
+                },
+              });
+            }
             void this.#loadModels(brainId, slot, route);
           } else {
             this.snapshots.changed();
@@ -300,7 +317,9 @@ export class HandService {
           paired = undefined;
           connected(peer);
         } else {
-          const link = peer = connectBrain(brain, signal);
+          const link = peer = brain.tunnelPort != null
+            ? connectTunnel(brain.tunnelPort, brain, signal)
+            : connectBrain(brain, signal);
           const admitted = resume(link, brain).then(() => connected(link));
           this.#watchMoves(link, brainId, admitted);
           await admitted;
