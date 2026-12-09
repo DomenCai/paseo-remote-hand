@@ -248,7 +248,7 @@ export function watchSessionConnection(hand: ReturnType<typeof createHandProvide
   const latest = () => snapshots.at(-1);
   return {
     snapshots, latest, close: () => stop.abort(),
-    waitFor: (status: SessionConnectionStatus) => eventually(() => latest()?.status === status && latest(), `${agentId}: ${status}`),
+    waitFor: (status: SessionConnectionStatus | null) => eventually(() => latest()?.status === status && latest(), `${agentId}: ${status}`),
   };
 }
 

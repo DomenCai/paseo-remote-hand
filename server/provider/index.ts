@@ -93,7 +93,22 @@ const mirrorUnsupported = () => formatMirrorError("unsupported", "This brain doe
 const notices = {
   unknown: { id: "remote-hand.unknown", title: "执行结果未知", severity: "warning" as const, description: "连接中断时有命令或文件修改正在执行。请先核对再决定是否重试。" },
   history: { id: "remote-hand.history", title: "部分历史无法接续", severity: "warning" as const },
+  unsupported: { id: "mirror.unsupported", title: "镜像会话无法接续", severity: "warning" as const, description: "此 Brain 不支持镜像会话。请升级 Brain 上的 Remote Hand；待写回内容仍保留。" },
 };
+
+const savedSessionSchema = z.object({ version: z.literal(1), data: persistenceSchema });
+
+async function readSavedSession({ paseo }: PluginSubscriptionContext<SessionConnectionSnapshot>, agentId: string) {
+  const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+  if (!agent || agent.id !== agentId || agent.archivedAt) return null;
+  // Paseo 的 agent 快照附带 provider 原样保存的 version/data，不需要唤醒 runtime 或读取宿主存储文件。
+  const saved = savedSessionSchema.safeParse(agent.persistence?.metadata?.pluginProviderPersistence);
+  if (!saved.success) return null;
+  const { brainId } = saved.data.data;
+  const mode: SessionMode = saved.data.data.mode ?? "remote";
+  const providerId = mode === "mirror" ? mirrorProviderId(brainId) : handProviderId(brainId);
+  return agent.provider === providerId ? { brainId, mode } : null;
+}
 
 function parseModel(model: string | undefined) {
   const parts = model?.match(/^([^/]+)\/(.+)$/s);
@@ -165,6 +180,13 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
   let brains = new Map<string, HandBrain>();
   const connectionStates = new Map<string, { owner: Session; snapshot: SessionConnectionSnapshot }>();
   const connectionSnapshots = new Snapshots(() => connectionStates);
+  const warnedUnsupported = new Set<string>();
+
+  function offlineStatus(brainId: string) {
+    const brain = brains.get(brainId);
+    // HandService 会重试普通掉线（包括 unverified），但不会重试已移除或撤销的 Brain。
+    return brain && brain.status !== "revoked" ? "reconnecting" : "disconnected";
+  }
 
   function setConnectionStatus(session: Session, status: SessionConnectionStatus) {
     // 没有宿主 ID 时不发布，不能把镜像日志用的 sessionId 兜底当作客户端 agentId。
@@ -180,14 +202,41 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     connectionSnapshots.changed();
   }
 
+  function suspendedStatus(brainId: string, mode: SessionMode, last?: SessionConnectionStatus | null) {
+    const port = bindings.get(brainId)?.port;
+    if (!port) return offlineStatus(brainId);
+    if (mode === "mirror" && !peerSupports(port, "mirror-v1")) return "disconnected";
+    // 空闲且在线时不打扰；已观察到的异常只有会话流 ready 才解除。
+    return last === "connected" ? null : last ?? null;
+  }
+
   function watchConnection(agentId: string, context: PluginSubscriptionContext<SessionConnectionSnapshot>) {
     const empty: SessionConnectionSnapshot = { agentId, brainName: null, status: null };
     let last: SessionConnectionSnapshot | undefined;
-    connectionSnapshots.watch({ ...context, push(states) {
-      const snapshot = states.get(agentId)?.snapshot ?? empty;
-      if (snapshot === last) return Promise.resolve();
+    let savedRead: Promise<Awaited<ReturnType<typeof readSavedSession>> | undefined> | undefined;
+    connectionSnapshots.watch({ ...context, async push(states) {
+      if (context.signal.aborted) return;
+      const live = states.get(agentId)?.snapshot;
+      let snapshot = live ?? empty;
+      if (live) savedRead = undefined;
+      else if (!lifetime.signal.aborted) {
+        // session.close 也用于空闲回收，不能把 runtime 的退出当作已保存会话的退出。
+        const read = savedRead ??= readSavedSession(context, agentId).catch(() => undefined);
+        const saved = await read;
+        if (read !== savedRead || context.signal.aborted || lifetime.signal.aborted) return;
+        if (saved === undefined) {
+          // 宿主读取失败不等于会话退出；保留已有状态，下次变化时再读。
+          savedRead = undefined;
+          if (last) return;
+        }
+        if (saved) {
+          const status = suspendedStatus(saved.brainId, saved.mode, last?.status);
+          if (status) snapshot = { agentId, brainName: brains.get(saved.brainId)?.name ?? "Brain", status };
+        }
+      }
+      if (snapshot.status === last?.status && snapshot.brainName === last.brainName) return;
       last = snapshot;
-      return context.push(snapshot);
+      await context.push(snapshot);
     } });
   }
 
@@ -292,6 +341,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
         }
         if (event.activeTurnId) turn(session, { type: "turn", turnId: event.activeTurnId, state: "started" });
         if (session.source) session.source.ready = true;
+        warnedUnsupported.delete(session.handAgentId);
         setConnectionStatus(session, "connected");
         ready(session);
         void flushStops(session);
@@ -300,7 +350,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     }
   }
 
-  function drive(session: Session) {
+  function drive(session: Session, initialAttach = false) {
     const { agentId } = session;
     if (!agentId) return;
     const port = bindings.get(session.brainId)?.port;
@@ -316,9 +366,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     }
     session.source = undefined;
     if (!port) {
-      const brain = brains.get(session.brainId);
-      // HandService 会重试普通掉线（包括 unverified），但不会重试已移除或撤销的 Brain。
-      setConnectionStatus(session, brain && brain.status !== "revoked" ? "reconnecting" : "disconnected");
+      setConnectionStatus(session, offlineStatus(session.brainId));
       ready(session);
       return;
     }
@@ -326,11 +374,16 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       // 恢复和重连都停住：不订阅、不触碰待写回记录，等支持镜像的端口回来。
       setConnectionStatus(session, "disconnected");
       ready(session);
+      if (!warnedUnsupported.has(session.handAgentId)) {
+        warnedUnsupported.add(session.handAgentId);
+        notice(session, "unsupported");
+      }
       return;
     }
     const source: NonNullable<Session["source"]> = { port, lifetime: new AbortController(), ready: false };
     session.source = source;
-    setConnectionStatus(session, "reconnecting");
+    // 首次正常接入不视为重连，尤其是 promptGate 等首条提示回执时。
+    if (!initialAttach) setConnectionStatus(session, "reconnecting");
     const signal = AbortSignal.any([source.lifetime.signal, session.lifetime.signal, port.signal]);
     void (async () => {
       let handlingMirrorEvent = false;
@@ -484,6 +537,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       }
       drive(session);
     }
+    connectionSnapshots.changed(); // 已保存但没有 runtime 的会话也随 Brain 状态变化。
     void mirrors?.reconcile(available, lifetime.signal).catch(() => {
       if (!lifetime.signal.aborted) console.error("Could not reconcile Remote Hand mirror authorization.");
     });
@@ -714,7 +768,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     session.emit({ type: "session.persistence", sessionId: session.id, persistence: { version: 1, data: persistenceOf(session) } });
     emitConfig(session);
     // 事件流的 ready 也被 promptGate 挡住，所以这里不等它，直接用刚建立的连接发送提示。
-    drive(session);
+    drive(session, true);
     if (!session.source) throw new Error("等待本机：请在连接恢复后再发送提示。");
     return { source: session.source, agentId: created.agentId };
   }

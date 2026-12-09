@@ -445,15 +445,23 @@ test("镜像会话：重启后遇到降级端不订阅；支持镜像的端口�
   t.after(status.close);
   assert.equal(status.latest()?.status, "disconnected");
   assert.equal(downgrade.opened.length, 0);
-  assert.ok(!events.some((event) => event.type === "session.notice"));
+  const warnings = () => events.flatMap((event) => event.type === "session.notice" ? [event.notice] : []);
+  assert.deepEqual(warnings().map(({ id }) => id), ["mirror.unsupported"]);
+  assert.match(warnings()[0].description!, /升级 Brain.*待写回内容仍保留/);
+  const stillUnsupported = await ctx.connectPair([]);
+  assert.equal(stillUnsupported.opened.length, 0);
+  assert.deepEqual(warnings().map(({ id }) => id), ["mirror.unsupported"]);
   assert.equal(calls, before);
   await readFile(path.join(ctx.dir, "pending.json"));
   const upgraded = await ctx.connectPair();
-  await eventually(() => events.find((event) => event.type === "session.turn" && event.turnId === "turn-1" && event.state === "completed"), "recover from disk");
+  await status.waitFor("connected");
+  assert.ok(events.some((event) => event.type === "session.turn" && event.turnId === "turn-1" && event.state === "completed"));
   assert.deepEqual(upgraded.opened, ["agent.events"]);
   assert.equal(calls, before + 1);
   const laterDowngrade = await ctx.connectPair([]);
   assert.equal(laterDowngrade.opened.length, 0);
+  assert.equal(status.latest()?.status, "disconnected");
+  assert.deepEqual(warnings().map(({ id }) => id), ["mirror.unsupported", "mirror.unsupported"]);
 });
 
 test("ACP 首条提示按模式生成，远程前缀逐字不变", { timeout: 10_000 }, async (t) => {
