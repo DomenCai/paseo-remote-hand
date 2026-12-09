@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { CapabilityHolder } from "./capabilities.ts";
 import { HAND_IMAGE_MIME_TYPES, HAND_TOOL_NAMES } from "./hand-tools.ts";
-import { MirrorCreateSchema, mirrorRequests, mirrorStreams, SessionModeSchema } from "./mirror.ts";
+import { MirrorCreateSchema, MirrorLeaseSchema, mirrorRequests, mirrorStreams, SessionModeSchema } from "./mirror.ts";
 
 export const remoteAgentJson = z.json();
 export type RemoteAgentJson = z.infer<typeof remoteAgentJson>;
@@ -106,6 +106,8 @@ const mirrorPromptIntent = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("append"), turnId: id }), // 绝不能转成新一轮
 ]);
 export type MirrorPromptIntent = z.infer<typeof mirrorPromptIntent>;
+const promptRejection = z.strictObject({ message: z.string().max(500) });
+export type MirrorPromptRejection = z.infer<typeof promptRejection>;
 
 export const remoteAgentRequests = {
   ...mirrorRequests,
@@ -125,18 +127,19 @@ export const remoteAgentRequests = {
   "agent.prompt": { input: promptInput, output: promptAccepted },
   // 单独的方法保证旧远程提示的请求和应答 schema 原样不动。
   "mirror.prompt": {
-    input: promptInput.extend({ intent: mirrorPromptIntent }),
+    input: promptInput.extend({ intent: mirrorPromptIntent, lease: MirrorLeaseSchema }),
     output: z.discriminatedUnion("type", [
       ...promptAccepted.options,
       // 仅在确定尚未调用 Paseo 发送接口时使用；调用后的错误或断线并不证明未执行。
-      z.strictObject({ type: z.literal("rejected"), error: z.strictObject({ message: z.string().max(500) }) }),
+      z.strictObject({ type: z.literal("rejected"), error: promptRejection }),
     ]),
   },
-  // L4 在 brain 端恢复已受理的提示，不重发 prompt；仅属于该设备的镜像会话可查。
+  // 仅属于该设备的镜像会话可查。明确拒绝从 brain 的持久记录恢复，其余由 L4 补查轮次。
   "mirror.turn-status": {
     input: agent.extend({ clientMessageId: id }),
     output: z.discriminatedUnion("state", [
       z.strictObject({ state: z.literal("unobserved") }),
+      z.strictObject({ state: z.literal("rejected"), error: promptRejection }),
       z.strictObject({ state: z.literal("no_turn") }),
       z.strictObject({ state: z.literal("active"), turnId: id }),
       z.strictObject({ state: z.literal("ended"), turnId: id, outcome: z.enum(["completed", "failed", "canceled"]).optional() }),

@@ -372,54 +372,60 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         throw mirrorError("stale_generation", "This mirror write lease is no longer current.");
     }
 
-    async function acceptPrompt(input: PromptInput, callSignal: AbortSignal, mirror?: { intent: MirrorPromptIntent; dispatch: () => void }) {
-      const { agentId } = input;
+    async function withPromptSlot<T>(agentId: string, task: () => Promise<T>): Promise<T> {
       const promptKey = JSON.stringify([deviceId, agentId]);
-      if (acceptingPrompts.has(promptKey)) {
-        const message = "A prompt is already being accepted for this session.";
-        throw mirror ? mirrorError("busy", message) : new Error(message);
-      }
+      // 同一 clientMessageId 也可能还在受理，不能把并发重入记作提示已被明确拒绝。
+      if (acceptingPrompts.has(promptKey)) throw new Error("A prompt is already being accepted for this session.");
       acceptingPrompts.add(promptKey);
-      try {
-        const { agent, state, owner } = await owned(agentId, callSignal);
-        if (Boolean(mirror) !== (owner.mode === "mirror"))
-          throw mirrorError("invalid", "This prompt method does not match the session mode.");
-        if (!allowsProvider(access, state.provider)) {
-          const message = "This brain provider is no longer allowed.";
-          throw mirror ? mirrorError("not_authorized", message) : new Error(message);
-        }
-        return await queued(deviceId, async () => {
-          // 镜像追加必须绑定轮次，Paseo 0.17.3 的 send/steer 都没有按 turnId 原子追加的契约。
-          if (mirror?.intent.type === "append") {
-            const { state: current } = await owned(agentId, callSignal);
-            if (current.activeTurn?.turnId !== mirror.intent.turnId)
-              throw mirrorError("conflict", "The target turn is no longer active. Wait for writeback before starting a new turn.");
-            throw mirrorError("unsupported", "This Paseo host cannot safely append to a specific mirror turn. Wait for it to finish.");
-          }
-          // 远程会话仍按原有逻辑计数；镜像的新轮不应排队到一个正在运行的轮次之后。
-          await checkConcurrency(await getPaseo(), agentId);
-          if (owner.delivery === "stdio-prompt" && !state.lastUserMessageAt) {
-            const place = await workspaceOf(owner);
-            if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
-            const { mode, tools } = sessionOf(owner, state.metadata);
-            const prefix = `${place.context}\n${toolInstructions(mode, tools)}\n\nUser request:\n`;
-            // 先持久化边界，再让带前缀的消息进入时间线。只保存标识和长度，不复制用户正文。
-            await agent.setMetadata({ [promptPrefixKey]: { clientMessageId: input.clientMessageId, length: prefix.length } });
-            input = { ...input, text: prefix + input.text };
-          }
-          return promptTurn(agent, input, callSignal, mirror && {
-            async check() {
-              // 排队和读时间线都可能等很久，调用 send 前重新查宿主，不使用请求入口的快照。
-              const { state: current } = await owned(agentId, callSignal);
-              if (current.activeTurn || current.status === "running" || current.status === "initializing")
-                throw mirrorError("busy", "A mirror turn is already active. Wait for it to finish and sync before sending another prompt.");
-            },
-            dispatch: mirror.dispatch,
-          });
-        });
-      } finally {
-        acceptingPrompts.delete(promptKey);
+      try { return await task(); }
+      finally { acceptingPrompts.delete(promptKey); }
+    }
+
+    async function acceptPrompt(input: PromptInput, callSignal: AbortSignal, { agent, state, owner }: Awaited<ReturnType<typeof owned>>,
+      mirror?: { intent: MirrorPromptIntent; lease: MirrorLease; dispatch: () => void },
+    ) {
+      const { agentId } = input;
+      if (Boolean(mirror) !== (owner.mode === "mirror"))
+        throw mirrorError("invalid", "This prompt method does not match the session mode.");
+      if (!allowsProvider(access, state.provider)) {
+        const message = "This brain provider is no longer allowed.";
+        throw mirror ? mirrorError("not_authorized", message) : new Error(message);
       }
+      if (mirror && owner.mirror?.mirrorId !== mirror.lease.mirrorId)
+        throw mirrorError("invalid", "The write lease does not belong to this mirror session.");
+      return queued(deviceId, async () => {
+        if (mirror) callSignal.throwIfAborted();
+        // Paseo 0.17.3 的 send/steer 没有按 turnId 原子追加的契约。
+        if (mirror?.intent.type === "append") {
+          const { state: current } = await owned(agentId, callSignal);
+          if (current.activeTurn?.turnId !== mirror.intent.turnId)
+            throw mirrorError("conflict", "The target turn is no longer active. Wait for writeback before starting a new turn.");
+          throw mirrorError("unsupported", "This Paseo host cannot safely append to a specific mirror turn. Wait for it to finish.");
+        }
+        // 远程会话仍按原有逻辑计数；镜像的新轮不应排队到一个正在运行的轮次之后。
+        await checkConcurrency(await getPaseo(), agentId);
+        if (owner.delivery === "stdio-prompt" && !state.lastUserMessageAt) {
+          const place = await workspaceOf(owner);
+          if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
+          const { mode, tools } = sessionOf(owner, state.metadata);
+          const prefix = `${place.context}\n${toolInstructions(mode, tools)}\n\nUser request:\n`;
+          // 先持久化边界，再让带前缀的消息进入时间线。只保存标识和长度，不复制用户正文。
+          await agent.setMetadata({ [promptPrefixKey]: { clientMessageId: input.clientMessageId, length: prefix.length } });
+          input = { ...input, text: prefix + input.text };
+        }
+        return promptTurn(agent, input, callSignal, mirror && {
+          async check() {
+            // 排队和读时间线都可能等很久，在 send 前重新核对镜像绑定、宿主状态和租约。
+            const { state: current, owner: binding } = await owned(agentId, callSignal);
+            if (binding.mirror?.mirrorId !== mirror.lease.mirrorId)
+              throw mirrorError("invalid", "The write lease does not belong to this mirror session.");
+            if (current.activeTurn || current.status === "running" || current.status === "initializing")
+              throw mirrorError("busy", "A mirror turn is already active. Wait for it to finish and sync before sending another prompt.");
+            await assertCurrentLease(mirror.lease, callSignal);
+          },
+          dispatch: mirror.dispatch,
+        });
+      });
     }
 
     try {
@@ -477,17 +483,31 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         });
         return { agentId: agent.id, modeId };
       }));
-      handle("agent.prompt", (input, callSignal) => acceptPrompt(input, callSignal));
-      handle("mirror.prompt", async ({ intent, ...input }, callSignal) => {
+      handle("agent.prompt", (input, callSignal) => withPromptSlot(input.agentId, async () =>
+        acceptPrompt(input, callSignal, await owned(input.agentId, callSignal))));
+      handle("mirror.prompt", ({ intent, lease, ...input }, callSignal) => withPromptSlot(input.agentId, async () => {
+        const session = await owned(input.agentId, callSignal);
+        if (session.owner.mode !== "mirror") throw mirrorError("invalid", "This is not a mirror session.");
+        const key = { deviceId, agentId: input.agentId, clientMessageId: input.clientMessageId };
+        const prior = await barrier.readPromptRejection(key);
+        if (prior) return { type: "rejected", error: prior } as const;
         let dispatched = false;
         try {
-          return await acceptPrompt(input, callSignal, { intent, dispatch: () => { dispatched = true; } });
+          return await acceptPrompt(input, callSignal, session, { intent, lease, dispatch: () => { dispatched = true; } });
         } catch (error) {
-          if (dispatched || callSignal.aborted) throw error;
-          // 只有确认没调用宿主发送接口时才能给拒绝回执；未知异常不把 brain 本机细节发给 hand。
-          const message = error instanceof ProtocolError ? error.message.slice(0, 500) : "The brain rejected the mirror prompt before sending it.";
-          return { type: "rejected", error: { message } };
+          if (dispatched) throw error;
+          // 已确定未调用宿主发送：先落盘，再回执。客户端丢了回执也能查到原错误。
+          const rejection = { message: error instanceof ProtocolError ? error.message.slice(0, 500) : "The brain rejected the mirror prompt before sending it." };
+          await barrier.recordPromptRejection(key, rejection);
+          return { type: "rejected", error: rejection } as const;
         }
+      }));
+      handle("mirror.turn-status", async ({ agentId, clientMessageId }, callSignal) => {
+        const { owner } = await owned(agentId, callSignal);
+        if (owner.mode !== "mirror") throw mirrorError("invalid", "This is not a mirror session.");
+        const rejection = await barrier.readPromptRejection({ deviceId, agentId, clientMessageId });
+        // L4 在没有拒绝记录时继续查持久化的提示行和轮次终态。
+        return rejection ? { state: "rejected", error: rejection } : { state: "unobserved" };
       });
       handle("agent.cancel", async ({ agentId }, callSignal) => {
         await owned(agentId, callSignal);

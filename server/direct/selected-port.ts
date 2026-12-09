@@ -1,5 +1,5 @@
 import type { ConnectionPort } from "../protocol.ts";
-import { ProtocolError, type Json } from "../frames.ts";
+import { ProtocolError, RequestNotSent, type Json } from "../frames.ts";
 
 type Handler = Parameters<ConnectionPort["handle"]>[1];
 
@@ -53,7 +53,11 @@ export class SelectedPort implements ConnectionPort {
   }
 
   async request(...args: Parameters<ConnectionPort["request"]>) {
-    return this.#select().request(...args);
+    let port: ConnectionPort;
+    try { port = this.#select(); } catch (error) {
+      throw error instanceof ProtocolError ? new RequestNotSent(error) : error;
+    }
+    return port.request(...args);
   }
 
   open(...args: Parameters<ConnectionPort["open"]>) {

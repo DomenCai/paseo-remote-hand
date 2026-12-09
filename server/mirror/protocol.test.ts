@@ -175,6 +175,9 @@ test("默认钩子：不支持镜像，其余不做事", async () => {
   const session = { ...context, agentId: "a", mirror: { mirrorId: mirror.mirrorId } };
   assert.equal(await noopHandSyncBarrier.beforePrompt({ ...session, clientMessageId: "m", firstTurn: true, intent: { type: "start" } }), undefined);
   assert.equal(await noopHandSyncBarrier.afterPrompt({ ...session, clientMessageId: "m", receipt: { type: "turn", turnId: "t" } }), undefined);
+  const prompt = { agentId: "a", clientMessageId: "m", intent: { type: "start" }, text: "hi" };
+  assert.equal(remoteAgentRequests["mirror.prompt"].input.safeParse(prompt).success, false);
+  assert.ok(remoteAgentRequests["mirror.prompt"].input.safeParse({ ...prompt, lease: mirror }).success);
   assert.deepEqual(await noopHandSyncBarrier.recover({ ...session, activeTurnId: null }), []);
   assert.equal(await noopHandSyncBarrier.beforeTurnEnd({ ...session, ending: { type: "turn", turnId: "t", state: "completed" } }), undefined);
   assert.equal(await noopBrainSyncBarrier.placeMirror({ deviceId: "d", handCwd: "/repo", handPlatform: "darwin", mirror }), undefined);

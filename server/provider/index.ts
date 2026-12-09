@@ -12,7 +12,7 @@ import {
 } from "../../shared/remote-agent.ts";
 import { handProviderId, mirrorProviderId } from "../../shared/settings.ts";
 import { DirectLinkLost } from "../direct/selected-port.ts";
-import { ProtocolError } from "../frames.ts";
+import { ProtocolError, RequestNotSent } from "../frames.ts";
 import { executeHandTool } from "../hand-tools/index.ts";
 import { absolutePath, sameCanonicalPath } from "../hand-tools/paths.ts";
 import { noopHandSyncBarrier, type HandSessionContext, type HandSyncBarrier, type MirrorPromptReceipt } from "../mirror/barrier.ts";
@@ -127,6 +127,21 @@ function persistenceOf(session: Session): z.input<typeof persistenceSchema> {
     ...(thinkingOptionId !== undefined && { thinkingOptionId }),
     ...(session.mode === "mirror" && { mode: "mirror" as const, mirror }),
   };
+}
+
+async function requestMirrorPrompt(port: RemoteAgentPort, params: z.input<(typeof remoteAgentRequests)["mirror.prompt"]["input"]>, signal: AbortSignal): Promise<MirrorPromptReceipt> {
+  const schema = remoteAgentRequests["mirror.prompt"];
+  const notSent = (message: string): MirrorPromptReceipt => ({ type: "not_sent", error: { message } });
+  if (signal.aborted) return notSent("连接已中断，镜像提示未发送。");
+  let payload: RemoteAgentJson;
+  try { payload = toRemoteJson(schema.input.parse(params)); }
+  catch { return notSent("镜像提示参数无效，未发送。"); }
+  try {
+    return schema.output.parse(await port.request("mirror.prompt", payload, signal));
+  } catch (error) {
+    if (!(error instanceof RequestNotSent)) throw error;
+    return notSent(error.code === "limit" ? "镜像提示超过协议单帧上限，未发送。" : error.message);
+  }
 }
 
 export function createHandProvider(directory: HandBrainDirectory, { barrier = noopHandSyncBarrier }: {
@@ -599,9 +614,11 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
     };
     let source = session.source;
     let release: (() => void) | undefined;
-    let mirrorPromptSent = false;
+    let mirrorPromptAttempted = false;
     let receipt: MirrorPromptReceipt | undefined;
-    const emitReceipt = (value: MirrorPromptReceipt) => emit(value.type === "rejected" ? { type: "failed", error: value.error } : value);
+    const emitReceipt = (value: MirrorPromptReceipt) => emit(
+      value.type === "not_sent" || value.type === "rejected" ? { type: "failed", error: value.error } : value,
+    );
     try {
       const existing = session.agentId;
       const port = bindings.get(session.brainId)?.port;
@@ -636,21 +653,21 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
       const intent: MirrorPromptIntent = session.activeTurn !== undefined
         ? { type: "append", turnId: session.activeTurn } : { type: "start" };
       const prepared = await barrier.beforePrompt({ ...mirrorPrompt, firstTurn: !existing, intent });
-      mirrorPrompt.signal.throwIfAborted();
-      if (prepared?.prependText) params.text = `${prepared.prependText}\n\n${text}`;
-      mirrorPromptSent = true;
-      receipt = await remoteRequest(source.port, "mirror.prompt", { ...params, intent }, mirrorPrompt.signal);
+      if (!prepared) throw new Error(formatMirrorError("unsupported", "No mirror write lease was prepared for this prompt."));
+      if (prepared.prependText) params.text = `${prepared.prependText}\n\n${text}`;
+      mirrorPromptAttempted = true;
+      receipt = await requestMirrorPrompt(source.port, { ...params, intent, lease: prepared.lease }, mirrorPrompt.signal);
       await barrier.afterPrompt({ ...mirrorPrompt, receipt });
       emitReceipt(receipt);
     } catch (error) {
-      if (mirrorPromptSent && source && session.source === source && !source.port.signal.aborted) {
+      if (mirrorPromptAttempted && receipt?.type !== "not_sent" && source && session.source === source && !source.port.signal.aborted) {
         // 没拿到回执或本地记录没能收尾：重订阅按日志补查，不重发。
         session.source = undefined;
         source.lifetime.abort();
         drive(session);
       }
       if (receipt) emitReceipt(receipt);
-      else emit({ type: "failed", error: { message: mirrorPromptSent || source?.port.signal.aborted ?
+      else emit({ type: "failed", error: { message: mirrorPromptAttempted || (session.mode === "remote" && source?.port.signal.aborted) ?
         "提示发送结果未知。重连后请先核对时间线。" : errorMessage(error) } });
     } finally {
       if (release) {

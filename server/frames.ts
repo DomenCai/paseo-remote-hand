@@ -32,6 +32,11 @@ export class ProtocolError extends Error {
   }
 }
 
+/** 本端传输前的失败；绝不从对端 error 帧构造。code/message 与旧协议相同。 */
+export class RequestNotSent extends ProtocolError {
+  constructor(error: ProtocolError) { super(error.code, error.message); }
+}
+
 export function validate<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new ProtocolError("invalid");

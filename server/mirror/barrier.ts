@@ -1,7 +1,7 @@
 import type { HandToolName, HandToolResult } from "../../shared/hand-tools.ts";
 import type { MirrorCreate, MirrorIdentity, MirrorLease, MirrorSummary } from "../../shared/mirror.ts";
 import type { z } from "zod";
-import type { MirrorPromptIntent, RemoteAgentPlatform, RemoteAgentPort, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
+import type { MirrorPromptIntent, MirrorPromptRejection, RemoteAgentPlatform, RemoteAgentPort, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
 import { mirrorError } from "./errors.ts";
 
 // 镜像会话的同步时机。调用点已经插在真实位置上，只对镜像会话调用，远程会话完全不经过这里：
@@ -28,7 +28,9 @@ export interface HandSessionContext {
 }
 
 type MirrorSession = HandSessionContext & { agentId: string; mirror: MirrorIdentity };
-export type MirrorPromptReceipt = z.output<(typeof remoteAgentRequests)["mirror.prompt"]["output"]>;
+export type MirrorPromptReceipt = z.output<(typeof remoteAgentRequests)["mirror.prompt"]["output"]> |
+  { type: "not_sent"; error: MirrorPromptRejection };
+export interface MirrorPromptKey { deviceId: string; agentId: string; clientMessageId: string }
 
 export interface HandSyncBarrier {
   /**
@@ -39,14 +41,17 @@ export interface HandSyncBarrier {
   beforeCreate(context: HandSessionContext): Promise<MirrorCreate | undefined>;
   /**
    * mirror.prompt 之前，含第一轮（firstTurn 为 true，此时刚做完首次同步）。
-   * start 需拿锁/续用并拉取；append 只针对指定 turnId，不重拿锁，不能改成 start。
-   * 发送前按 clientMessageId 持久化待确认提示。prependText 可附上上一轮冲突说明。
+   * start 需拿锁/续用并拉取，返回本轮租约；append 只针对指定 turnId，沿用租约，不能改成 start。
+   * 返回前按 clientMessageId 持久化待确认提示。prependText 可附上上一轮冲突说明。
+   * 未准备好则抛错或返回 undefined，不能留下待确认意图。
    */
   beforePrompt(context: MirrorSession & {
     clientMessageId: string; firstTurn: boolean; intent: MirrorPromptIntent;
-  }): Promise<{ prependText?: string } | undefined>;
-  /** 关闭这条待确认提示：turn 记录待写回，completed 无轮次，rejected 确定未发送且保留原错误。 */
-  afterPrompt(context: MirrorSession & { clientMessageId: string; receipt: MirrorPromptReceipt }): Promise<void>;
+  }): Promise<{ lease: MirrorLease; prependText?: string } | undefined>;
+  /** 本地收尾，不因端口断开取消。turn 记待写回；completed 无轮次；not_sent/rejected 关闭意图并保留原因。 */
+  afterPrompt(context: Pick<MirrorSession, "brainId" | "sessionId" | "agentId" | "mirror"> & {
+    clientMessageId: string; receipt: MirrorPromptReceipt;
+  }): Promise<void>;
   /** 初订阅及重连收到 ready 时、允许新提示前：从持久记录补查并同步已结束轮次。
    * 返回已处理的结束事件（含写回失败需改报 failed 的事件）；尚活跃的轮次只保留记录。
    * activeTurnId 只是查询线索，若没有该轮终态证据则保留 pending、不返回结束事件。
@@ -77,8 +82,12 @@ export interface BrainSyncBarrier {
    * 返回 undefined 表示这个版本不支持镜像，agent.create 报 mirror.unsupported。
    */
   placeMirror(owner: BrainMirrorOwner): Promise<{ cwd: string; project: string; context: string } | undefined>;
-  /** 创建镜像 agent 前及每次命令类工具开始时读当前租约；由 mirror.open 更新，不缓存进 owner/MCP lease。 */
+  /** 创建、开新轮和命令前读当前租约；由 mirror.open 更新，不缓存进 owner/MCP lease。 */
   currentLease(context: { deviceId: string; mirror: MirrorIdentity; signal: AbortSignal }): Promise<MirrorLease>;
+  /** 只读已确认的拒绝；同一提示重查时返回原错误，不再次受理。 */
+  readPromptRejection(key: MirrorPromptKey): Promise<MirrorPromptRejection | undefined>;
+  /** 确定未调用宿主发送时，在回执前持久保存。与链路的取消无关；不保存提示内容。 */
+  recordPromptRejection(key: MirrorPromptKey, error: MirrorPromptRejection): Promise<void>;
   /**
    * 镜像会话里 hand_bash、hand_paseo 执行之前（brain MCP 的工具调用外层）。按工具和参数决定是否先推：
    * hand_bash 总是推；hand_paseo 用 classifyPaseoArgs 判断。返回 error 时不执行工具，把它作为工具错误交给模型。
@@ -111,6 +120,8 @@ export const noopHandSyncBarrier: HandSyncBarrier = {
 export const noopBrainSyncBarrier: BrainSyncBarrier = {
   async placeMirror() { return undefined; },
   async currentLease() { throw mirrorError("unsupported", "This brain does not support mirror sessions yet."); },
+  async readPromptRejection() { return undefined; },
+  async recordPromptRejection() { throw mirrorError("unsupported", "Mirror prompt rejection storage is not installed."); },
   async beforeHandCommand() { return undefined; },
   async afterHandCommand() { return undefined; },
 };

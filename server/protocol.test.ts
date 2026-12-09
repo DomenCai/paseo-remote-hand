@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { SelectedPort } from "./direct/selected-port.ts";
-import { ProtocolError } from "./frames.ts";
-import { Peer } from "./protocol.ts";
+import { ProtocolError, RequestNotSent } from "./frames.ts";
+import { MAX_FRAME_BYTES, Peer } from "./protocol.ts";
 import { mirrorRequests } from "../shared/mirror.ts";
 import { legacyHello } from "./legacy-wire-fixture.ts";
 import { CONNECTION_WINDOW_BYTES, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES } from "./streams.ts";
@@ -307,6 +307,17 @@ test("批次只应用一部分被取消：新端口查到 paused 后用原代次
   assert.deepEqual(await second.hand.request("mirror.apply", batch), result);
   assert.deepEqual(await second.hand.request("mirror.batch", query), { state: "done", result });
   assert.deepEqual(applied, ["a", "b"]);
+});
+
+test("本端 size 拒绝可证明未发出；对端同码失败不算未发送", { timeout: 2000 }, async (t) => {
+  const { brain, hand } = await pair(t);
+  let requests = 0;
+  brain.handle("limited", async () => { requests++; throw new ProtocolError("limit"); });
+  await assert.rejects(hand.request("limited", "x".repeat(MAX_FRAME_BYTES)), RequestNotSent);
+  assert.equal(requests, 0);
+  await assert.rejects(hand.request("limited", null), (error: unknown) =>
+    error instanceof ProtocolError && error.code === "limit" && !(error instanceof RequestNotSent));
+  assert.equal(requests, 1);
 });
 
 test("普通请求可以按需改超时", { timeout: 2000 }, async (t) => {

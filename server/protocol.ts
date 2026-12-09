@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ANNOUNCED_CAPABILITIES, CAPABILITY_NAME, MAX_CAPABILITIES } from "../shared/capabilities.ts";
-import { ErrorCodeSchema, JsonSchema, MethodSchema, ProtocolError, RequestIdSchema, type Json, validate } from "./frames.ts";
+import { ErrorCodeSchema, JsonSchema, MethodSchema, ProtocolError, RequestIdSchema, RequestNotSent, type Json, validate } from "./frames.ts";
 import { streamFrame, Streams } from "./streams.ts";
 
 export const PROTOCOL_VERSION = 1;
@@ -132,7 +132,9 @@ export class Peer {
       signal: this.#lifetime.signal,
       peerCapabilities: this.#peerCapabilities,
       request: async (method, params, signal, options) => {
-        this.#checkMethod(method);
+        try { this.#checkMethod(method); } catch (error) {
+          throw error instanceof ProtocolError ? new RequestNotSent(error) : error;
+        }
         const timeout = Math.min(Math.max(options?.timeoutMs ?? DEADLINE_MS, 1), MAX_REQUEST_TIMEOUT_MS);
         return validate(JsonSchema, await this.request(method, params, timeout, signal));
       },
@@ -210,10 +212,12 @@ export class Peer {
   }
 
   async request(method: string, payload: unknown = null, timeout = DEADLINE_MS, signal?: AbortSignal): Promise<unknown> {
-    await this.ready;
-    if (this.#failure) throw this.#failure;
-    if (signal?.aborted) throw new ProtocolError("canceled");
-    if (this.#pending.size >= MAX_PENDING) throw new ProtocolError("busy");
+    try { await this.ready; } catch (error) {
+      throw error instanceof ProtocolError ? new RequestNotSent(error) : error;
+    }
+    if (this.#failure) throw new RequestNotSent(this.#failure);
+    if (signal?.aborted) throw new RequestNotSent(new ProtocolError("canceled"));
+    if (this.#pending.size >= MAX_PENDING) throw new RequestNotSent(new ProtocolError("busy"));
     const id = this.#nextId++;
     const pending = deferred<unknown>();
     const cleanup = () => {
@@ -287,11 +291,12 @@ export class Peer {
   }
 
   async #send(frame: Frame): Promise<void> {
-    if (this.#failure) throw this.#failure;
-    if (this.#writing >= MAX_WRITES) throw new ProtocolError("busy");
+    const localError = (error: ProtocolError) => frame.type === "request" ? new RequestNotSent(error) : error;
+    if (this.#failure) throw localError(this.#failure);
+    if (this.#writing >= MAX_WRITES) throw localError(new ProtocolError("busy"));
     let text: string;
-    try { text = JSON.stringify(frame); } catch { throw new ProtocolError("invalid"); }
-    if (Buffer.byteLength(text) > MAX_FRAME_BYTES) throw new ProtocolError("limit");
+    try { text = JSON.stringify(frame); } catch { throw localError(new ProtocolError("invalid")); }
+    if (Buffer.byteLength(text) > MAX_FRAME_BYTES) throw localError(new ProtocolError("limit"));
     this.#writing++;
     const pending = this.#tail.then(async () => {
       if (this.#failure) throw this.#failure;
