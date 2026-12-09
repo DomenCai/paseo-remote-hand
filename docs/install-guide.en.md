@@ -38,7 +38,7 @@ One machine can be both a brain and a hand. **Install the plugin on both machine
 
 ### 1. Install Paseo
 
-Both machines need Paseo **0.17.3 or later**. Download it from <https://paseo.sh> if you don't have it. To check the version, open the Paseo app → **Settings** → **About**.
+Both machines need Paseo **0.17.3 or later**. Download it from <https://paseo.sh> if you don't have it. Both machines also need the same Remote Hand protocol version. To check the version, open the Paseo app → **Settings** → **About**.
 
 ### 2. Check that git and Node are installed
 
@@ -219,17 +219,17 @@ Each remote machine has a **Permission level**. On the hand, open Plugins page �
 
 Switching to **Full** asks you to confirm once more. Turn it on only for brains you trust. Neither level exposes `stop` through `hand_paseo`.
 
-Both sides must negotiate support for `hand_paseo` and `hand_view`; upgrades do not add new tools to existing sessions. `hand_view` sends processed previews or original images to the brain and its model provider; originals may retain metadata.
+Both sides support `hand_paseo` and `hand_view` when their protocol versions match. Upgrades do not add new tools to existing sessions. `hand_view` sends processed previews or original images to the brain and its model provider; originals may retain metadata.
 
 ![Permission settings on the remote machine details page](images/install-en/16-policy.png)
 
 This page also shows:
 
-- **Mirror sessions** (optional; requires mirror-capable Remote hand versions on both machines): independent of the permission level—a Restricted brain can also enable **Allow mirror**, just without `hand_bash`. Turning it on registers an extra mirror provider so the agent uses native read/edit/search tools on synced text files on the brain while running git, builds, tests, and Paseo commands on the hand when permitted and writing changes back without touching the git staging area.
+- **Mirror sessions** (available only in builds with the mirror release switch on; this build keeps it off): independent of the permission level—a Restricted brain can also enable **Allow mirror**, just without `hand_bash`. Turning it on registers an extra mirror provider so the agent uses native read/edit/search tools on synced text files on the brain while running git, builds, tests, and Paseo commands on the hand when permitted and writing changes back without touching the git staging area.
   - Toggling **Allow mirror** reloads the plugin, disconnecting remote sessions on this computer and, if this computer is also a brain, interrupting hand tools other devices are using.
-  - Default start is currently **Current workspace** (including uncommitted changes); **New worktree** is unavailable until Paseo support is verified. When the hand’s Paseo host supports `addAgentPanel` (a plugin upgrade alone may not suffice), use **Mirror writebacks** to check per-turn model and writeback states separately (including "Model finished; waiting to write back to hand").
-  - Notes: mirror sessions work only in git worktrees and store source files on the brain's disk (not a sandbox); selection follows gitignore rules only, so non-ignored or already-tracked `.env` and secret files will be synced to the brain; revocation stops future syncs without guaranteeing deletion of already copied files; keeping brain native Bash read-only is a convention the plugin cannot enforce.
-  - Current behavior, pending user confirmation: mirror turns reject follow-up messages while running. Wait for the turn to finish and write back before sending the next message. Operate mirror sessions from the hand; default-list visibility and direct access by ID on the brain still need verification. Hiding a session is not access control.
+  - The default start is the current workspace, including uncommitted changes. Automatic new worktrees are not available yet. The session’s **Mirror writebacks** panel shows each turn’s model state, writeback state, and applied files.
+  - Notes: mirror sessions work only in git worktrees and store source files on the brain's disk (not a sandbox); default selection follows Git ignore rules, so non-ignored or already-tracked `.env` and secret files will be synced to the brain; an explicit `hand_sync` pull can include ignored text files; revocation stops future syncs without guaranteeing deletion of already copied files; keeping brain native Bash read-only is a convention the plugin cannot enforce.
+  - You can send follow-up messages while a mirror turn is running. A message waits if writeback is already underway. Operate mirror sessions from the hand; mirror sessions are hidden from the brain’s default list, but remain accessible by ID.
 - **Authorized projects**: a project is added automatically the first time you use this machine in it. You can revoke a project here when you no longer want to authorize it.
 
   ![Authorized projects on the remote machine details page](images/install-en/17-remote-machine-detail.png)

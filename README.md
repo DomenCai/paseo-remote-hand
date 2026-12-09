@@ -2,7 +2,7 @@
 
 中文 | [English](README.en.md)
 
-Remote hand 是 Paseo 插件。**hand** 是保存项目的本机，**brain** 是运行 agent 的机器；每台机器可以同时承担两种角色。在 hand 上选择以 brain 名称命名的 provider 和它的模型，所选 provider 的会话在 brain 运行，默认**远程模式**下项目读写和命令由 hand 的工具执行；也可以按 brain 开启**镜像会话**（需两端更新插件），把文本文件同步到 brain 让 agent 使用原生读写搜索工具，同时在 hand 上执行构建、测试、git 和 Paseo 命令并把改动写回 hand。
+Remote hand 是 Paseo 插件。**hand** 是保存项目的本机，**brain** 是运行 agent 的机器；每台机器可以同时承担两种角色。在 hand 上选择以 brain 名称命名的 provider 和它的模型，所选 provider 的会话在 brain 运行，默认**远程模式**下项目读写和命令由 hand 的工具执行；也实现了按 brain 授权的**镜像会话**（当前发布开关仍关闭），把文本文件同步到 brain 让 agent 使用原生读写搜索工具，同时在 hand 上执行构建、测试、git 和 Paseo 命令并把改动写回 hand。
 
 两端通过插件自己的 relay 端点建立 protected Noise 通道。默认使用 `relay.paseo.sh:443`，自建 relay 需提供同样的 v2 协议和有效 TLS。无需启用 Paseo daemon 的 relay，也无需交换 daemon 配对链接。配对码五分钟内有效，只能使用一次；通过私密渠道交给预期设备。可在两端启用 [EasyTier 直连](docs/direct.md)，会合节点需[自建](docs/direct.md#自建会合节点)，可用[一键部署脚本](deploy/rendezvous.sh)；配对仍走已配置的 relay。
 
@@ -102,29 +102,32 @@ node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
 
 完全档允许该 brain 通过 hand 工具访问运行 daemon 的用户能访问的文件、shell（`hand_bash`）以及白名单内的 `hand_paseo` 子命令。只对信任的 brain 启用。要恢复受限档，把 `policy` 改回 `restricted`。
 
-新工具需 hand 和 brain 双方协商出对应能力，工具集在创建会话时确定；升级不会给已有会话添加新工具。
+工具由当前协议和会话模式确定，工具集在创建时固定；升级不会给已有会话添加新工具。
 
 - **`hand_view`**：查看 hand 上的图片（两档均可用，逐路径核对授权）。发往 brain 和模型服务商的可能是处理后的预览图，也可能是原图；原图可能保留元数据。
 - **`hand_paseo`**：不经 shell 直接调用 hand 本机的 `paseo`，拦下 `--host`、`--home` 等跨 daemon 参数。受限档只允许 `provider ls` 和 `provider models`，拒绝 `run`、`send`、`ls`、`wait`、`logs`、`inspect` 以及 `--mode`、`--env`；完全档允许上述八个子命令。两档的 `hand_paseo` 均不开放 `stop`。
 
+hand 和 brain 必须使用相同的 Remote Hand 协议版本。本版使用 v2；与 v1 混用会拒连，包括普通远程会话。升级前先结束活跃会话并确认写回，再升级两端插件。
+
 ### 镜像会话（可选）
 
-镜像会话需要 **hand 和 brain 两端都更新到支持镜像的 Remote hand**，并且只支持 git 工作树（非 git 目录不会降级成远程模式）。「允许镜像」和权限档相互独立：受限档也可以开启镜像，只是不能执行 `hand_bash`。在 hand 的「远端机器」里点进目标 brain 即可开启，或通过 RPC 设置（`allowMirror` 变化会重载插件）：
+当前构建的镜像发布开关仍关闭。启用镜像功能的构建只支持 Git 工作树；「允许镜像」和权限档相互独立，受限档不会提供 shell。启用的构建可在 hand 的「远端机器」里点进目标 brain 开启，或通过 RPC 设置（`allowMirror` 变化会重载插件）：
 
 ```sh
 node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"mirrorDefaultStart":"current"}'
 ```
 
 - **默认起点**：目前支持「镜像当前 workspace」（含未提交的修改）；「新建 worktree」（从某个提交开始，不含未提交、未跟踪的文件和依赖）待 Paseo 侧能力验证后再开放。调用方显式传入 Paseo 原生 worktree 参数时以参数为准。
-- **同步与工具**：只按 gitignore 选材（含 `.git/info/exclude` 和全局排除规则），同步文本文件到 brain，让 agent 使用原生读写搜索工具；二进制文件留在 hand 上，`.claude/`、`.codex/` 中可执行命令的配置不进镜像。镜像会话移除 `hand_write`、`hand_edit`，保留只读工具、`hand_bash` 和经协商支持的新工具。`hand_bash` 执行前推送改动到 hand，执行后从 hand 拉取；`hand_paseo` 的 `run`、`send` 执行前推送，等待结束时再拉取，`wait` 执行后拉取，查询类命令不同步。写回 hand 不触碰 git 暂存区。
-- **写回状态**：hand 的 Paseo 宿主支持 `addAgentPanel` 时（仅升级插件不一定够），可在会话的「镜像写回」面板按轮次查看独立的模型状态与写回状态，例如「模型已答完，待写回 hand」、冲突和失败。
+- **同步与工具**：默认按 Git 忽略规则选材（含 `.git/info/exclude` 和全局排除规则），同步文本文件到 brain，让 agent 使用原生读写搜索工具；二进制文件留在 hand 上，`.claude/`、`.codex/` 中可执行命令的配置不进镜像。镜像会话移除 `hand_write`、`hand_edit`，保留只读工具、`hand_bash`、`hand_paseo`、`hand_view` 和 `hand_sync`。`hand_bash` 执行前推送改动到 hand，执行后从 hand 拉取；`hand_paseo` 的 `run`、`send` 执行前推送，等待结束时再拉取，`wait` 执行后拉取，查询类命令不同步。写回 hand 不触碰 git 暂存区。
+- **手动同步**：`hand_sync` 可随时推送、拉取和查看状态。给 `pull` 指定项目相对路径可拉取被忽略的文本，并纳入此镜像之后的同步。用 `hand_paseo --no-wait` 启动的 agent 改完文件后可手动拉取；`hand_paseo wait` 会自动拉取。已有会话保持原来的工具集。
+- **写回状态**：会话的「镜像写回」面板区分模型状态和写回状态，可按轮展开查看成功写回的路径和总数。
 - **安全与边界说明**：
   - 镜像意味着源码存放在 brain 的磁盘上，它不是沙箱。
-  - 只按 gitignore 选材，未被忽略或已被跟踪的 `.env`、密钥文件会同步到 brain。
+  - 默认按 Git 忽略规则选材，未被忽略或已被跟踪的 `.env`、密钥文件会同步到 brain。
   - 撤销项目授权或关闭「允许镜像」可停止后续传输并尽力通知 brain 清理，但不能保证删掉已经复制过去的内容。
   - 「brain 原生 Bash 只做只读命令」只是使用约定，插件无法强制。
-  - 当前实现，待用户确认：镜像运行中不能追加消息，请等本轮完成并写回后再发送。
-  - 请从 hand 操作镜像会话。brain 上的默认列表可见性和按 ID 访问边界待实测；隐藏不是权限控制。
+  - 镜像运行中可追加消息；如果已经开始写回，消息会等写回结束再发送。
+  - 请从 hand 操作镜像会话。brain 默认列表隐藏镜像会话，但仍可按 ID 访问。
 
 ## Windows hand
 
@@ -142,7 +145,7 @@ node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"m
 ## 已知问题
 
 - Brain 的原生工具仍可用。插件通过系统提示或首条用户消息说明项目位置和 `hand_*` 工具；模型可能仍调用 brain 的原生工具。「brain 原生 Bash 只做只读命令」只是使用约定，插件无法强制。时间线里的工具前缀由所选 provider 决定。受限档约束的是 hand 的工具。
-- 镜像会话需要 git 工作树和两端支持；追加消息限制及 brain 端访问边界见[镜像会话](#镜像会话可选)。
+- 镜像会话需要 git 工作树和两端支持；同步方式及 brain 端访问边界见[镜像会话](#镜像会话可选)。
 - 目录和工具输出走 relay；普通请求和开流参数有 128 KiB 帧上限。断线时正在执行的写入或命令可能结果未知，先核对项目和时间线再重试。
 - 思考档位只能在新建会话时选，会话开始后不能切换。可选档位来自 brain 上该模型的设置；brain 的插件版本较旧时，它的模型不显示档位，按 brain 的默认档位运行。
 - 「每台设备同时运行的会话上限」只计正在启动或执行任务的会话，Linux 上的 brain 最多设为 2。达到上限时，该设备给新会话或空闲会话发消息会被拒绝；远程模式下，给正在运行的会话追加消息不受此并发上限影响。Claude 已通过跨机验收；Codex、Antigravity、Grok、Kimi、Pi 已通过跨机 hand 文件读取验证。

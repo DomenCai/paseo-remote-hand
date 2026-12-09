@@ -24,9 +24,9 @@ Relay v2 为 brain 建立一条控制 WebSocket，为每个 hand 连接建立一
 
 ## 镜像会话（`mirror-v1`）
 
-选择 `-mirror` provider 时先检查对端能力；不支持就停止，不发送清单、不回退为远程会话。`agent.create` 只有在镜像模式才携带 `mode: "mirror"` 及 `mirror`（ID、代次、首次同步摘要）。镜像 ID 固定，hand 重拿写锁时递增 `generation`。工作树修改按文件做 CAS，不操作 Git 暂存区。
+认证通过后，本机发布开关和项目授权决定是否可使用 `-mirror` provider；失败不回退为远程会话。`agent.create` 只有在镜像模式才携带 `mode: "mirror"` 及 `mirror`（ID、代次、首次同步摘要）。镜像 ID 固定，hand 重拿写锁时递增 `generation`。工作树修改按文件做 CAS，不操作 Git 暂存区。
 
 - hand → brain：`mirror.open` 登记租约；`mirror.manifest` 按一致的 `scanId` 分页返回清单；`mirror.has` / `mirror.upload` 复制缺失的内容；`mirror.apply` 应用持久化批次，`mirror.batch` 查询已完成、执行中、可续做或未知状态；`mirror.download` 分片下载；`mirror.metadata` 发布跳过清单和摘要；`mirror.release` 仅清理匹配的代次。同步普通请求超时 60 秒，分页和批次按实际 JSON 字节限制。
 - hand → brain：`mirror.prompt` 在核对会话与租约后提交宿主。`append.turnId` 是 hand 当时观察到的活跃轮次，不是宿主的原子前置条件。hand 等已经在做的轮末写回，但不等模型轮次结束；brain 请求 Paseo steer，若宿主已进入新轮，以实际受理的轮次作为写回依据。相同的消息 ID 不重发；已受理证据优先于拒绝记录。传输结果不明时用 `mirror.turn-status` 查原提示，无证据不推断成功或失败。
-- brain → hand：`mirror.sync` 按命令和租约请求前推或后拉，最后一个事件是 `result.report`。前推未完整成功就不执行命令；后拉失败不重跑命令。普通镜像业务错误用 `failure` 携带 `mirror.<code>: <说明>`；流的业务错误放在报告里，不增加新的协议错误码。
-- hand 按本机 agent ID 和 turn ID 持久化模型终态和写回结果。重订阅时按日志补推，不要求实时结束事件重放。仅 `ready` 不足以证明指定轮次已完成。写回状态由本机 `mirror.writebacks.list` 分页查询，不经 relay。
+- brain → hand：`mirror.sync` 按命令和租约请求前推或后拉，最后一个事件是 `result.report`。前推未完整成功就不执行命令；后拉失败不重跑命令。仅镜像会话有 `hand_sync`，使用同一个流的 `reason: "manual"` 和 `sync: { op, paths? }`，末事件为 `manual_result { text, isError }`；指定路径拉回的忽略文本在收到批次回执后与基线一起记录。普通镜像业务错误用 `failure` 携带 `mirror.<code>: <说明>`；流的业务错误放在终态事件里。
+- hand 按本机 agent ID 和 turn ID 持久化模型终态和写回结果。重订阅时按日志补推，不要求实时结束事件重放。仅 `ready` 不足以证明指定轮次已完成。本机 `mirror.writebacks.list` 分页返回写回状态和可选的 `appliedFiles: { paths, total }`，不经 relay；它包含命令前推、手动推送和轮末写回的去重路径。旧记录缺少该字段时仍返回状态。

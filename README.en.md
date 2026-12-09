@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-Remote hand is a Paseo plugin. The **hand** is the local machine that holds your projects; the **brain** is the machine that runs the agent. Any machine can take both roles. On the hand, pick the provider named after a brain and one of its models: the session for the chosen provider runs on the brain, and in the default **remote mode**, project reads, writes, and commands are carried out by the hand's tools. You can also opt in to **mirror sessions** per brain (requires updating the plugin on both machines) to sync text files to the brain so the agent can use its native read/edit/search tools while running builds, tests, git, and Paseo commands on the hand and writing changes back.
+Remote hand is a Paseo plugin. The **hand** is the local machine that holds your projects; the **brain** is the machine that runs the agent. Any machine can take both roles. On the hand, pick the provider named after a brain and one of its models: the session for the chosen provider runs on the brain, and in the default **remote mode**, project reads, writes, and commands are carried out by the hand's tools. **Mirror sessions** (disabled in this build) can sync text files to the brain so the agent can use its native read/edit/search tools while running builds, tests, git, and Paseo commands on the hand and writing changes back.
 
 The two sides set up a protected Noise channel through the plugin's own relay endpoint. The default is `relay.paseo.sh:443`; a self-hosted relay must speak the same v2 protocol and have a valid TLS certificate. You don't need to enable the Paseo daemon relay or exchange daemon pairing links. A pairing code is valid for five minutes and works only once; hand it to the intended device through a private channel. You can enable [EasyTier direct connections](docs/direct.md) on both sides, which requires a self-hosted rendezvous node ([one-click deploy script](deploy/rendezvous.sh); [setup notes](docs/direct.md#自建会合节点) in Chinese); pairing still goes through the configured relay.
 
@@ -102,29 +102,32 @@ node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
 
 The full level lets the brain use the hand tools to access any file, shell (`hand_bash`), and whitelisted `hand_paseo` subcommands that the daemon's user can access. Enable it only for brains you trust. To go back to the restricted level, set `policy` to `restricted`.
 
-The hand and brain must negotiate support for each new tool. The tool set is fixed at session creation; upgrading does not add new tools to existing sessions.
+The protocol and session mode determine the tools. The set is fixed at session creation; upgrading does not add new tools to existing sessions.
 
 - **`hand_view`**: inspects images on the hand (available at both permission levels, with per-path authorization). The brain and its model provider receive either a processed preview or the original image; originals may retain metadata.
 - **`hand_paseo`**: invokes the hand’s local `paseo` without a shell and blocks cross-daemon flags such as `--host` and `--home`. Restricted allows only `provider ls` and `provider models`, rejecting `run`, `send`, `ls`, `wait`, `logs`, `inspect`, `--mode`, and `--env`. Full allows all eight listed subcommands. Neither level exposes `stop` through `hand_paseo`.
 
+The hand and brain must use the same Remote Hand protocol version. This build uses v2 and refuses v1 connections, including regular remote sessions. Finish active turns and confirm writeback before upgrading both plugins.
+
 ### Mirror sessions (optional)
 
-Mirror sessions require **mirror-capable versions of Remote hand on both the hand and the brain**, and work only in git worktrees (non-git directories fail clearly instead of falling back to remote mode). **Allow mirror** is independent of the permission level—a Restricted brain can also enable mirror sessions, just without `hand_bash`. Enable it from the brain's page under **Remote machines**, or via RPC (changing `allowMirror` reloads the plugin):
+The mirror release switch is off in this build. When enabled in a build, mirror sessions work in Git worktrees. **Allow mirror** is independent of the permission level; Restricted access still cannot run `hand_bash`. Use the brain’s settings under **Remote machines** or set it by RPC (changing `allowMirror` reloads the plugin):
 
 ```sh
 node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"mirrorDefaultStart":"current"}'
 ```
 
 - **Default start**: currently supports **Current workspace** (including uncommitted changes). **New worktree** (starting from a commit without uncommitted or untracked files or dependencies) is currently unavailable pending Paseo verification; explicit Paseo worktree arguments still take precedence.
-- **Sync and tools**: files are selected strictly by gitignore rules (including `.git/info/exclude` and global excludes), syncing text files to the brain so the agent can use its native read/edit/search tools. Binary files stay on the hand, and executable configs under `.claude/` and `.codex/` are excluded. Mirror sessions drop `hand_write` and `hand_edit` while keeping read-only tools, `hand_bash`, and any negotiated new tools. `hand_bash` pushes changes to the hand before running and pulls from the hand afterward. `hand_paseo` pushes before `run` or `send`, pulls afterward if those commands wait for completion, and pulls after `wait`; queries do not sync. Writebacks never touch the git staging area.
-- **Writeback status**: when the hand’s Paseo host supports `addAgentPanel` (a plugin upgrade alone may not suffice), open **Mirror writebacks** to inspect each turn’s model state and writeback status separately, including "Model finished; waiting to write back to hand", conflicts, and failures.
+- **Sync and tools**: default selection follows Git ignore rules (including `.git/info/exclude` and global excludes), syncing text files to the brain so the agent can use its native read/edit/search tools. Binary files stay on the hand, and executable configs under `.claude/` and `.codex/` are excluded. Mirror sessions drop `hand_write` and `hand_edit` while keeping read-only tools, `hand_bash`, `hand_paseo`, `hand_view`, and `hand_sync`. `hand_bash` pushes changes to the hand before running and pulls from the hand afterward. `hand_paseo` pushes before `run` or `send`, pulls afterward if those commands wait for completion, and pulls after `wait`; queries do not sync. Writebacks never touch the git staging area.
+- **Manual sync**: use `hand_sync` to pull, push, or check status. Supply project-relative paths to pull ignored text files and keep them in this mirror’s selection. Pull manually after a `hand_paseo --no-wait` agent finishes; `hand_paseo wait` already pulls. Existing sessions keep their original tool set.
+- **Writeback status**: the session’s **Mirror writebacks** panel distinguishes model state from writeback state. Expand a turn to see its written paths and total count.
 - **Security and limitations**:
   - Mirroring stores source files on the brain's disk; it is not a sandbox.
-  - Because selection follows gitignore rules only, `.env` and secret files that are not ignored or are already tracked will be synced to the brain.
+  - Because default selection follows Git ignore rules, `.env` and secret files that are not ignored or are already tracked will be synced to the brain.
   - Revoking a project or turning off **Allow mirror** stops future syncs and asks the brain to clean up, but cannot guarantee deletion of files already copied.
   - Keeping brain native Bash to read-only commands is only a usage convention; the plugin cannot enforce it.
-  - Current behavior, pending user confirmation: mirror turns reject follow-up messages while running. Wait for the turn to finish and write back before sending the next message.
-  - Operate mirror sessions from the hand. Default-list visibility and direct access by ID on the brain still need verification; hiding a session is not access control.
+  - You can send follow-up messages while a mirror turn is running. A message waits if writeback is already underway.
+  - Operate mirror sessions from the hand. Mirror sessions are hidden from the brain’s default list, but remain accessible by ID.
 
 ## Windows hand
 
@@ -142,7 +145,7 @@ node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"m
 ## Known issues
 
 - The brain's native tools remain available. The plugin describes the project location and the `hand_*` tools through the system prompt or the first user message, but the model may still call the brain's native tools. Keeping brain native Bash to read-only commands is only a usage convention and cannot be enforced by the plugin. The tool prefix shown in the timeline depends on the selected provider. The restricted level only constrains the hand's tools.
-- Mirror sessions need a git worktree and support on both machines. See [Mirror sessions](#mirror-sessions-optional) for the follow-up message restriction and the brain-side access caveat.
+- Mirror sessions need a git worktree and support on both machines. See [Mirror sessions](#mirror-sessions-optional) for sync and brain-side access details.
 - Catalogs and tool output go through the relay; regular requests and stream-open parameters have a 128 KiB frame limit. If the connection drops while a write or command is running, its result may be unknown; check the project and timeline before retrying.
 - Thinking levels can only be chosen when creating a session and can't be changed once it starts. The levels come from that model's settings on the brain; if the brain runs an older plugin version, its models show no levels and use the brain's default.
 - **Max running sessions per device** counts sessions that are starting or working on a turn; a Linux brain allows at most 2. At the limit, the device can't prompt a new or idle session; in remote mode, this concurrency limit does not block follow-up prompts to an already running session. Claude has passed cross-machine acceptance testing; Codex, Antigravity, Grok, Kimi, and Pi have passed cross-machine hand file-read checks.
