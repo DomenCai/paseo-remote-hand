@@ -349,6 +349,11 @@ export const messages = defineTranslations({
         loadMore: "Load more",
         loadingMore: "Loading more…",
       },
+      connectionPill: {
+        title: "Brain connection",
+        reconnecting: "Reconnecting to Brain ({{name}})",
+        disconnected: "Disconnected from Brain ({{name}})",
+      },
     },
     "zh-CN": {
       screens: {
@@ -668,6 +673,11 @@ export const messages = defineTranslations({
         unknownStateCallout: "本轮状态未知，请勿视为已完成。",
         loadMore: "加载更多",
         loadingMore: "正在加载…",
+      },
+      connectionPill: {
+        title: "Brain 连接状态",
+        reconnecting: "正在重新连接 Brain（{{name}}）",
+        disconnected: "Brain 已断开（{{name}}）",
       },
     },
   },

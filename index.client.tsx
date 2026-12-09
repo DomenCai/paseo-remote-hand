@@ -4,6 +4,7 @@ import { ConnectedDevicesScreen } from "./client/connected-devices-screen";
 import { messages } from "./client/messages";
 import { MirrorWritebacksPanel } from "./client/mirror-writebacks-panel";
 import { RemoteMachinesScreen } from "./client/remote-machines-screen";
+import { registerSessionConnectionPill } from "./client/session-connection-pill";
 
 export default function contribute(client: PluginClientContext) {
   const removeRemoteMachines = client.addSettingsScreen({
@@ -27,10 +28,12 @@ export default function contribute(client: PluginClientContext) {
         Component: MirrorWritebacksPanel,
       })
     : undefined;
+  const removeConnectionPill = registerSessionConnectionPill(client);
 
   return () => {
     removeRemoteMachines();
     removeConnectedDevices();
     removeMirrorWritebacks?.();
+    removeConnectionPill();
   };
 }
