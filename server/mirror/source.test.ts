@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { observedSide, reconcile } from "./reconcile.ts";
 import { applyToHand, caseConflicts, checkIgnored, classifyFile, confirmHandAbsent, gitState, isGitWorktree, selectFiles } from "./source.ts";
 
 const signal = new AbortController().signal;
@@ -43,10 +44,12 @@ test("git 选材包含跟踪与未忽略文件，保护执行配置；monorepo �
   await put("pkg/one.txt", "package");
   await put("AGENTS.md", "Hello");
   await put(".claude/skills/demo/SKILL.md", "context");
-  for (const name of [".claude/settings.json", ".claude/settings.local.json", ".mcp.json", ".codex/config.toml"]) await put(name, "{}");
+  for (const name of [".claude/settings.json", ".claude/settings.local.json", ".mcp.json", ".codex/config.toml", ".codex/hooks.json"]) await put(name, "{}");
+  git(root, "add", ".codex/hooks.json");
   const selection = await selectFiles(root, { signal, maxTotalBytes: 4096 });
   assert.deepEqual(selection.entries.map(({ path }) => path), [".claude/skills/demo/SKILL.md", ".env", ".gitignore", "AGENTS.md", "pkg/one.txt", "tracked.txt"]);
-  assert.equal(selection.summary.skipped.exec_config, 4);
+  assert.equal(selection.summary.skipped.exec_config, 5);
+  assert.deepEqual(selection.skipped.find(({ path }) => path === ".codex/hooks.json"), { path: ".codex/hooks.json", reason: "exec_config" });
   assert.deepEqual(await checkIgnored(root, ["tracked.txt", "global.txt", "ignored.txt", "local.txt", "new.txt"], signal), new Set(["global.txt", "ignored.txt", "local.txt"]));
   const sub = await selectFiles(path.join(root, "pkg"), { signal, maxTotalBytes: 4096 });
   assert.equal(sub.root, path.join(root, "pkg"));
@@ -113,6 +116,24 @@ test("前缀大小写冲突不依赖文件系统是否允许同时创建这两�
   assert.deepEqual(caseConflicts(["One/A", "one/B", "Same/c", "Same/d"]), new Set(["One", "one"]));
 });
 
+test("已跟踪文件变成可读目录后，同步新子文件，但目录本身不算 absent", async (t) => {
+  const { root, put } = await fixture(t);
+  await put("node", "tracked");
+  git(root, "add", "node");
+  await rm(path.join(root, "node"));
+  await put("node/child", "wanted");
+  const scan = await selectFiles(root, { signal, maxTotalBytes: 4096 });
+  const keys = ["node", "node/child", "node/missing"];
+  const handAbsent = await confirmHandAbsent(scan, keys, signal);
+  assert.deepEqual(handAbsent, new Set(["node/missing"]));
+  const hand = observedSide(scan, keys, (key) => handAbsent.has(key));
+  const brain = observedSide({ entries: [], skipped: [] }, keys, () => true);
+  assert.equal(observedSide(scan, keys, () => true).has("node"), false);
+  const { path: relative, ...next } = scan.entries[0];
+  assert.equal(relative, "node/child");
+  assert.deepEqual(reconcile(new Map(), brain, hand), [{ kind: "pull", path: relative, base: { type: "absent" }, next }]);
+});
+
 test("稀疏工作树隐藏的跟踪文件不算删除", async (t) => {
   const { root, put } = await fixture(t);
   await put("hidden", "tracked");
@@ -156,4 +177,39 @@ test("写回用现状 CAS，拒绝二进制、忽略文件和 chmod 漂移，不
   assert.deepEqual(await readFile(index), beforeIndex);
   assert.equal(git(root, "diff", "--cached"), cached);
   assert.ok(!(await readdir(path.dirname(index))).includes("index.lock"));
+});
+
+test("hand 提交新文件时若目标刚被创建，返回 conflict 且保留原内容", async (t) => {
+  const { root, temp } = await fixture(t);
+  const file = path.join(root, "new"), staged = path.join(temp, "download");
+  await writeFile(staged, "from brain");
+  const next = await classifyFile(staged, signal);
+  assert.equal(next.type, "text");
+  const link = fs.link;
+  t.mock.method(fs, "link", async (from: string, to: string) => {
+    assert.equal(to, file);
+    await writeFile(file, "created locally", { flag: "wx" });
+    return link(from, to);
+  });
+  const result = await applyToHand(root, [{ path: "new", expect: { type: "absent" }, next, staged }], signal);
+  assert.deepEqual(result, [{ path: "new", status: "conflict" }]);
+  assert.equal(await readFile(file, "utf8"), "created locally");
+  assert.deepEqual(await readdir(root), [".git", "new"]);
+});
+
+test("hand 只改内容时保留 0700；改变可执行状态时按本机权限启停", { skip: process.platform === "win32" }, async (t) => {
+  const { root, temp } = await fixture(t);
+  const file = path.join(root, "private"), staged = path.join(temp, "download");
+  await writeFile(file, "before");
+  await chmod(file, 0o700);
+  await writeFile(staged, "after");
+  for (const [executable, mode] of [[true, 0o700], [false, 0o600], [true, 0o700]] as const) {
+    await chmod(staged, mode);
+    const expect = await classifyFile(file, signal), next = await classifyFile(staged, signal);
+    assert.equal(next.type, "text");
+    assert.equal(next.executable, executable);
+    assert.deepEqual(await applyToHand(root, [{ path: "private", expect, next, staged }], signal), [{ path: "private", status: "applied" }]);
+    assert.equal((await stat(file)).mode & 0o777, mode);
+    assert.equal(await readFile(file, "utf8"), "after");
+  }
 });

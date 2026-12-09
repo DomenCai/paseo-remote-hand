@@ -1,4 +1,4 @@
-import { isMirrorPath, sameEntryState, type EntryState, type MirrorScan, type NotWrittenBackReason } from "../../shared/mirror.ts";
+import { isMirrorPath, sameEntryState, type EntryState, type MirrorScan, type MirrorSkip, type NotWrittenBackReason } from "../../shared/mirror.ts";
 import { MIRROR_CONFLICT_DIR } from "./layout.ts";
 
 const absent = { type: "absent" } as const;
@@ -24,12 +24,19 @@ const fold = (path: string) => path.normalize("NFC").toLowerCase();
 
 export type SideState = ReadonlyMap<string, EntryState>;
 
+// 用现有的 skipped.detail 记录被目录占用的文件路径，不改变 wire schema。
+export const observedDirectoryDetail = "readable_directory";
+export function isObservedDirectory(skip: MirrorSkip): boolean {
+  return skip.reason === "special" && skip.detail === observedDirectoryDetail;
+}
+
 /** L3：仅对指定候选路径，依据完整扫描、镜像范围及跳过前缀填入可确认的状态。
  * 可确认的 absent 必须来自可读范围的完整枚举或安全的逐路径核对，不能由过滤后的 entries 缺项单独推出。
  * confirmAbsent 由调用方负责补充范围/不存在证据，跳过或无法确认时留空。 */
 export function observedSide(scan: MirrorScan, paths: Iterable<string>, confirmAbsent: (path: string) => boolean): SideState {
   const entries = new Map(scan.entries.map(({ path, ...state }) => [path, state]));
   const skipped = new Set(scan.skipped.filter(({ reason }) => reason !== "binary").map(({ path }) => path));
+  const blockedPrefixes = new Set(scan.skipped.filter((skip) => skip.reason !== "binary" && !isObservedDirectory(skip)).map(({ path }) => path));
   const cases = new Set(scan.skipped.filter(({ reason }) => reason === "case_conflict").map(({ path }) => fold(path)));
   const directories = new Set<string>();
   const spellings = new Map<string, string>();
@@ -48,7 +55,7 @@ export function observedSide(scan: MirrorScan, paths: Iterable<string>, confirmA
     let blocked = skipped.has(path) || cases.has(fold(path)) || alias(path);
     for (let i = path.indexOf("/"); !blocked && i >= 0; i = path.indexOf("/", i + 1)) {
       const parent = path.slice(0, i);
-      blocked = skipped.has(parent) || cases.has(fold(parent)) || entries.has(parent) || alias(parent);
+      blocked = blockedPrefixes.has(parent) || cases.has(fold(parent)) || entries.has(parent) || alias(parent);
     }
     if (blocked) continue;
     const entry = entries.get(path);

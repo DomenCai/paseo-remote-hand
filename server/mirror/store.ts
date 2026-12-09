@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readdir, readlink, realpath, rename, rm, symlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -11,8 +11,9 @@ import {
 import { readMirrorJson, writeMirrorJson } from "./baseline.ts";
 import { mirrorError, mirrorErrorOf } from "./errors.ts";
 import type { MirrorLayout } from "./layout.ts";
+import { observedDirectoryDetail } from "./reconcile.ts";
 import {
-  caseKey, checkCase, classifyFile, inspectLeaf, isConflictPath, isExecConfig, mirrorLeaf, missingFile,
+  caseKey, checkCase, classifyFile, inspectLeaf, isConflictPath, isExecConfig, mirrorLeaf, missingFile, publishNewMirrorFile,
   readableDirectory, readLeafBytes, safeLink, statIfPresent, statKey, usablePath,
 } from "./source.ts";
 
@@ -153,6 +154,7 @@ export const mirrorSkippedPath = (layout: MirrorLayout, file: string) => skipped
 
 const batchRecordSchema = z.strictObject({
   batch: MirrorBatchSchema, results: BatchResultSchema.shape.results.element.array().max(MIRROR_LIMITS.applyOps), intent: z.boolean(),
+  createStamp: z.string().optional(),
 }).refine(({ batch, results, intent }) => results.length <= batch.ops.length && (!intent || results.length < batch.ops.length));
 type BatchRecord = z.infer<typeof batchRecordSchema>;
 type Status = BatchResult["results"][number];
@@ -210,12 +212,14 @@ export function openMirrorStore(layout: MirrorLayout): MirrorStore {
             signal.throwIfAborted();
             const i = record.results.length;
             const temp = path.join(stageDir, `${batch.batchId}.${i}`);
-            const status = await applyOne(root, batch.ops[i], cache, temp, record.intent, signal, async () => {
-              await writeMirrorJson(file, { ...record, intent: true });
+            const status = await applyOne(root, batch.ops[i], cache, temp, record, signal, async (createStamp) => {
+              await writeMirrorJson(file, { ...record, intent: true, createStamp });
               record.intent = true;
+              record.createStamp = createStamp;
             });
             record.results.push(status);
             record.intent = false;
+            delete record.createStamp;
             // 不受取消影响：先持久化本项的结果，之后才丢弃意图的文件证据。
             await writeMirrorJson(file, record);
             await rm(temp, { force: true });
@@ -287,10 +291,44 @@ export async function openRegisteredMirror(
   });
 }
 
+const bigStat = (file: string) => lstat(file, { bigint: true }).catch((error: unknown) => {
+  if (!missingFile(error)) throw error;
+  return undefined;
+});
+const createStampOf = (stat: BigIntStats) => `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.nlink}`;
+
+async function resumeCreate(file: string, stage: string, createStamp: string | undefined, current: ApplyOp["expect"], next: ApplyOp["next"]): Promise<Status | undefined> {
+  const temp = await bigStat(stage);
+  if (!temp || !createStamp) return "conflict";
+  const target = await bigStat(file);
+  // 新建用 link 发布，回执前保留两条路径。必须是同一 inode，不能把其他进程写的相同内容当成我们的提交。
+  if (target && temp.nlink > 1n && temp.ino !== 0n && temp.dev === target.dev && temp.ino === target.ino) {
+    return sameEntryState(current, next) ? "applied" : "conflict";
+  }
+  // 目标再次消失也不能直接重试：link/unlink 会改变暂存 inode 的 ctime。
+  if (target || current.type !== "absent" || createStampOf(temp) !== createStamp) return "conflict";
+  return undefined;
+}
+
+async function resumeIntent(op: ApplyOp, file: string, stage: string, stamp: string | undefined, current: ApplyOp["expect"]) {
+  if (op.expect.type === "absent" && op.next.type !== "absent") {
+    // symlink 能独占新路径，但不能跨平台用 hard link 发布暂存链接。中断后无 inode 证据，交给重新对账。
+    if (op.next.type === "symlink") return "conflict";
+    return resumeCreate(file, stage, stamp, current, op.next);
+  }
+  // 替换/删除仍以改名为提交点；暂存文件移出/移入可判断是否已提交。
+  const stageExists = !!await statIfPresent(stage);
+  if ((op.next.type === "absent") === stageExists) return sameEntryState(current, op.next) ? "applied" : "conflict";
+  return undefined;
+}
+
 async function applyOne(
-  root: string, op: ApplyOp, cache: BlobCache, stage: string, recovering: boolean, signal: AbortSignal, persistIntent: () => Promise<void>,
+  root: string, op: ApplyOp, cache: BlobCache, stage: string, record: Pick<BatchRecord, "intent" | "createStamp">,
+  signal: AbortSignal, persistIntent: (createStamp?: string) => Promise<void>,
 ): Promise<Status> {
+  const recovering = record.intent;
   const deleting = op.next.type === "absent";
+  const creating = !deleting && op.expect.type === "absent";
   const observe = async () => {
     const file = await mirrorLeaf(root, op.path);
     const parent = path.dirname(file);
@@ -302,10 +340,8 @@ async function applyOne(
     const current = await observe();
     if (typeof current === "string" || current.type === "binary") return "conflict";
     if (recovering) {
-      // 改名是提交点。保留/移动的临时文件能区分「尚未应用」与「已应用后又被修改」。
-      const stageExists = !!await statIfPresent(stage);
-      const committed = deleting === stageExists;
-      if (committed) return sameEntryState(current, op.next) ? "applied" : "conflict";
+      const status = await resumeIntent(op, file, stage, record.createStamp, current);
+      if (status !== undefined) return status;
     }
     if (!sameEntryState(current, op.expect)) return "conflict";
     if (sameEntryState(current, op.next)) return "applied";
@@ -317,27 +353,31 @@ async function applyOne(
         else if (!sameEntryState(await classifyFile(stage, signal), op.next)) return "rejected";
         const stat = await lstat(stage);
         if (!stat.isFile() || stat.size !== op.next.size || ((stat.mode & 0o111) !== 0) !== op.next.executable) return "rejected";
-      } else if (op.next.type === "symlink") {
+      } else if (op.next.type === "symlink" && !creating) {
         if (!await safeLink(root, file, op.next.target)) return "rejected";
         if (!recovering) await symlink(op.next.target, stage);
         else if (await readlink(stage) !== op.next.target) return "rejected";
       }
     }
     signal.throwIfAborted();
-    if (!recovering) await persistIntent();
+    if (!recovering) await persistIntent(creating && op.next.type === "text" ? createStampOf(await lstat(stage, { bigint: true })) : undefined);
     // 等待写意图后，仍需复核现场；这里没有使用清单缓存。
     if (op.next.type === "symlink" && !await safeLink(root, file, op.next.target)) return "rejected";
     const checked = await observe();
     if (typeof checked === "string" || checked.type === "binary" || !sameEntryState(checked, op.expect)) return "conflict";
     signal.throwIfAborted();
-    await rename(deleting ? file : stage, deleting ? stage : file);
+    if (!creating) await rename(deleting ? file : stage, deleting ? stage : file);
+    else if (op.next.type === "symlink") await symlink(op.next.target, file);
+    else await publishNewMirrorFile(stage, file);
     return "applied";
   } catch (error) {
     signal.throwIfAborted();
     const business = mirrorErrorOf(error)?.code;
     if (business === "not_found") return "missing_blob";
-    if (business === "conflict" || missingFile(error)) return "conflict";
-    if (business === "invalid" || ["EXDEV", "ELOOP", "ENOTDIR", "EISDIR", "EACCES", "EPERM", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "")) return "rejected";
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (business === "conflict" || code === "ENOENT" || (creating && code === "EEXIST")) return "conflict";
+    if (business === "invalid" || ["EXDEV", "ELOOP", "ENOTDIR", "EISDIR", "EACCES", "EPERM", "ENAMETOOLONG",
+      "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(code)) return "rejected";
     throw error;
   }
 }
@@ -357,7 +397,9 @@ async function scanMirror(
     try {
       if (!readableDirectory(await lstat(dir)) || await realpath(dir) !== dir) throw mirrorError("invalid", "Cannot enumerate mirror directory.");
       names = await readdir(dir, { encoding: "buffer" });
-      if (prefix && !names.length) skip(prefix, "special"); // 目录占用该路径，并不是文件不存在。
+      if (prefix && !names.length) {
+        skipped.push({ path: prefix.slice(0, -1), reason: "special", detail: observedDirectoryDetail });
+      }
     } catch (error) {
       if (!prefix) throw error;
       skip(prefix, "unreadable");

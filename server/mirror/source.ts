@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
+import fs, { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
 import path from "node:path";
 import { isMirrorPath, sameEntryState, type ApplyOp, type ApplyResult, type EntryState, type ManifestEntry, type MirrorScan, type MirrorSkip, type MirrorSkipReason, type MirrorSummary } from "../../shared/mirror.ts";
 import { mirrorError, mirrorErrorOf } from "./errors.ts";
 import { MIRROR_CONFLICT_DIR } from "./layout.ts";
+import { isObservedDirectory, observedDirectoryDetail } from "./reconcile.ts";
 
 // hand 仅从工作树读写；git 命令不用 shell，也禁止可选的 index 刷新。
 export interface Selection extends MirrorScan {
@@ -59,9 +60,9 @@ export function isConflictPath(relative: string): boolean {
 }
 
 // 只排除 Claude/Codex 项目级可执行配置及其后代；skills、CLAUDE.md、AGENTS.md 等照常复制。
-// settings*.json 含 hooks/插件/MCP 许可，.mcp.json 注册 MCP；Codex config/config.local.toml 可定义 MCP 等执行设置。
+// Claude settings*.json、Codex hooks.json 可启用 hooks；.mcp.json 和 Codex config*.toml 可配置 MCP。
 export function isExecConfig(relative: string): boolean {
-  return /^(?:\.mcp\.json|\.claude\/settings[^/]*\.json|\.codex\/config(?:\.local)?\.toml)(?:\/|$)/i.test(relative);
+  return /^(?:\.mcp\.json|\.claude\/settings[^/]*\.json|\.codex\/(?:config(?:\.local)?\.toml|hooks\.json))(?:\/|$)/i.test(relative);
 }
 
 export function usablePath(relative: string): boolean {
@@ -281,7 +282,15 @@ export async function selectFiles(root: string, options: { maxTotalBytes: number
       }
       if (coveringPrefix(relative, blocked)) continue;
       const file = await mirrorLeaf(root, relative);
-      const state = await inspectLeaf(root, file, await statIfPresent(file), signal);
+      const info = await statIfPresent(file);
+      if (info?.isDirectory()) {
+        // 已跟踪文件可能被替换成目录。路径仍被占用，但可读目录不遮住明确选中的子项。
+        if (!readableDirectory(info) || await realpath(file) !== file) throw mirrorError("invalid", "Unreadable directory.");
+        await readdir(file);
+        skips.set(relative, { path: relative, reason: "special", detail: observedDirectoryDetail });
+        continue;
+      }
+      const state = await inspectLeaf(root, file, info, signal);
       if (typeof state === "string") skip(relative, state);
       else if (state.type === "absent" && sparse.has(relative)) skip(relative, "unreadable");
       else if (state.type !== "absent") {
@@ -349,11 +358,13 @@ export async function confirmHandAbsent(selection: Selection, paths: Iterable<st
   const { root } = selection;
   const candidates: string[] = [], { links, sparse } = await gitIndexScope(root, signal);
   const seen = new Set(selection.entries.map(({ path }) => path));
-  const skipped = new Set(selection.skipped.map(({ path }) => path));
+  const directories = new Set(selection.skipped.filter(isObservedDirectory).map(({ path }) => path));
+  const skipped = new Set(selection.skipped.filter((skip) => !isObservedDirectory(skip)).map(({ path }) => path));
   const dirs = new Map<string, Set<string>>();
   for (const relative of paths) {
     signal.throwIfAborted();
-    if (seen.has(relative) || sparse.has(relative) || coveringPrefix(relative, links) || coveringPrefix(relative, skipped)) continue;
+    if (seen.has(relative) || directories.has(relative) || sparse.has(relative) ||
+        coveringPrefix(relative, links) || coveringPrefix(relative, skipped)) continue;
     if (!usablePath(relative) || isExecConfig(relative) || isConflictPath(relative)) continue;
     try {
       let dir = root;
@@ -387,8 +398,24 @@ export async function gitState(root: string, signal: AbortSignal): Promise<Mirro
 
 export type HandApplyOp = ApplyOp & { staged?: string };
 
+/** 仅链接独立暂存文件，原子发布新路径；不覆盖并发创建的文件。 */
+export async function publishNewMirrorFile(staged: string, file: string): Promise<void> {
+  try { await fs.link(staged, file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw mirrorError("conflict", "File appeared during mirror apply.");
+    throw error;
+  }
+}
+
+function writebackMode(mode: number, executable: boolean): number {
+  const currentExec = mode & 0o111;
+  // 已有执行位原样保留；首次开启给 owner，并只给本机 umask 允许且原本可读的组/其他用户。
+  const allowedExec = 0o100 | (((mode & 0o044) >> 2) & ~process.umask());
+  return (mode & 0o666) | (executable ? currentExec || allowedExec : 0);
+}
+
 /** 写回只改工作树；每项最后一次复核重新读取哈希和可执行位，不用扫描缓存。
- * Node 的跨平台文件 API 无法锁住其它本机进程在复核与改名之间的写入。 */
+ * 新建不覆盖；替换现有文件时，Node 的跨平台文件 API 无法锁住其它进程在复核与改名之间的写入。 */
 export async function applyToHand(root: string, ops: readonly HandApplyOp[], signal: AbortSignal): Promise<ApplyResult[]> {
   const results: ApplyResult[] = [], { links, sparse } = await gitIndexScope(root, signal);
   for (const op of ops) {
@@ -396,12 +423,14 @@ export async function applyToHand(root: string, ops: readonly HandApplyOp[], sig
     const apply = async (): Promise<Omit<ApplyResult, "path">> => {
       if (op.next.type === "symlink" || op.expect.type === "symlink" || coveringPrefix(op.path, links)) return { status: "rejected" };
       const file = await mirrorLeaf(root, op.path);
-      const compare = async () => {
+      const compare = async (expectedMode?: number) => {
         await mirrorLeaf(root, op.path);
         const parent = path.dirname(file);
         if (await statIfPresent(parent)) await checkCase(parent, path.basename(file));
-        const state = await inspectLeaf(root, file, await statIfPresent(file), signal);
-        return typeof state === "string" || state.type === "binary" || !sameEntryState(state, op.expect)
+        const info = await statIfPresent(file);
+        const state = await inspectLeaf(root, file, info, signal);
+        return (expectedMode !== undefined && info?.mode !== expectedMode) ||
+          typeof state === "string" || state.type === "binary" || !sameEntryState(state, op.expect)
           ? { status: "conflict" as const, current: typeof state === "string" ? undefined : state } : undefined;
       };
       const conflict = await compare();
@@ -422,13 +451,14 @@ export async function applyToHand(root: string, ops: readonly HandApplyOp[], sig
       try {
         await copyFile(op.staged, temp, constants.COPYFILE_EXCL);
         const mode = (await statIfPresent(file))?.mode ?? (0o666 & ~process.umask());
-        await chmod(temp, (mode & 0o666) | (op.next.executable ? 0o111 : 0));
+        await chmod(temp, writebackMode(mode, op.next.executable));
         const staged = await classifyFile(temp, signal);
         if (!sameEntryState(staged, op.next) || staged.type !== "text" || staged.size !== op.next.size) return { status: "rejected" };
-        const latest = await compare();
+        const latest = await compare(op.expect.type === "absent" ? undefined : mode);
         if (latest) return latest;
         signal.throwIfAborted();
-        await rename(temp, file);
+        if (op.expect.type === "absent") await publishNewMirrorFile(temp, file);
+        else await rename(temp, file);
         return { status: "applied" };
       } finally { await rm(tempDir, { recursive: true, force: true }); }
     };
