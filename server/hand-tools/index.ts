@@ -61,11 +61,11 @@ export async function executeHandTool(name: string, input: unknown, options: Han
       }
       case "hand_paseo": {
         const args = handTools[name].input.parse(input);
-        // 受限档也提供：cwd 必须在已授权的项目内，子 agent 的 mode 由 runPaseo 按 restricted 限制。
+        // 受限档也提供：cwd 要授权，CLI 入口反而不能落在任何授权项目内。
         const cwd = await paths.authorize(args.cwd ?? defaultPath());
         if (!(await stat(cwd)).isDirectory()) throw new Error(`Expected a working directory: ${cwd}`);
         return await runPaseo(args, cwd, {
-          env: options.env, restricted: options.roots !== null, paths, signal, onOutput: options.onOutput,
+          env: options.env, roots: options.roots, paths, signal, onOutput: options.onOutput,
         });
       }
       case "hand_view":

@@ -5,7 +5,13 @@ import path from "node:path";
 import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { remoteToolEvents } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
+import { executeHandTool } from "../hand-tools/index.ts";
+import { Peer } from "../protocol.ts";
+import { toRemoteJson } from "../remote-agent-stream.ts";
+import { STREAM_WINDOW_BYTES } from "../streams.ts";
+import { toolResultEvents } from "../tool-result.ts";
 import { createHandProvider } from "./index.ts";
 import { eventually, fakePaseo, loopback } from "./test-harness.ts";
 
@@ -60,4 +66,36 @@ test("negotiated hand_paseo is listed and executes on the hand via MCP", { skip:
   assert.deepEqual(result.content, [{
     type: "text", text: `${JSON.stringify({ args, cwd, parent: "hand-session" })}\n\nExit code: 0`,
   }]);
+});
+
+test("escaped hand_paseo output fits a real protocol stream result", { skip: process.platform === "win32" }, async (t) => {
+  const cwd = await realpath(await mkdtemp(path.join(tmpdir(), "hand-paseo-wire-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(path.join(cwd, "paseo"), '#!/usr/bin/env node\nprocess.stdout.write(Buffer.alloc(65537));\nprocess.exitCode = 7;\n', { mode: 0o755 });
+  const hand: Peer = new Peer(async (text) => { queueMicrotask(() => brain.receive(text)); }, () => {});
+  const brain: Peer = new Peer(async (text) => { queueMicrotask(() => hand.receive(text)); }, () => {});
+  t.after(() => { hand.close(); brain.close(); });
+  hand.start();
+  brain.start();
+  await Promise.all([hand.ready, brain.ready]);
+  hand.activate("hand");
+  brain.activate("brain");
+  hand.port!.handle("tool.call", async function* (_params, signal) {
+    const result = await executeHandTool("hand_paseo", { args: ["logs", "id"] }, {
+      cwd, roots: null, allowShell: true, signal, env: { PATH: [cwd, path.dirname(process.execPath)].join(path.delimiter) },
+    });
+    for (const event of toolResultEvents(result)) yield toRemoteJson(event);
+  });
+
+  const results = [];
+  for await (const event of brain.port!.open("tool.call", {})) results.push(remoteToolEvents.parse(event));
+  assert.equal(results.length, 1);
+  const result = results[0];
+  assert.ok(result.type === "result");
+  assert.equal(result.isError, true);
+  assert.equal(result.text, `${"\0".repeat(65536)}\n[Output truncated at 65536 bytes.]\nExit code: 7`);
+  assert.deepEqual(result.structured, {
+    output: "", outputInText: true, subcommand: "logs", exitCode: 7, signal: null, truncated: true, cancelled: false, timedOut: false,
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= STREAM_WINDOW_BYTES);
 });

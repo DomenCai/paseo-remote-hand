@@ -1,8 +1,10 @@
-import { homedir } from "node:os";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
-import type { HandToolInput, HandToolResult } from "../../shared/hand-tools.ts";
+import type { HandToolInput, HandToolOutputs, HandToolResult } from "../../shared/hand-tools.ts";
+import { resolvePaseoHome } from "../daemon-location.mjs";
+import { STREAM_WINDOW_BYTES } from "../streams.ts";
 import { findPathExecutable } from "./executables.ts";
-import { hasCode, type HandPaths } from "./paths.ts";
+import { hasCode, withinCanonicalRoot, type HandPaths } from "./paths.ts";
 import { runCommands } from "./shell.ts";
 
 export interface PaseoCommand {
@@ -31,8 +33,10 @@ const commandOptions = new Map<string, { flags?: string[]; values?: string[] }>(
   ["logs", { flags: ["-f", "--follow"], values: ["--tail", "--filter", "--since"] }],
   ["inspect", {}],
   ["ls", { flags: ["-a", "--all", "-g", "--global", "--background"], values: ["--label", "--thinking"] }],
-  ["provider ls", {}],
-  ["provider models", { flags: ["--thinking"] }],
+]);
+const providerOptions = new Map<string, { flags?: string[] }>([
+  ["ls", {}],
+  ["models", { flags: ["--thinking"] }],
 ]);
 
 const daemonSelectors = new Set(["--host", "--home"]);
@@ -67,9 +71,11 @@ function parsePaseoArgs(args: readonly string[]) {
 
   // 允许在子命令前传全局输出选项，但不允许用 -- 改变子命令的解析边界。
   while (args[i]?.startsWith("-")) readOption();
-  let subcommand = args[i++] ?? "";
-  if (subcommand === "provider") subcommand += ` ${args[i++] ?? ""}`;
-  const options = commandOptions.get(subcommand);
+  const root = args[i++] ?? "";
+  // 分别匹配原始 argv；CLI 不会把单个字符串拆成两级命令，未知命令可能被当成路径。
+  const action = root === "provider" ? args[i++] ?? "" : undefined;
+  const subcommand = action === undefined ? root : `${root} ${action}`;
+  const options = action === undefined ? commandOptions.get(root) : providerOptions.get(action);
   if (!options) throw new Error(`Paseo subcommand ${displayArg(subcommand)} is not allowed.`);
   while (i < args.length) {
     if (args[i] === "--") break;
@@ -92,8 +98,8 @@ export function classifyPaseoArgs(args: readonly string[]): PaseoCommand {
 export interface PaseoRunOptions {
   /** hand 会话环境，含 PATH 与用于父子会话关联的 PASEO_AGENT_ID。 */
   env?: Readonly<Record<string, string>>;
-  /** 受限档只开放 provider/model 查询，不承诺 provider 有审批。 */
-  restricted: boolean;
+  /** null 为完全档；受限档只开放 provider/model 查询，且不能执行授权项目里的程序。 */
+  roots: readonly string[] | null;
   paths: HandPaths;
   signal: AbortSignal;
   onOutput?: (chunk: string) => void;
@@ -104,31 +110,57 @@ function localPaseoEnv(sessionEnv: PaseoRunOptions["env"]): NodeJS.ProcessEnv {
   const env = Object.fromEntries([...Object.entries(process.env), ...Object.entries(sessionEnv ?? {})]
     .map(([key, value]) => [windows ? key.toUpperCase() : key, value]));
   // 选择插件进程自己的 daemon home，不让会话的 PASEO_HOME 或 HOME 改变目标。
-  const home = process.env.PASEO_HOME ?? "~/.paseo";
-  const localHome = home.startsWith("~/") ? path.join(homedir(), home.slice(2)) : path.resolve(home);
-  return { ...env, PASEO_HOST: undefined, PASEO_HOME: home === "~" ? homedir() : localHome };
+  return { ...env, PASEO_HOST: undefined, PASEO_HOME: resolvePaseoHome() };
 }
 
 async function paseoExecutable(args: readonly string[], env: NodeJS.ProcessEnv) {
   const windows = process.platform === "win32";
   const executable = await findPathExecutable(windows ? "paseo.exe" : "paseo", env.PATH);
-  if (executable) return { executable, args };
+  if (executable) return { executable, args, files: [executable] };
   if (windows) {
     // Windows 的 npm 全局安装把 .cmd 放在 prefix；直接让 Node 执行官方入口，不解析 shim。
     const entry = await findPathExecutable(path.join("node_modules", "@getpaseo", "cli", "bin", "paseo"), env.PATH);
     if (entry) {
       if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
-      return { executable: process.execPath, args: [entry, ...args] };
+      return { executable: process.execPath, args: [entry, ...args], files: [process.execPath, entry] };
     }
   }
 }
 
-/** 直接传 argv；外层已经授权工作目录。终止 CLI 不会撤销 daemon 已受理的命令。 */
+async function checkPaseoExecutable(files: readonly string[], roots: readonly string[]) {
+  const canonicalFiles = await Promise.all(files.map((file) => realpath(file))).catch(() => {
+    throw new Error("Could not verify the Paseo CLI against authorized projects.");
+  });
+  const candidates = [...files, ...canonicalFiles];
+  for (const root of roots) {
+    const canonicalRoot = await realpath(root).catch((error: unknown) => {
+      if (!hasCode(error, "ENOENT", "ENOTDIR")) throw new Error("Could not verify the Paseo CLI against authorized projects.");
+    });
+    if (!canonicalRoot) continue;
+    for (const file of candidates) {
+      if (await withinCanonicalRoot(canonicalRoot, file)) {
+        throw new Error("Paseo executable or JavaScript entry point is inside an authorized project. Use a CLI installed outside authorized projects.");
+      }
+    }
+  }
+}
+
+type PaseoResult = HandToolResult<"hand_paseo"> & { structured: HandToolOutputs["hand_paseo"] };
+
+function boundPaseoResult(result: PaseoResult): PaseoResult {
+  const size = Buffer.byteLength(JSON.stringify({ type: "result", ...result }));
+  if (size <= STREAM_WINDOW_BYTES) return result;
+  // 输出在正文和 structured 重复；64 KiB 单份即使全被转义也最多约 384 KiB。
+  // 只移除副本，保留正文、退出状态和原有截断标记。
+  return { ...result, structured: { ...result.structured, output: "", outputInText: true } };
+}
+
+/** 直接传 argv；终止 CLI 不会撤销 daemon 已受理的命令。 */
 export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, options: PaseoRunOptions): Promise<HandToolResult<"hand_paseo">> {
   const { signal } = options;
   signal.throwIfAborted();
   const { command: { subcommand, paths }, flags } = parsePaseoArgs(input.args);
-  if (options.restricted) {
+  if (options.roots !== null) {
     for (const flag of ["--mode", "--env"]) {
       if (flags.has(flag)) throw new Error(`Paseo option ${flag} is not allowed in restricted mode.`);
     }
@@ -150,6 +182,7 @@ export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, 
   const command = await paseoExecutable(input.args, env);
   signal.throwIfAborted();
   if (!command) throw new Error(missing);
+  if (options.roots !== null) await checkPaseoExecutable(command.files, options.roots);
   const result = await runCommands([command], cwd, {
     env, signal, onOutput: options.onOutput, timeoutMs: input.timeout_ms, notFound: missing,
   }).catch((error: unknown) => {
@@ -159,9 +192,9 @@ export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, 
   });
   const { cancelled, timedOut } = result.structured;
   const uncertain = (cancelled || timedOut) && (subcommand === "run" || subcommand === "send");
-  return {
+  return boundPaseoResult({
     ...result,
     text: uncertain ? `${result.text}\nThe daemon may already have accepted the command. Check the agent before retrying.` : result.text,
     structured: { ...result.structured, subcommand },
-  };
+  });
 }

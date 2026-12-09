@@ -38,7 +38,8 @@ test("refuses other commands, local-daemon selectors and unknown options", () =>
     "pair", "onboard", "agent", "terminal", "script", "schedule", "heartbeat", "import", "clone", "attach", "hooks", "status", "constructor"]) {
     assert.throws(() => classifyPaseoArgs([command, "ls"]), /subcommand .* is not allowed/);
   }
-  for (const args of [["provider"], ["provider", "diagnostic", "claude"], ["--", "daemon", "stop"]]) {
+  for (const args of [["provider"], ["provider ls"], ["provider models", "claude"], ["--json", "provider ls"],
+    ["provider", "ls models"], ["provider", "diagnostic", "claude"], ["--", "daemon", "stop"]]) {
     assert.throws(() => classifyPaseoArgs(args), /not allowed/);
   }
   for (const name of ["--host", "--home"]) {
@@ -158,6 +159,36 @@ test("restricted access can query providers and models", { skip: windows }, asyn
     const result = await executeHandTool("hand_paseo", { args }, { ...options, roots: [root], allowShell: false });
     assert.equal(result.isError, false, result.text);
     assert.deepEqual(JSON.parse(result.structured!.output).args, args);
+  }
+});
+
+test("restricted provider queries refuse the executable or JS entry in any authorized project", async (t) => {
+  const { dir, root, options } = await fixture(t);
+  const otherRoot = path.join(dir, "another project");
+  const externalBin = path.join(dir, "external bin");
+  await mkdir(otherRoot);
+  await mkdir(externalBin);
+  const filename = windows ? "paseo.exe" : "paseo";
+  const executable = path.join(otherRoot, filename);
+  await writeFile(executable, "#!/bin/sh\nprintf 'must not run\\n'\n", { mode: 0o755 });
+  const dirs = [otherRoot, root];
+  if (!windows) {
+    await symlink(executable, path.join(externalBin, filename));
+    dirs.push(externalBin);
+  }
+  const cwdBinary = windows ? path.join(root, "node_modules", "@getpaseo", "cli", "bin", "paseo") : path.join(root, filename);
+  await mkdir(path.dirname(cwdBinary), { recursive: true });
+  await writeFile(cwdBinary, "#!/bin/sh\nprintf 'must not run\\n'\n", { mode: 0o755 });
+  for (const bin of dirs) {
+    for (const args of [["provider", "ls"], ["provider", "models", "claude"]]) {
+      const result = await executeHandTool("hand_paseo", { args }, {
+        ...options, roots: [root, otherRoot], allowShell: false, env: { PATH: bin }, onOutput: () => assert.fail("CLI must not run"),
+      });
+      assert.equal(result.isError, true);
+      assert.match(result.text, /inside an authorized project/);
+      assert.equal(result.structured, undefined);
+      assert.ok(!result.text.includes(dir));
+    }
   }
 });
 

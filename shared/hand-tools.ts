@@ -139,6 +139,8 @@ export interface HandToolOutputs {
   hand_paseo: HandToolOutputs["hand_bash"] & {
     /** 实际执行的子命令，例如 run、wait、provider ls。 */
     subcommand: string;
+    /** 输出太大而未在 structured 重复；正文仍包含输出。 */
+    outputInText?: true;
   };
   hand_view: {
     /** 与输入顺序一一对应。 */
