@@ -1,4 +1,4 @@
-import { realpath, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderModel, ProviderMode, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
@@ -73,6 +73,86 @@ function parseModel(model: string | undefined) {
   const parts = model?.match(/^([^/]+)\/(.+)$/s);
   if (!parts) throw new Error("Select a remote model in <provider>/<model> format.");
   return { provider: parts[1], model: parts[2] };
+}
+
+// 上游 relay 单帧上限为 128 KiB，仅内联小图（经 base64 编码后仍留足协议余量）；大图及普通文件传 hand 路径。
+const MAX_INLINE_UPLOADED_IMAGE_BYTES = 80 * 1024;
+
+async function formatPromptContent(
+  prompt: Extract<ProviderInput, { type: "session.prompt" }>["prompt"],
+): Promise<{ text: string; images: Array<{ data: string; mimeType: string }> }> {
+  if (prompt.input.type === "command") {
+    const args = prompt.input.arguments.trim();
+    return { text: args ? `/${prompt.input.name} ${args}` : `/${prompt.input.name}`, images: [] };
+  }
+  const textParts: string[] = [];
+  const images: Array<{ data: string; mimeType: string }> = [];
+  let inlinedImageBytes = 0;
+  for (const part of prompt.input.content) {
+    if (part.type === "text") {
+      if ("title" in part && part.title) {
+        textParts.push(`[${part.title}]\n${part.text}`);
+      } else {
+        textParts.push(part.text);
+      }
+      continue;
+    }
+    if (part.type === "image") {
+      images.push({ data: part.data, mimeType: part.mimeType });
+      continue;
+    }
+    if (part.type === "uploaded_file") {
+      const remaining = MAX_INLINE_UPLOADED_IMAGE_BYTES - inlinedImageBytes;
+      if (part.mimeType.startsWith("image/") && part.size <= remaining) {
+        try {
+          const bytes = await readFile(part.path);
+          if (bytes.byteLength <= remaining) {
+            inlinedImageBytes += bytes.byteLength;
+            images.push({ data: bytes.toString("base64"), mimeType: part.mimeType });
+            textParts.push(`[Uploaded image: ${part.fileName} (${part.path})]`);
+            continue;
+          }
+        } catch {
+          // 读不到文件时退回路径引用，不阻断消息发送。
+        }
+      }
+      textParts.push(`[Uploaded file: ${part.fileName} | mimeType=${part.mimeType} | size=${part.size} | path=${part.path}]`);
+      continue;
+    }
+    if (part.type === "review") {
+      const lines: string[] = [
+        `[Code review attachment | cwd=${part.cwd} | mode=${part.mode}${part.baseRef ? ` | baseRef=${part.baseRef}` : ""}]`,
+      ];
+      for (const comment of part.comments) {
+        lines.push(`\n### ${comment.filePath} (${comment.side} line ${comment.lineNumber})`);
+        if (comment.context.hunkHeader) lines.push(`\`${comment.context.hunkHeader}\``);
+        if (comment.context.lines.length) {
+          lines.push("```diff");
+          for (const line of comment.context.lines) {
+            const prefix = line.type === "add" ? "+" : line.type === "remove" ? "-" : " ";
+            lines.push(`${prefix}${line.content}`);
+          }
+          lines.push("```");
+        }
+        lines.push(`Comment: ${comment.body}`);
+      }
+      textParts.push(lines.join("\n"));
+      continue;
+    }
+    if (part.type === "github_pr" || part.type === "forge_change_request") {
+      const ref = part.baseRefName || part.headRefName
+        ? ` (${part.headRefName ?? "?"} -> ${part.baseRefName ?? "?"})`
+        : "";
+      textParts.push(`[Change Request #${part.number}: ${part.title}${ref}](${part.url})${part.body ? `\n${part.body}` : ""}`);
+      continue;
+    }
+    if (part.type === "github_issue" || part.type === "forge_issue") {
+      textParts.push(`[Issue #${part.number}: ${part.title}](${part.url})${part.body ? `\n${part.body}` : ""}`);
+      continue;
+    }
+    textParts.push(`[Attachment]\n${JSON.stringify(part)}`);
+  }
+  return { text: textParts.join("\n"), images };
 }
 
 function notice(session: Session, key: keyof typeof notices, description?: string) {
@@ -353,7 +433,7 @@ export function createHandProvider(directory: HandBrainDirectory) {
       if (!request.versions.includes(1)) throw new Error("Remote Hand requires provider protocol version 1.");
       lifetime.signal.throwIfAborted();
       const capabilities = request.capabilities.filter((id) =>
-        ["prompt.message", "prompt.image", "permission", "session.persistence", "timeline.plugin"].includes(id));
+        ["prompt.message", "prompt.image", "prompt.command", "prompt.steer", "permission", "session.persistence", "timeline.plugin"].includes(id));
       const listeners = new Set<(event: ProviderEvent) => void>();
       const owned = new Map<string, Session>();
       const opening = new Set<string>();
@@ -514,20 +594,19 @@ export function createHandProvider(directory: HandBrainDirectory) {
     try {
       const existing = session.agentId;
       if (existing && !source?.ready) throw new Error("等待本机：请在连接恢复后再发送提示。");
-      if (prompt.input.type !== "message" || prompt.delivery !== "auto" || prompt.outputSchema !== undefined ||
-          prompt.input.content.some(({ type }) => type !== "text" && type !== "image")) {
-        throw new Error("Remote Hand currently supports text and image messages.");
+      if (prompt.outputSchema !== undefined) {
+        throw new Error("Remote Hand does not support structured outputSchema prompts.");
       }
       if (session.promptGate) throw new Error("A prompt is already being accepted for this session.");
       // 等 prompt_result 后再交付同一轮的事件，避免很短的 turn 先结束再被宿主标记为运行。
       session.promptGate = new Promise<void>((resolve) => { release = resolve; });
       const target = existing && source ? { source, agentId: existing } : await createRemoteAgent(session, session.create!);
       source = target.source;
-      const content = prompt.input.content;
+      const formatted = await formatPromptContent(prompt);
       const result = await remoteRequest(source.port, "agent.prompt", {
         agentId: target.agentId, clientMessageId: prompt.clientMessageId,
-        text: content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"),
-        images: content.flatMap((part) => part.type === "image" ? [{ data: part.data, mimeType: part.mimeType }] : []),
+        text: formatted.text,
+        images: formatted.images,
       }, source.lifetime.signal);
       emit(result);
     } catch (error) {
