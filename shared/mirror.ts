@@ -1,0 +1,325 @@
+import { z } from "zod";
+
+// 镜像会话的共享约定：会话模式、镜像身份、清单、同步请求、写回状态和错误码。
+// 设计见 .agents/notes/2026-12-09-mirror-session-design.md，分工见 2026-12-09-mirror-impl-plan.md。
+// 本文件只依赖 zod：client 的 tsconfig 也会检查 shared/，这里不能用 Node 类型。
+//
+// 方向约定：hand 是同步的协调方，持有写锁、基线和代次。
+// - 「拉」= hand → brain 镜像；「推」= brain 镜像 → hand（写回）。
+// - mirror.* 普通请求都由 hand 发给 brain；只有 mirror.sync 是 brain 发给 hand 的流，
+//   用于 brain MCP 在 hand_bash、hand_paseo 前后请 hand 执行一次推或拉。
+
+// ---------- 会话模式与镜像身份 ----------
+
+/** 缺省一律是 remote：旧版 hand 不发这个字段，已有会话的元数据也没有它。 */
+export const SessionModeSchema = z.enum(["remote", "mirror"]);
+export type SessionMode = z.infer<typeof SessionModeSchema>;
+
+/**
+ * mirrorId 由 hand 在第一次为某个（brain × 工作树）建镜像时生成，决定 brain 上的镜像目录，会话期间不变。
+ * generation 是 hand 上这棵工作树写锁的代次，每次重新取得写锁加一。所有修改请求都带上它：
+ * brain 拒绝比自己记录的更旧的代次，hand 拒绝不是当前写者的写回。
+ */
+export const MirrorIdentitySchema = z.strictObject({
+  mirrorId: z.uuid(),
+  generation: z.int().positive(),
+});
+export type MirrorIdentity = z.infer<typeof MirrorIdentitySchema>;
+
+// ---------- 路径与清单 ----------
+
+export const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
+
+/**
+ * 相对绑定工作树根的路径，正斜杠分隔。不以 / 开头，没有空段、`.`、`..`，任何一级都不是 `.git`（不分大小写），
+ * 不含反斜杠和 NUL。不符合的文件不进镜像，记为 invalid_name。
+ */
+export function isMirrorPath(value: string): boolean {
+  if (!value || value.length > 4096 || value.includes("\\") || value.includes("\0")) return false;
+  return value.split("/").every((part) => part !== "" && part !== "." && part !== ".." && part.toLowerCase() !== ".git");
+}
+export const MirrorPathSchema = z.string().refine(isMirrorPath, "Expected a relative mirror path.");
+
+const size = z.int().nonnegative();
+/** 文本：不含 NUL、并且是合法 UTF-8（空文件也算）。原始字节原样保留，包括 BOM 和 CRLF。 */
+const textState = z.strictObject({ type: z.literal("text"), sha256: Sha256Schema, size, executable: z.boolean() });
+/** 存在但是二进制：不进镜像，只记路径和大小。判定时边读边停，不保证算出整个文件的哈希。 */
+const binaryState = z.strictObject({ type: z.literal("binary"), size });
+/**
+ * 工作树内的符号链接，target 是链接文本（相对路径，解析后仍在工作树内）。
+ * v1 只从 hand 同步到 brain；brain 上对链接的增删改不写回，列为未写回。指向工作树外的链接跳过。
+ */
+const symlinkState = z.strictObject({ type: z.literal("symlink"), target: z.string().min(1).max(4096) });
+const absentState = z.strictObject({ type: z.literal("absent") });
+
+/** 某个路径在某一方的状态。清单里不出现 absent；absent 只用于对账结果和批次操作。 */
+export const EntryStateSchema = z.discriminatedUnion("type", [textState, binaryState, symlinkState, absentState]);
+export type EntryState = z.infer<typeof EntryStateSchema>;
+
+export const ManifestEntrySchema = z.discriminatedUnion("type", [
+  textState.extend({ path: MirrorPathSchema }),
+  binaryState.extend({ path: MirrorPathSchema }),
+  symlinkState.extend({ path: MirrorPathSchema }),
+]);
+export type ManifestEntry = z.infer<typeof ManifestEntrySchema>;
+
+/** 跳过且要报告的路径。binary 也在这里计数，方便生成摘要和元数据文件。 */
+export const MirrorSkipReasonSchema = z.enum([
+  "binary", // 存在但是二进制，只在 hand 上
+  "symlink_outside", // 符号链接指向工作树外
+  "case_conflict", // 与另一路径只差大小写
+  "submodule", // 子模块只记录引用，不递归同步
+  "special", // FIFO、socket、设备文件等
+  "unreadable", // 读取失败，例如没有权限
+  "invalid_name", // 不符合 MirrorPathSchema，或 brain 的平台无法表示
+]);
+export type MirrorSkipReason = z.infer<typeof MirrorSkipReasonSchema>;
+export const MirrorSkipSchema = z.strictObject({
+  path: z.string().min(1).max(4096), reason: MirrorSkipReasonSchema, size: size.optional(), detail: z.string().max(200).optional(),
+});
+export type MirrorSkip = z.infer<typeof MirrorSkipSchema>;
+
+/** 放进 system prompt 的摘要。明细（跳过的路径和二进制清单）经 mirror.metadata 写到镜像目录外。 */
+export const MirrorSummarySchema = z.strictObject({
+  textFiles: size,
+  textBytes: size,
+  skipped: z.partialRecord(MirrorSkipReasonSchema, size),
+  git: z.strictObject({
+    // 分离 HEAD 时 branch 为 null。
+    branch: z.string().min(1).max(255).nullable(),
+    head: z.string().regex(/^[a-f0-9]{40,64}$/).nullable(),
+    // git status --porcelain 的条目数。
+    changedPaths: size,
+    at: z.iso.datetime(),
+  }),
+});
+export type MirrorSummary = z.infer<typeof MirrorSummarySchema>;
+
+/** agent.create 的 mirror 字段：身份加上首次同步后的摘要。 */
+export const MirrorCreateSchema = MirrorIdentitySchema.extend({ summary: MirrorSummarySchema });
+export type MirrorCreate = z.infer<typeof MirrorCreateSchema>;
+
+// ---------- 限额 ----------
+
+export const MIRROR_LIMITS = {
+  /** 单个请求里 blob 数据解码后的合计字节；大文件按偏移分片。 */
+  chunkBytes: 64 * 1024,
+  /** 单个请求解压后的合计字节上限。 */
+  inflatedBytes: 1024 * 1024,
+  /** 分页响应的目标大小，给 128 KiB 单帧留余量。 */
+  responseBytes: 96 * 1024,
+  manifestPage: 1000,
+  hasHashes: 1000,
+  uploadBlobs: 64,
+  downloadReads: 64,
+  applyOps: 256,
+  metadataPage: 500,
+  /** 建议的在途请求数，给 ping 和取消留出空间（设计：4 到 6）。 */
+  inFlight: 4,
+  /** 镜像请求放宽后的超时，经 port.request 的 timeoutMs 传入。 */
+  requestTimeoutMs: 60_000,
+  /** 文本总量上限的默认值。超过就报 limit，并列出最大的几个目录和文件，不截断。 */
+  defaultTotalBytes: 256 * 1024 * 1024,
+} as const;
+
+// ---------- 错误码 ----------
+
+/**
+ * 镜像错误不新增协议错误码（旧版收到未知 code 会断开连接），而是放进 ProtocolError("failure") 的 message：
+ * `mirror.<code>: <说明>`。整条不超过 500 字符（error 帧的上限）。同一格式也用于 hand 本机抛给宿主的错误。
+ */
+export const MirrorErrorCodeSchema = z.enum([
+  "limit", // 超过总量或单次限额
+  "not_authorized", // 没有开「允许镜像」，或这个项目没有授权
+  "busy", // 写锁被别的会话占用
+  "conflict", // 同步遇到冲突，需要模型或用户处理
+  "unsupported", // 对端没有宣告 mirror-v1，或本版本尚未实现
+  "not_git", // 不是 git 工作树
+  "stale_generation", // 代次过期：断线后迟到的旧请求，或已被新镜像取代
+  "not_found", // 镜像、批次或 blob 不存在
+  "branch_drift", // hand 换了分支，而镜像还有没写回的改动
+  "invalid", // 请求内容不合法，例如路径越界
+]);
+export type MirrorErrorCode = z.infer<typeof MirrorErrorCodeSchema>;
+
+const MIRROR_ERROR = /^mirror\.([a-z_]+): ([\s\S]*)$/;
+
+export function formatMirrorError(code: MirrorErrorCode, detail: string): string {
+  const head = `mirror.${code}: `;
+  return head + (detail.length > 500 - head.length ? detail.slice(0, 500 - head.length - 1) + "…" : detail);
+}
+
+export function parseMirrorError(message: string): { code: MirrorErrorCode; detail: string } | undefined {
+  const match = MIRROR_ERROR.exec(message);
+  const code = match && MirrorErrorCodeSchema.safeParse(match[1]);
+  return match && code?.success ? { code: code.data, detail: match[2] } : undefined;
+}
+
+// ---------- 写回状态 ----------
+
+/** 每一轮结束时的写回结果，按 agentId + turnId 保存在 hand 上。 */
+export const WritebackStatusSchema = z.enum(["written_back", "pending", "conflict", "failed"]);
+export type WritebackStatus = z.infer<typeof WritebackStatusSchema>;
+
+/** 没有写回、也不算冲突的路径。 */
+export const NotWrittenBackReasonSchema = z.enum([
+  "binary_on_brain", // brain 把文本改成了二进制
+  "ignored_on_hand", // brain 新建的路径在 hand 上被 gitignore
+  "symlink", // brain 改了符号链接
+  "invalid_name", // brain 上的路径不能写回 hand
+  "branch_drift", // hand 已换分支，写回暂停
+]);
+export type NotWrittenBackReason = z.infer<typeof NotWrittenBackReasonSchema>;
+
+const pathList = z.array(z.string().min(1).max(4096)).max(1000);
+export const SyncReportSchema = z.strictObject({
+  status: WritebackStatusSchema,
+  /** 双方都改了且结果不同的路径。冲突副本放在镜像内硬忽略的目录里。 */
+  conflicts: pathList,
+  notWrittenBack: z.array(z.strictObject({ path: z.string().min(1).max(4096), reason: NotWrittenBackReasonSchema })).max(1000),
+  /** 列表被截断时的真实总数。 */
+  conflictCount: size.optional(),
+  notWrittenBackCount: size.optional(),
+  message: z.string().max(2000).optional(),
+});
+export type SyncReport = z.infer<typeof SyncReportSchema>;
+
+export const TurnWritebackSchema = SyncReportSchema.extend({
+  agentId: z.string().min(1), turnId: z.string().min(1), at: z.iso.datetime(),
+});
+export type TurnWriteback = z.infer<typeof TurnWritebackSchema>;
+
+// ---------- 请求（hand → brain） ----------
+
+const mirror = MirrorIdentitySchema;
+const mirrorRef = z.strictObject({ mirrorId: z.uuid() });
+const empty = z.strictObject({});
+const base64 = z.base64();
+const encoding = z.enum(["identity", "gzip"]);
+
+/** 批次里的一项：期望对方当前是 expect（CAS），把它换成 next。只比较类型、sha256 和链接目标，不比较可执行位。 */
+export const ApplyOpSchema = z.strictObject({
+  path: MirrorPathSchema,
+  expect: EntryStateSchema,
+  next: z.discriminatedUnion("type", [textState, symlinkState, absentState]),
+});
+export type ApplyOp = z.infer<typeof ApplyOpSchema>;
+
+export const ApplyResultSchema = z.strictObject({
+  path: MirrorPathSchema,
+  // applied：已换成 next；conflict：当前状态与 expect 不符，未改动；missing_blob：缓存里没有 next 的内容；
+  // rejected：路径或内容不合法。
+  status: z.enum(["applied", "conflict", "missing_blob", "rejected"]),
+  current: EntryStateSchema.optional(),
+});
+export type ApplyResult = z.infer<typeof ApplyResultSchema>;
+
+export const BatchResultSchema = z.strictObject({ batchId: z.uuid(), results: z.array(ApplyResultSchema).max(MIRROR_LIMITS.applyOps) });
+export type BatchResult = z.infer<typeof BatchResultSchema>;
+
+export const mirrorRequests = {
+  /** 建立或找回镜像目录。brain 记录的代次比请求新时报 stale_generation；更旧则更新为请求里的代次。 */
+  "mirror.open": {
+    input: mirror.extend({ project: z.string().min(1).max(255) }),
+    output: z.strictObject({ created: z.boolean() }),
+  },
+  /** brain 扫描镜像目录得到的当前清单，按游标分页，响应控制在 MIRROR_LIMITS.responseBytes 内。 */
+  "mirror.manifest": {
+    input: mirror.extend({
+      cursor: z.string().min(1).max(1024).optional(),
+      limit: z.int().min(1).max(MIRROR_LIMITS.manifestPage).optional(),
+    }),
+    output: z.strictObject({
+      // 同一次扫描的各页带同一个 scanId；中途镜像被改，brain 换新 scanId，hand 从头再取。
+      scanId: z.string().min(1).max(128),
+      entries: z.array(ManifestEntrySchema).max(MIRROR_LIMITS.manifestPage),
+      nextCursor: z.string().min(1).max(1024).optional(),
+    }),
+  },
+  /** brain 的内容寻址缓存里缺哪些内容。只传对方缺的。 */
+  "mirror.has": {
+    input: mirrorRef.extend({ sha256: z.array(Sha256Schema).min(1).max(MIRROR_LIMITS.hasHashes) }),
+    output: z.strictObject({ missing: z.array(Sha256Schema).max(MIRROR_LIMITS.hasHashes) }),
+  },
+  /**
+   * 把内容写进 brain 的缓存（只增不改）。小文件打包在同一请求里，大文件按 offset 分片。
+   * 数据只做一次 base64；gzip 按收益决定，解压后合计不超过 MIRROR_LIMITS.inflatedBytes。
+   * complete 列出这次请求后已完整收到、且哈希校验通过的内容。
+   */
+  "mirror.upload": {
+    input: mirrorRef.extend({
+      blobs: z.array(z.strictObject({
+        sha256: Sha256Schema, size, offset: size, encoding, data: base64,
+      })).min(1).max(MIRROR_LIMITS.uploadBlobs),
+    }),
+    output: z.strictObject({ complete: z.array(Sha256Schema).max(MIRROR_LIMITS.uploadBlobs) }),
+  },
+  /**
+   * 把一批改动应用到 brain 镜像。逐文件 CAS，不保证整批原子。brain 按 batchId 记住结果：
+   * 同一 batchId 重复提交时直接返回已记录的结果，不再执行。
+   */
+  "mirror.apply": {
+    input: mirror.extend({ batchId: z.uuid(), ops: z.array(ApplyOpSchema).min(1).max(MIRROR_LIMITS.applyOps) }),
+    output: BatchResultSchema,
+  },
+  /** 确认消息丢失时按 batchId 查询。unknown 表示 brain 没有收到这个批次，可以重发同一个 batchId。 */
+  "mirror.batch": {
+    input: mirrorRef.extend({ batchId: z.uuid() }),
+    output: z.discriminatedUnion("state", [
+      z.strictObject({ state: z.literal("unknown") }),
+      z.strictObject({ state: z.literal("in_progress") }),
+      z.strictObject({ state: z.literal("done"), result: BatchResultSchema }),
+    ]),
+  },
+  /** 从 brain 镜像读内容，用于写回 hand。hand 拼完后自己校验 sha256；不一致说明读的途中被改，重新对账。 */
+  "mirror.download": {
+    input: mirror.extend({
+      reads: z.array(z.strictObject({ path: MirrorPathSchema, offset: size, length: z.int().positive() }))
+        .min(1).max(MIRROR_LIMITS.downloadReads),
+    }),
+    output: z.strictObject({
+      blobs: z.array(z.discriminatedUnion("found", [
+        z.strictObject({ found: z.literal(true), path: MirrorPathSchema, offset: size, encoding, data: base64, eof: z.boolean() }),
+        z.strictObject({ found: z.literal(false), path: MirrorPathSchema }),
+      ])).max(MIRROR_LIMITS.downloadReads),
+    }),
+  },
+  /** 跳过的路径和二进制清单，分页写到镜像目录外的元数据文件。page 从 0 开始，final 的那页带摘要。 */
+  "mirror.metadata": {
+    input: mirror.extend({
+      page: size, final: z.boolean(), skipped: z.array(MirrorSkipSchema).max(MIRROR_LIMITS.metadataPage),
+      summary: MirrorSummarySchema.optional(),
+    }),
+    output: empty,
+  },
+  /** 删除镜像目录和元数据。撤销授权或回收时由 hand 发起；brain 离线时 hand 记下，下次连上补发。 */
+  "mirror.release": {
+    input: mirrorRef,
+    output: z.strictObject({ removed: z.boolean() }),
+  },
+} as const;
+
+// ---------- 流（brain → hand） ----------
+
+export const MirrorSyncEventSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("progress"), phase: z.enum(["scan", "transfer", "apply"]), done: size, total: size.optional(),
+  }),
+  z.strictObject({ type: z.literal("result"), report: SyncReportSchema }),
+]);
+export type MirrorSyncEvent = z.infer<typeof MirrorSyncEventSchema>;
+
+export const mirrorStreams = {
+  /**
+   * brain MCP 在命令类工具前后请 hand 同步：before_command 推（写回 hand），after_command 拉（hand → 镜像）。
+   * 最后一个事件是 result；断线时结果未知，调用方按「不确定」处理，不自动重跑命令。
+   */
+  "mirror.sync": {
+    input: mirror.extend({
+      agentId: z.string().min(1),
+      reason: z.enum(["before_command", "after_command"]),
+      direction: z.enum(["push", "pull"]),
+    }),
+    event: MirrorSyncEventSchema,
+  },
+} as const;

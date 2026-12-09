@@ -4,6 +4,8 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { handTools, type HandToolName, type HandToolResult } from "../../shared/hand-tools.ts";
+import type { MirrorIdentity, SessionMode } from "../../shared/mirror.ts";
+import { mcpContent } from "../tool-result.ts";
 
 export const handMcpName = "remote-hand";
 const tokenEnv = "PASEO_REMOTE_HAND_MCP_TOKEN";
@@ -46,10 +48,22 @@ require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infi
   .on('close', () => { for (const controller of pending.values()) controller.abort(); });
 `;
 
+/** 会话创建时固定的信息，来自 brain 的 owner 元数据。 */
+export interface HandMcpSession {
+  mode: SessionMode;
+  /** 只注册这些工具。 */
+  tools: readonly HandToolName[];
+  mirror?: MirrorIdentity;
+}
+
+export type HandMcpIdentity = { agentId: string; deviceId: string; session: HandMcpSession };
+
 export function createHandMcp(
-  call: (identity: { agentId: string; deviceId: string }, name: HandToolName, input: unknown, signal: AbortSignal) => Promise<HandToolResult>,
+  call: (identity: HandMcpIdentity, name: HandToolName, input: unknown, signal: AbortSignal) => Promise<HandToolResult>,
 ) {
-  const leases = new Map<string, { token: string; deviceId: string; lifetime: AbortController; transport: "http" | "stdio" }>();
+  const leases = new Map<string, {
+    token: string; deviceId: string; session: HandMcpSession; lifetime: AbortController; transport: "http" | "stdio";
+  }>();
   let listening: Promise<number> | undefined;
   let closed = false;
 
@@ -84,11 +98,11 @@ export function createHandMcp(
     const disconnect = new AbortController();
     res.once("close", () => disconnect.abort());
     const mcp = new McpServer({ name: handMcpName, version: "1.0.0" });
-    for (const { name, description, input } of Object.values(handTools)) {
+    for (const { name, description, input } of lease.session.tools.map((tool) => handTools[tool])) {
       mcp.registerTool<z.ZodType, z.ZodType>(name, { description, inputSchema: input }, async (args, { signal }) => {
-        const result = await call({ agentId, deviceId: lease.deviceId }, name, args,
+        const result = await call({ agentId, deviceId: lease.deviceId, session: lease.session }, name, args,
           AbortSignal.any([signal, disconnect.signal, lease.lifetime.signal]));
-        return { content: [{ type: "text", text: result.text }], isError: result.isError };
+        return { content: mcpContent(result), isError: result.isError };
       });
     }
     const transport = new StreamableHTTPServerTransport({
@@ -107,7 +121,7 @@ export function createHandMcp(
   }
 
   return {
-    async issue(agentId: string, deviceId: string, transport: "http" | "stdio") {
+    async issue(agentId: string, deviceId: string, transport: "http" | "stdio", session: HandMcpSession) {
       if (closed) throw new Error("Remote Hand MCP is closed.");
       listening ??= new Promise<number>((resolve, reject) => {
         server.once("error", reject);
@@ -120,7 +134,7 @@ export function createHandMcp(
       if (closed) throw new Error("Remote Hand MCP is closed.");
       revoke(agentId);
       const token = randomBytes(32).toString("base64url");
-      leases.set(agentId, { token, deviceId, lifetime: new AbortController(), transport });
+      leases.set(agentId, { token, deviceId, session, lifetime: new AbortController(), transport });
       const url = `http://127.0.0.1:${port}/${encodeURIComponent(agentId)}`;
       const env: Record<string, string> = {};
       if (transport === "stdio") return {

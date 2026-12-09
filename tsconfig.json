@@ -16,6 +16,9 @@
     "server/direct/direct.test.ts",
     "server/direct-routing.test.ts",
     "server/identity.test.ts",
-    "server/protocol.test.ts"
+    "server/protocol.test.ts",
+    "server/contracts.test.ts",
+    "server/tool-result.test.ts",
+    "server/mirror/protocol.test.ts"
   ]
 }

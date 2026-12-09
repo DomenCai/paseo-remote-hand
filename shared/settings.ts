@@ -4,8 +4,10 @@ import { z } from "zod";
 export const DEFAULT_RELAY = "relay.paseo.sh:443";
 
 // hand 为每个 brain 注册一个 provider，id 由 brainId 前缀派生，改名不变。brain 端排除这些 provider，避免远程会话再转给别的 brain。
+// 远程模式永远是 remote-hand-<id>；对该 brain 开了「允许镜像」后，再额外注册 remote-hand-<id>-mirror。
 export const handProviderId = (brainId: string) => `remote-hand-${brainId.slice(0, 12)}`;
-export const isHandProviderId = (id: string) => /^remote-hand-[0-9a-f]{12}$/.test(id);
+export const mirrorProviderId = (brainId: string) => `${handProviderId(brainId)}-mirror`;
+export const isHandProviderId = (id: string) => /^remote-hand-[0-9a-f]{12}(?:-mirror)?$/.test(id);
 export const RISKS_NOT_ACKNOWLEDGED =
   "RISKS_NOT_ACKNOWLEDGED: Confirm all current risks before adding this brain.";
 
@@ -40,6 +42,10 @@ const pairingCode = z.string().trim().min(1);
 
 export const BrainOsSchema = z.enum(["darwin", "linux", "win32", "unknown"]);
 export const BrainPolicySchema = z.enum(["restricted", "full"]);
+// 镜像会话的默认起点：current 镜像当前 workspace（含未提交的修改）；new-worktree 从某个提交新建 worktree。
+// 调用方显式传了 Paseo 原生参数（例如 paseo run --new-workspace worktree）时以参数为准。
+export const MirrorStartSchema = z.enum(["current", "new-worktree"]);
+export const DEFAULT_MIRROR_START = "current" satisfies z.infer<typeof MirrorStartSchema>;
 export const BrainStatusSchema = z.enum([
   "connecting", "connected", "disconnected", "unverified", "revoked",
 ]);
@@ -69,6 +75,9 @@ export const BrainSchema = z.object({
   models: z.array(z.object({ id: nonEmptyString, label: nonEmptyString })).optional(),
   // hand 端只把这些模型放进该 brain 的 provider；null 表示全部。
   allowedModels: z.array(nonEmptyString).nullable(),
+  // 是否额外注册这个 brain 的镜像 provider。和权限级别相互独立：受限档也可以开镜像，只是没有 shell。
+  allowMirror: z.boolean(),
+  mirrorDefaultStart: MirrorStartSchema,
 });
 
 export const EndpointSchema = z.object({
@@ -143,6 +152,7 @@ export const easyTier = {
 
 export type BrainOs = z.infer<typeof BrainOsSchema>;
 export type BrainPolicy = z.infer<typeof BrainPolicySchema>;
+export type MirrorStart = z.infer<typeof MirrorStartSchema>;
 export type BrainStatus = z.infer<typeof BrainStatusSchema>;
 export type Risk = z.infer<typeof RiskSchema>;
 export type BrainPreview = z.infer<typeof BrainPreviewSchema>;
@@ -197,6 +207,13 @@ export const brains = {
   setAllowedModels: defineRpc({
     name: "brains.set-allowed-models",
     input: brainIdentity.extend({ allowedModels: z.array(nonEmptyString).nullable() }),
+    output: noOutput,
+  }),
+  // provider 只在插件启动时注册，allowMirror 变化后插件会重载，本机的远程会话会断开（界面需提示）。
+  // 只改 mirrorDefaultStart 不重载。
+  setMirror: defineRpc({
+    name: "brains.set-mirror",
+    input: brainIdentity.extend({ allowMirror: z.boolean(), mirrorDefaultStart: MirrorStartSchema }),
     output: noOutput,
   }),
   revokeProject: defineRpc({

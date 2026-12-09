@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { handTools } from "./hand-tools.ts";
+import type { CapabilityHolder } from "./capabilities.ts";
+import { HAND_IMAGE_MIME_TYPES, HAND_TOOL_NAMES } from "./hand-tools.ts";
+import { MirrorCreateSchema, mirrorRequests, mirrorStreams, SessionModeSchema } from "./mirror.ts";
 
 export const remoteAgentJson = z.json();
 export type RemoteAgentJson = z.infer<typeof remoteAgentJson>;
@@ -68,14 +70,29 @@ export const remoteAgentEvents = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("history_gap") }),
 ]);
 export type RemoteAgentEvent = z.infer<typeof remoteAgentEvents>;
+// 一张图拆成 image（头）和若干 image_chunk，单个流事件的 JSON 不超过 512 KiB；result 永远是最后一个事件。
+// 只有 hand_view 会产生图片事件，而 brain 只对宣告了 hand-view 的 hand 提供这个工具，旧版 brain 不会收到。
+// 编解码见 server/tool-result.ts。
+export const TOOL_IMAGE_CHUNK_BYTES = 256 * 1024;
+const etag = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/);
+const imageIndex = z.int().nonnegative();
 export const remoteToolEvents = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("output"), chunk: z.string() }),
+  z.strictObject({
+    type: z.literal("image"), index: imageIndex, etag, mimeType: z.enum(HAND_IMAGE_MIME_TYPES),
+    width: z.int().positive(), height: z.int().positive(), byteLength: z.int().positive(), caption: z.string().max(1000).optional(),
+  }),
+  // 按顺序拼接；解码后每块最多 TOOL_IMAGE_CHUNK_BYTES，合计等于头里的 byteLength。
+  z.strictObject({ type: z.literal("image_chunk"), index: imageIndex, data: z.base64().min(1) }),
+  z.strictObject({ type: z.literal("image_not_modified"), index: imageIndex, etag, caption: z.string().max(1000).optional() }),
   z.strictObject({
     type: z.literal("result"), text: z.string(), isError: z.boolean(), structured: remoteAgentJson.optional(),
   }),
 ]);
+export type RemoteToolEvent = z.infer<typeof remoteToolEvents>;
 
 export const remoteAgentRequests = {
+  ...mirrorRequests,
   "agent.catalog": { input: empty, output: catalog },
   "agent.thinking": { input: empty, output: thinking },
   "agent.create": {
@@ -83,7 +100,10 @@ export const remoteAgentRequests = {
       // 只有用户选了档位才发送；档位只来自新版 brain 的 agent.thinking，所以不会发给旧版 brain。
       provider: providerId, model: id, modeId: id.optional(), thinkingOptionId: id.optional(), handCwd: id.max(32767),
       handPlatform: platform, title: z.string().optional(),
-    }),
+      // 远程模式不发送这两个字段：旧版 brain 按 strictObject 校验，多一个字段整个请求都会失败。
+      // mirror 只发给宣告了 mirror-v1 的 brain，并且必须同时带上 mirror。
+      mode: SessionModeSchema.optional(), mirror: MirrorCreateSchema.optional(),
+    }).refine((input) => (input.mode === "mirror") === (input.mirror !== undefined), "mode and mirror must be sent together."),
     output: agent.extend({ modeId: id.optional() }),
   },
   "agent.prompt": {
@@ -99,11 +119,19 @@ export const remoteAgentRequests = {
   "agent.permission": { input: agent.extend({ permissionId: id, response: remoteAgentPermissionResponse }), output: empty },
 } as const;
 export const remoteAgentStreams = {
+  ...mirrorStreams,
   "agent.events": {
     input: agent.extend({ cursor: remoteAgentCursor.optional(), history: z.enum(["replay", "skip"]) }),
     event: remoteAgentEvents,
   },
-  "tool.call": { input: agent.extend({ name: z.enum(Object.keys(handTools) as (keyof typeof handTools)[]), input: remoteAgentObject }), event: remoteToolEvents },
+  "tool.call": {
+    input: agent.extend({
+      name: z.enum(HAND_TOOL_NAMES), input: remoteAgentObject,
+      // brain 已缓存的结果标识（目前只有 hand_view 用）。为空时不发送，旧版 hand 按 strictObject 校验。
+      ifNoneMatch: z.array(etag).min(1).max(64).optional(),
+    }),
+    event: remoteToolEvents,
+  },
 } as const;
 export type RemoteAgentRequest = keyof typeof remoteAgentRequests;
 export type RemoteAgentStream = keyof typeof remoteAgentStreams;
@@ -114,9 +142,10 @@ export type RemoteBrainThinking = z.infer<typeof thinking>;
 // 一个端口只代表一次已认证连接。关闭端口或调用方取消时，request/open 须及时拒绝，
 // 并取消对端 handler 的 signal；提前释放迭代器也取消远端流。
 // 断线后不得重试请求或流，由应用决定是否重新发起。
-export interface RemoteAgentPort {
+export interface RemoteAgentPort extends CapabilityHolder {
   readonly signal: AbortSignal;
-  request(method: RemoteAgentRequest, params: RemoteAgentJson, signal?: AbortSignal): Promise<RemoteAgentJson>;
+  /** timeoutMs 默认 10 秒，见 server/protocol.ts 的 MAX_REQUEST_TIMEOUT_MS。 */
+  request(method: RemoteAgentRequest, params: RemoteAgentJson, signal?: AbortSignal, options?: { timeoutMs?: number }): Promise<RemoteAgentJson>;
   open(method: RemoteAgentStream, params: RemoteAgentJson, signal?: AbortSignal): AsyncIterable<RemoteAgentJson>;
   handle(
     method: RemoteAgentRequest | RemoteAgentStream,

@@ -3,7 +3,10 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { join } from "node:path";
 import { exportPublicKey, exportSecretKey, generateKeyPair } from "@getpaseo/relay/e2ee";
 import { z } from "zod";
-import { AccessSchema, BrainOsSchema, BrainPolicySchema, BrainSchema, DEFAULT_DIRECT, DEFAULT_RELAY, DirectSettingsSchema, RelayAddressSchema } from "../shared/settings.ts";
+import {
+  AccessSchema, BrainOsSchema, BrainPolicySchema, BrainSchema, DEFAULT_DIRECT, DEFAULT_RELAY, DirectSettingsSchema, MirrorStartSchema,
+  RelayAddressSchema,
+} from "../shared/settings.ts";
 import { DeviceKeySchema } from "./identity.ts";
 import { resolvePaseoHome } from "./daemon-location.mjs";
 
@@ -28,6 +31,9 @@ const StateSchema = z.object({
     policy: BrainPolicySchema,
     projects: BrainSchema.shape.projects,
     allowedModels: BrainSchema.shape.allowedModels.default(null),
+    // 用户改过才写入，没改过的状态文件保持原样；读取时按 false、"current" 处理。
+    allowMirror: z.boolean().optional(),
+    mirrorDefaultStart: MirrorStartSchema.optional(),
     key: DeviceKeySchema,
     revoked: z.boolean(),
   })),

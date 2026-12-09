@@ -4,7 +4,12 @@ import path from "node:path";
 import type { PaseoApi, PaseoAgentHandle } from "@getpaseo/client";
 import type { PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { handTools, type HandToolResult } from "../../shared/hand-tools.ts";
+import { peerSupports } from "../../shared/capabilities.ts";
+import {
+  HAND_COMMAND_TOOLS, HAND_TOOL_CAPABILITY, HAND_TOOL_NAMES, handTools, handToolSet, LEGACY_HAND_TOOLS,
+  type HandToolName, type HandToolResult,
+} from "../../shared/hand-tools.ts";
+import { MirrorIdentitySchema, SessionModeSchema, type MirrorSummary } from "../../shared/mirror.ts";
 import {
   remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
   type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
@@ -13,9 +18,13 @@ import {
 import { isHandProviderId } from "../../shared/settings.ts";
 import { ProtocolError } from "../frames.ts";
 import { absolutePath } from "../hand-tools/paths.ts";
+import { noopBrainSyncBarrier, type BrainCommandContext, type BrainSyncBarrier } from "../mirror/barrier.ts";
+import { mirrorError } from "../mirror/errors.ts";
 import { errorMessage, toRemoteJson } from "../remote-agent-stream.ts";
-import { createHandMcp, handMcpName } from "./hand-mcp.ts";
+import { ToolResultAssembler } from "../tool-result.ts";
+import { createHandMcp, handMcpName, type HandMcpSession } from "./hand-mcp.ts";
 import { agentEvents, fetchPage, promptPrefixKey } from "./timeline.ts";
+import { createViewCache, type ViewCache } from "./view-cache.ts";
 
 export interface BrainAccess {
   readonly providers: readonly string[];
@@ -29,8 +38,21 @@ const ownerSchema = z.strictObject({
   handCwd: z.string(),
   handPlatform: z.enum(["darwin", "linux", "win32"]),
   delivery: z.enum(["stdio-system", "stdio-prompt"]).optional(),
-});
+  // 下面三项只在与旧版不同时写入：远程模式、旧的 6 个工具的会话，元数据与旧版完全相同。
+  // 缺少 mode 一律视为远程模式，不按新的默认值重新推断。
+  mode: SessionModeSchema.optional(),
+  mirror: MirrorIdentitySchema.optional(),
+  // 会话创建时固定的工具集，之后不随对端能力变化。缺省为 LEGACY_HAND_TOOLS。
+  tools: z.array(z.enum(HAND_TOOL_NAMES)).optional(),
+}).refine((owner) => (owner.mode === "mirror") === (owner.mirror !== undefined));
 type Owner = z.infer<typeof ownerSchema>;
+
+function sessionOf(owner: Owner): HandMcpSession {
+  return { mode: owner.mode ?? "remote", tools: owner.tools ?? LEGACY_HAND_TOOLS, ...(owner.mirror && { mirror: owner.mirror }) };
+}
+
+const sameTools = (left: readonly HandToolName[], right: readonly HandToolName[]) =>
+  left.length === right.length && left.every((name, index) => name === right[index]);
 type BrainApi = Pick<PaseoApi, "agents" | "config" | "providers" | "workspaces">;
 
 function allowsProvider(access: BrainAccess, id: string) {
@@ -52,7 +74,7 @@ function projectContext(handCwd: string, platform: RemoteAgentPlatform) {
   ].join("\n");
 }
 
-const toolInstructions = `Use only these tools from the ${handMcpName} MCP server for project file and command operations: ${Object.keys(handTools).join(", ")}. ` +
+const toolInstructions = (tools: readonly HandToolName[]) => `Use only these tools from the ${handMcpName} MCP server for project file and command operations: ${tools.join(", ")}. ` +
   "Match these tool names even if your provider adds a server prefix or exposes them through a tool runner. Use the hand computer's absolute paths and shell syntax. If the hand disconnects or a tool result is unknown, do not retry a write, edit or command automatically.";
 
 // 目录、思考档位和新建校验共用同一份读取结果；agent.catalog 不带档位，见 shared/remote-agent.ts。
@@ -142,11 +164,23 @@ async function runningSessions(paseo: BrainApi) {
   return running;
 }
 
-export function createBrainAgentService({ paseoHome, cancelAgent }: {
+export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noopBrainSyncBarrier, viewCache = createViewCache() }: {
   paseoHome: string;
   cancelAgent: (agentId: string) => Promise<void>;
+  /** 镜像会话的放置和同步钩子，见 server/mirror/barrier.ts。缺省时 brain 不接受镜像会话。 */
+  barrier?: BrainSyncBarrier;
+  viewCache?: ViewCache;
 }) {
   if (!path.isAbsolute(paseoHome)) throw new Error("paseoHome must be an absolute brain path.");
+
+  /** 会话在 brain 上的工作目录和 system prompt 里的项目说明。镜像会话由钩子决定，不支持时返回 undefined。 */
+  async function workspaceOf(owner: Owner, summary?: MirrorSummary) {
+    if (owner.mode !== "mirror") {
+      return { ...placement(paseoHome, owner), context: projectContext(owner.handCwd, owner.handPlatform) };
+    }
+    const { deviceId, handCwd, handPlatform, mirror } = owner;
+    return barrier.placeMirror({ deviceId, handCwd, handPlatform, mirror: mirror!, ...(summary && { summary }) });
+  }
   const links = new Map<string, { port: RemoteAgentPort; signal: AbortSignal; close: () => void }>();
   const acceptingPrompts = new Set<string>();
   const activeTools = new Map<string, Set<AbortController>>();
@@ -180,9 +214,13 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
     return run;
   }
 
-  const mcp = createHandMcp(async ({ agentId, deviceId }, name, input, signal): Promise<HandToolResult> => {
+  const mcp = createHandMcp(async ({ agentId, deviceId, session }, name, input, signal): Promise<HandToolResult> => {
     const link = links.get(deviceId);
     if (!link || link.signal.aborted) return { text: "The hand is disconnected. Wait for it to reconnect.", isError: true };
+    // 工具集在会话创建时固定；hand 之后降级、不再宣告对应能力时，明确报错，不发出旧版不认识的调用。
+    const required = HAND_TOOL_CAPABILITY[name];
+    if (required && !peerSupports(link.port, required))
+      return { text: `The hand no longer supports ${name}. Update Remote Hand on the hand machine.`, isError: true };
     const cancelled = { text: "Tool execution cancelled.", isError: true };
     if (signal.aborted || stopping.has(agentId)) return cancelled;
     const stop = new AbortController();
@@ -190,16 +228,39 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
     calls.add(stop);
     activeTools.set(agentId, calls);
     const callSignal = AbortSignal.any([signal, link.signal, stop.signal]);
+    // 镜像会话里，命令类工具前推后拉。远程会话不经过钩子。
+    const command: BrainCommandContext | undefined = session.mode === "mirror" && session.mirror && HAND_COMMAND_TOOLS.has(name)
+      ? { agentId, deviceId, mirror: session.mirror, tool: name as BrainCommandContext["tool"], input, port: link.port, signal: callSignal }
+      : undefined;
+    const view = name === "hand_view" ? handTools.hand_view.input.safeParse(input).data : undefined;
+    const known = view ? viewCache.known(deviceId, view) : [];
     try {
+      if (command) {
+        const blocked = await barrier.beforeHandCommand(command).catch((error: unknown) => ({
+          error: `The mirror could not sync before this command, so the command did not run. ${errorMessage(error)}`,
+        }));
+        if (signal.aborted || stop.signal.aborted) return cancelled;
+        if (blocked) return { text: blocked.error, isError: true };
+      }
+      const assembler = new ToolResultAssembler({
+        resolve: (etag) => viewCache.get(deviceId, etag),
+        onImage: view && ((image) => viewCache.put(deviceId, view, image)),
+      });
+      let result: HandToolResult | undefined;
       for await (const message of link.port.open(
-        "tool.call", toRemoteJson({ agentId, name, input }), callSignal,
+        "tool.call", toRemoteJson({ agentId, name, input, ...(known.length ? { ifNoneMatch: known } : {}) }), callSignal,
       )) {
         callSignal.throwIfAborted();
-        const event = remoteToolEvents.parse(message);
-        // 继续逐帧消费 hand 的输出；工具结果保留完整的有界正文。
-        if (event.type === "result") return { text: event.text, isError: event.isError };
+        // 继续逐帧消费 hand 的输出；工具结果保留完整的有界正文，图片在 result 之前逐张到达。
+        result = assembler.push(remoteToolEvents.parse(message));
+        if (result) break;
       }
-      throw new Error("The hand ended the tool stream without returning a result.");
+      if (!result) throw new Error("The hand ended the tool stream without returning a result.");
+      if (!command) return result;
+      const after = await barrier.afterHandCommand({ ...command, result }).catch((error: unknown) => ({
+        appendText: `The mirror could not sync after this command; check the mirror before relying on it. ${errorMessage(error)}`,
+      }));
+      return after?.appendText ? { ...result, text: `${result.text}\n\n${after.appendText}` } : result;
     } catch (error) {
       return signal.aborted || stop.signal.aborted ? cancelled : {
         text: `Tool result is unknown; do not automatically retry a write, edit or command. ${errorMessage(error)}`,
@@ -214,8 +275,9 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
   async function openHook({ request }: PluginHookPayload<"agent.open.before">): Promise<PluginSessionOpenRequest | undefined> {
     const owner = ownerSchema.safeParse(request.metadata[ownerKey]);
     if (!owner.success || request.purpose !== "interactive" || isHandProviderId(request.provider)) return;
-    if (await realpath(placement(paseoHome, owner.data).cwd) !== await realpath(request.cwd)) return;
-    const lease = await mcp.issue(request.agentId, owner.data.deviceId, owner.data.delivery ? "stdio" : "http");
+    const workspace = await workspaceOf(owner.data);
+    if (!workspace || await realpath(workspace.cwd) !== await realpath(request.cwd)) return;
+    const lease = await mcp.issue(request.agentId, owner.data.deviceId, owner.data.delivery ? "stdio" : "http", sessionOf(owner.data));
     return {
       ...request,
       env: { ...request.env, ...lease.env },
@@ -303,11 +365,17 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
         const promptPrefix = family === "acp" || family === "cursor" || family === "copilot";
         // 没有默认 mode 时省略，让 provider 自己决定，例如 Grok 和 Pi。
         const modeId = input.modeId ?? provider.defaultMode;
+        // 工具集在这里按会话模式和 hand 宣告的能力定下来，之后不变。
+        const tools = handToolSet(input.mode ?? "remote", port.peerCapabilities ?? []);
         const owner = ownerSchema.parse({
           deviceId, handCwd: input.handCwd, handPlatform: input.handPlatform,
           ...(family !== "claude" && { delivery: promptPrefix ? "stdio-prompt" : "stdio-system" }),
+          ...(input.mirror && { mode: "mirror", mirror: { mirrorId: input.mirror.mirrorId, generation: input.mirror.generation } }),
+          ...(!sameTools(tools, LEGACY_HAND_TOOLS) && { tools }),
         });
-        const { cwd, project } = placement(paseoHome, owner);
+        const place = await workspaceOf(owner, input.mirror?.summary);
+        if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
+        const { cwd, project, context } = place;
         callSignal.throwIfAborted();
         await mkdir(cwd, { recursive: true, mode: 0o700 });
         const workspace = await paseo.workspaces.open(cwd);
@@ -318,7 +386,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
           agentId: randomUUID(), title: input.title, metadata: { [ownerKey]: owner },
           config: {
             provider: `${input.provider}/${input.model}`, modeId, thinkingOptionId: input.thinkingOptionId,
-            ...(!promptPrefix && { systemPrompt: `${projectContext(input.handCwd, input.handPlatform)}\n${toolInstructions}` }),
+            ...(!promptPrefix && { systemPrompt: `${context}\n${toolInstructions(tools)}` }),
           },
         });
         return { agentId: agent.id, modeId };
@@ -335,7 +403,9 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
             // 已在运行的会话追加消息不占新名额，所以计数时排除它自己。
             await checkConcurrency(await getPaseo(), agentId);
             if (owner.delivery === "stdio-prompt" && !state.lastUserMessageAt) {
-              const prefix = `${projectContext(owner.handCwd, owner.handPlatform)}\n${toolInstructions}\n\nUser request:\n`;
+              const place = await workspaceOf(owner);
+              if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
+              const prefix = `${place.context}\n${toolInstructions(sessionOf(owner).tools)}\n\nUser request:\n`;
               // 先持久化边界，再让带前缀的消息进入时间线。只保存标识和长度，不复制用户正文。
               await agent.setMetadata({ [promptPrefixKey]: { clientMessageId: input.clientMessageId, length: prefix.length } });
               input = { ...input, text: prefix + input.text };
@@ -380,7 +450,10 @@ export function createBrainAgentService({ paseoHome, cancelAgent }: {
 
   return {
     attach,
-    close: mcp.close,
+    async close() {
+      viewCache.clear();
+      await mcp.close();
+    },
     activeSessions(deviceId: string) {
       return [...shown.values()].filter((owner) => owner === deviceId).length;
     },

@@ -2,7 +2,8 @@ import { hostname } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
-  BrainPreviewSchema, RelayAddressSchema, RISKS_NOT_ACKNOWLEDGED, type Brain, type BrainPolicy, type BrainPreview,
+  BrainPreviewSchema, DEFAULT_MIRROR_START, RelayAddressSchema, RISKS_NOT_ACKNOWLEDGED, type Brain, type BrainPolicy, type BrainPreview,
+  type MirrorStart,
 } from "../shared/settings.ts";
 import { brainFingerprint, DeviceIdSchema, newDeviceKey, parsePairCode, requestChallenge, resume, signDevice } from "./identity.ts";
 import { handDirect } from "./direct/session.ts";
@@ -56,8 +57,11 @@ export class HandService {
   }
 
   brains(): Brain[] {
-    return Object.entries(this.#store.current.brains).map(([brainId, { name, os, relay, policy, projects, allowedModels, revoked }]) => ({
+    return Object.entries(this.#store.current.brains).map(([brainId, {
+      name, os, relay, policy, projects, allowedModels, revoked, allowMirror, mirrorDefaultStart,
+    }]) => ({
       brainId, name, os, relay, policy, projects, allowedModels,
+      allowMirror: allowMirror ?? false, mirrorDefaultStart: mirrorDefaultStart ?? DEFAULT_MIRROR_START,
       ...(this.#slots.get(brainId)?.view ?? {
         status: revoked ? "revoked" : "connecting", transport: null,
         ...(revoked && { lastError: new ProtocolError("revoked").message }),
@@ -125,6 +129,16 @@ export class HandService {
 
   setAllowedModels(brainId: string, allowedModels: string[] | null): void {
     this.#update(brainId, (brain) => { brain.allowedModels = allowedModels; });
+  }
+
+  /** 返回 allowMirror 是否变化：变化时调用方要重载插件，镜像 provider 才会增减。 */
+  setMirror(brainId: string, allowMirror: boolean, mirrorDefaultStart: MirrorStart): boolean {
+    const changed = (this.#brain(brainId).allowMirror ?? false) !== allowMirror;
+    this.#update(brainId, (brain) => {
+      brain.allowMirror = allowMirror;
+      brain.mirrorDefaultStart = mirrorDefaultStart;
+    });
+    return changed;
   }
 
   setRelay(brainId: string, relay: string): void {

@@ -1,8 +1,24 @@
 import { z } from "zod";
+import type { Capability } from "./capabilities.ts";
+import type { SessionMode } from "./mirror.ts";
 
 // 共享层只描述协议；绝对路径按 hand 的平台在执行时校验。
 const filePath = z.string().min(1).max(32767).describe("Absolute path on the hand machine.");
 const line = z.number().int().positive();
+
+// hand_view 的限额。缩放后的单张图分块经流事件传输，见 server/tool-result.ts。
+export const HAND_VIEW_LIMITS = {
+  maxImages: 8,
+  defaultMaxEdge: 1568,
+  minEdge: 64,
+  maxEdge: 4096,
+  /** 缩放、重新编码后的单张字节上限。 */
+  maxImageBytes: 2 * 1024 * 1024,
+  /** 一次调用所有图片的合计字节上限。 */
+  maxTotalBytes: 8 * 1024 * 1024,
+} as const;
+export const HAND_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+export type HandImageMimeType = (typeof HAND_IMAGE_MIME_TYPES)[number];
 
 export const handTools = {
   hand_read: {
@@ -63,9 +79,38 @@ export const handTools = {
       description: z.string().optional().describe("A short description of what the command does."),
     }),
   },
+  // L1 负责这一项的说明文字和参数细节；改动不能破坏下面 HandToolOutputs 的约定。
+  hand_paseo: {
+    name: "hand_paseo",
+    description: "Run the Paseo CLI on the hand machine to start, message, wait for, or inspect agents that work on the hand's project, for example to ask another provider to review changes. Pass arguments without the leading \"paseo\", as an array; no shell is involved. Allowed subcommands: run, send, wait, logs, inspect, and provider or model queries. Agents started here are attached to this session. Returns combined output and the exit code.",
+    input: z.strictObject({
+      args: z.array(z.string().max(65_536)).min(1).max(256)
+        .describe("Arguments after \"paseo\", e.g. [\"run\", \"--provider\", \"codex\", \"Review the uncommitted changes\"]."),
+      cwd: filePath.optional().describe("Absolute working directory. Defaults to the hand project bound to this session."),
+      timeout_ms: z.number().int().positive().max(540_000).optional()
+        .describe("Timeout in milliseconds. Defaults to 120000, maximum 540000. For long waits, call wait repeatedly with a shorter --timeout."),
+    }),
+  },
+  // L2 负责这一项的说明文字和参数细节。
+  hand_view: {
+    name: "hand_view",
+    description: `View image files on the hand machine. Images are resized on the hand (longest edge ${HAND_VIEW_LIMITS.defaultMaxEdge} pixels by default) and returned as images, not text. Up to ${HAND_VIEW_LIMITS.maxImages} images per call; to review many images, first view them small, then view selected ones larger or crop a region. Animated images show only the first frame.`,
+    input: z.strictObject({
+      images: z.array(z.strictObject({
+        path: filePath,
+        crop: z.strictObject({
+          x: z.number().int().nonnegative(), y: z.number().int().nonnegative(),
+          width: z.number().int().positive(), height: z.number().int().positive(),
+        }).optional().describe("Region of the original image in pixels, applied before resizing."),
+      })).min(1).max(HAND_VIEW_LIMITS.maxImages),
+      max_edge: z.number().int().min(HAND_VIEW_LIMITS.minEdge).max(HAND_VIEW_LIMITS.maxEdge).optional()
+        .describe(`Longest edge in pixels after resizing. Defaults to ${HAND_VIEW_LIMITS.defaultMaxEdge}.`),
+    }),
+  },
 } as const;
 
 export type HandToolName = keyof typeof handTools;
+export const HAND_TOOL_NAMES = Object.keys(handTools) as HandToolName[];
 export type HandToolInput<N extends HandToolName> = z.infer<(typeof handTools)[N]["input"]>;
 export type HandGrepMatch =
   | { path: string }
@@ -87,10 +132,78 @@ export interface HandToolOutputs {
     timedOut: boolean;
     terminationError?: string;
   };
+  hand_paseo: HandToolOutputs["hand_bash"] & {
+    /** 实际执行的子命令，例如 run、wait、provider ls。 */
+    subcommand: string;
+    /** 受限档下替调用方改用了 provider 默认 mode 时为 true。 */
+    modeForced?: true;
+  };
+  hand_view: {
+    /** 与输入顺序一一对应。 */
+    images: Array<
+      | { path: string; etag: string; width: number; height: number; mimeType: HandImageMimeType; notModified?: true; firstFrameOnly?: true }
+      | { path: string; error: string }
+    >;
+  };
+}
+
+/** 一张缩放后的图片。data 是原始字节，不是 base64。 */
+export interface HandToolImage {
+  /** hand 算出的结果标识：原图哈希、尺寸、裁剪、格式和编码器版本共同决定。brain 用它做缓存键。 */
+  etag: string;
+  mimeType: HandImageMimeType;
+  width: number;
+  height: number;
+  data: Uint8Array;
+  /** 放在图片块前面的说明，例如路径和尺寸。 */
+  caption?: string;
+}
+
+/** hand 判定 brain 已缓存的结果没变，只回标识，由 brain 从缓存里取图。 */
+export interface HandToolImageRef {
+  etag: string;
+  notModified: true;
+  caption?: string;
 }
 
 export type HandToolResult<N extends HandToolName = HandToolName> = {
   text: string;
   isError: boolean;
   structured?: HandToolOutputs[N];
+  /**
+   * 只有 hand_view 会产生。hand 端可以含 HandToolImageRef；经 tool.call 传到 brain 后，
+   * brain 用缓存把它们换成完整图片，再交给 MCP。
+   */
+  images?: Array<HandToolImage | HandToolImageRef>;
 };
+
+// ---------- 按会话模式和对端能力确定工具集 ----------
+
+/** 新工具要求对端宣告的能力。没有列出的工具任何版本都有。 */
+export const HAND_TOOL_CAPABILITY: Partial<Record<HandToolName, Capability>> = {
+  hand_paseo: "hand-paseo",
+  hand_view: "hand-view",
+};
+
+/** 旧会话（owner 元数据里没有工具集）的工具，顺序也决定 system prompt 里的列表。 */
+export const LEGACY_HAND_TOOLS: readonly HandToolName[] = ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash"];
+
+/** 镜像模式不给写工具：否则 agent 可能一边改镜像，一边直接改 hand。 */
+const MIRROR_EXCLUDED: ReadonlySet<HandToolName> = new Set(["hand_write", "hand_edit"]);
+
+/**
+ * 会话创建时由 brain 调用一次，结果存进 owner 元数据，之后不再变（中途改工具集会让 prompt 缓存失效）。
+ * 权限级别不影响工具集：hand_bash 总是注册、受限档调用时报错；hand_paseo、hand_view 受限档也提供。
+ * brain 不知道 hand 的权限级别，所以这里也不接收它。
+ */
+export function handToolSet(mode: SessionMode, peerCapabilities: ReadonlySet<string> | readonly string[]): HandToolName[] {
+  const peer = new Set(peerCapabilities);
+  return HAND_TOOL_NAMES.filter((name) => {
+    if (mode === "mirror" && MIRROR_EXCLUDED.has(name)) return false;
+    const required = HAND_TOOL_CAPABILITY[name];
+    return required === undefined || peer.has(required);
+  });
+}
+
+/** 会在 hand 上执行命令的工具。镜像会话里，brain 在它们前后请 hand 同步。 */
+export const HAND_COMMAND_TOOLS: ReadonlySet<HandToolName> = new Set(["hand_bash", "hand_paseo"]);

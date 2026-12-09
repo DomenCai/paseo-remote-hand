@@ -96,6 +96,11 @@ export default function contribute(server: PluginServerContext) {
     hand.setAllowedModels(brainId, allowedModels);
     return null;
   });
+  server.handle(brains.setMirror, ({ brainId, allowMirror, mirrorDefaultStart }) => {
+    // L4 注册 -mirror provider 后，allowMirror 变化时在这里 reloadAfterReply()。
+    hand.setMirror(brainId, allowMirror, mirrorDefaultStart);
+    return null;
+  });
   server.handle(brains.setRelay, ({ brainId, relay }) => { hand.setRelay(brainId, relay); return null; });
   server.handle(brains.setPolicy, ({ brainId, policy }) => { hand.setPolicy(brainId, policy); return null; });
   server.handle(brains.retryDirect, ({ brainId }) => { hand.retryDirect(brainId); return null; });
