@@ -197,19 +197,35 @@ for (const scenario of ["pending", "published", "replaced", "removed"] as const)
   });
 }
 
-test("brain 新建链接的中断没有 inode 证据时保守报冲突", { skip: process.platform === "win32" }, async (t) => {
-  const { store, cache, lease, layout } = await fixture(t);
-  await store.open(lease);
-  const batch: MirrorBatch = { ...lease, batchId: randomUUID(), ops: [
-    { path: "link", expect: absent, next: { type: "symlink", target: "target" } },
-  ] };
-  const file = path.join(layout.root, "link");
-  await symlink("target", file);
-  await writeMirrorJson(path.join(layout.meta, "batches", `${batch.batchId}.json`), { batch, results: [], intent: true });
-  const reloaded = openMirrorStore(layout);
-  assert.deepEqual((await reloaded.apply(batch, cache, signal)).results, ["conflict"]);
-  assert.equal(await fs.readlink(file), "target");
-});
+for (const [scenario, initialTarget, status] of [
+  ["发布前中断", undefined, "applied"],
+  ["发布后、回执前中断", "target", "applied"],
+  ["现场链接指向不同目标", "other", "conflict"],
+] as const) {
+  test(`brain 新建链接的批次重交：${scenario}`, { skip: process.platform === "win32" }, async (t) => {
+    const { store, cache, lease, layout } = await fixture(t);
+    await store.open(lease);
+    const batch: MirrorBatch = { ...lease, batchId: randomUUID(), ops: [
+      { path: "link", expect: absent, next: { type: "symlink", target: "target" } },
+    ] };
+    const file = path.join(layout.root, "link");
+    // 模拟意图已落盘但回执未落盘的现场，按场景留下已创建的链接。
+    await writeMirrorJson(path.join(layout.meta, "batches", `${batch.batchId}.json`), { batch, results: [], intent: true });
+    if (initialTarget) await symlink(initialTarget, file);
+    const before = initialTarget ? await lstat(file, { bigint: true }) : undefined;
+    const reloaded = openMirrorStore(layout);
+    assert.deepEqual(await reloaded.batch(batch.batchId), { state: "paused" });
+    const result = await reloaded.apply(batch, cache, signal);
+    assert.deepEqual(result.results, [status]);
+    assert.deepEqual(await reloaded.batch(batch.batchId), { state: "done", result });
+    assert.equal(await fs.readlink(file), initialTarget ?? "target");
+    if (before) {
+      const after = await lstat(file, { bigint: true });
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.ctimeNs, before.ctimeNs);
+    }
+  });
+}
 
 test("重建 store 从持久意图核对改名提交点，不重新覆盖已提交后恢复旧内容的文件", async (t) => {
   const { store, cache, lease, layout, put } = await fixture(t);

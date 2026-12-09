@@ -197,6 +197,24 @@ test("hand 提交新文件时若目标刚被创建，返回 conflict 且保留�
   assert.deepEqual(await readdir(root), [".git", "new"]);
 });
 
+for (const code of ["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM"]) {
+  test(`hand 无法用硬链接发布时明确报 unsupported：${code}`, async (t) => {
+    const { root, temp } = await fixture(t);
+    const file = path.join(root, "new"), staged = path.join(temp, "download");
+    await writeFile(staged, "from brain");
+    const next = await classifyFile(staged, signal);
+    assert.equal(next.type, "text");
+    const link = t.mock.method(fs, "link", async () => {
+      throw Object.assign(new Error("cannot hard link"), { code });
+    });
+    await assert.rejects(applyToHand(root, [{ path: "new", expect: { type: "absent" }, next, staged }], signal),
+      /mirror\.unsupported: .*hard links required for atomic file creation/);
+    assert.equal(link.mock.callCount(), 1);
+    await assert.rejects(stat(file), { code: "ENOENT" });
+    assert.deepEqual(await readdir(root), [".git"]);
+  });
+}
+
 test("hand 只改内容时保留 0700；改变可执行状态时按本机权限启停", { skip: process.platform === "win32" }, async (t) => {
   const { root, temp } = await fixture(t);
   const file = path.join(root, "private"), staged = path.join(temp, "download");

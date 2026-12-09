@@ -407,6 +407,17 @@ export async function publishNewMirrorFile(staged: string, file: string): Promis
   }
 }
 
+async function publishNewHandFile(staged: string, file: string): Promise<void> {
+  try { await publishNewMirrorFile(staged, file); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "";
+    if (["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM"].includes(code)) {
+      throw mirrorError("unsupported", "The hand filesystem does not support or allow the hard links required for atomic file creation.");
+    }
+    throw error;
+  }
+}
+
 function writebackMode(mode: number, executable: boolean): number {
   const currentExec = mode & 0o111;
   // 已有执行位原样保留；首次开启给 owner，并只给本机 umask 允许且原本可读的组/其他用户。
@@ -457,14 +468,16 @@ export async function applyToHand(root: string, ops: readonly HandApplyOp[], sig
         const latest = await compare(op.expect.type === "absent" ? undefined : mode);
         if (latest) return latest;
         signal.throwIfAborted();
-        if (op.expect.type === "absent") await publishNewMirrorFile(temp, file);
+        if (op.expect.type === "absent") await publishNewHandFile(temp, file);
         else await rename(temp, file);
         return { status: "applied" };
       } finally { await rm(tempDir, { recursive: true, force: true }); }
     };
     const result = await apply().catch((error: unknown): Omit<ApplyResult, "path"> => {
       signal.throwIfAborted();
-      return { status: missingFile(error) || mirrorErrorOf(error)?.code === "conflict" ? "conflict" : "rejected" };
+      const code = mirrorErrorOf(error)?.code;
+      if (code === "unsupported") throw error;
+      return { status: missingFile(error) || code === "conflict" ? "conflict" : "rejected" };
     });
     results.push({ path: op.path, ...result });
   }

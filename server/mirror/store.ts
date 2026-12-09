@@ -312,8 +312,11 @@ async function resumeCreate(file: string, stage: string, createStamp: string | u
 
 async function resumeIntent(op: ApplyOp, file: string, stage: string, stamp: string | undefined, current: ApplyOp["expect"]) {
   if (op.expect.type === "absent" && op.next.type !== "absent") {
-    // symlink 能独占新路径，但不能跨平台用 hard link 发布暂存链接。中断后无 inode 证据，交给重新对账。
-    if (op.next.type === "symlink") return "conflict";
+    // 已有期望目标即可确认；仍无链接则走独占创建，不覆盖并发写入。
+    if (op.next.type === "symlink") {
+      if (current.type === "absent") return undefined;
+      return sameEntryState(current, op.next) ? "applied" : "conflict";
+    }
     return resumeCreate(file, stage, stamp, current, op.next);
   }
   // 替换/删除仍以改名为提交点；暂存文件移出/移入可判断是否已提交。
