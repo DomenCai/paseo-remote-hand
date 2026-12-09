@@ -126,6 +126,8 @@ export const MIRROR_LIMITS = {
   /** 给 512 KiB 流事件信封留余量。 */
   syncReportBytes: 480 * 1024,
   reportPaths: 1000,
+  writebackPaths: 50,
+  writebackPathBytes: 8 * 1024,
   requestedPaths: 32,
   requestedEntries: 2048,
   includedPaths: 2048,
@@ -167,7 +169,7 @@ const MIRROR_ERROR = /^mirror\.([a-z_]+): ([\s\S]*)$/;
 export const MirrorBusinessErrorSchema = z.strictObject({ code: MirrorErrorCodeSchema, detail: z.string().max(500) });
 
 /** 序列化后的 UTF-8 字节数，包含 JSON 转义；shared 不依赖 Node 或浏览器 API。 */
-export function mirrorJsonBytes(value: Record<string, unknown>): number {
+export function mirrorJsonBytes(value: Record<string, unknown> | readonly unknown[] | string): number {
   let bytes = 0;
   for (const char of JSON.stringify(value)) {
     const unit = char.charCodeAt(0);
@@ -233,10 +235,17 @@ export const SyncReportSchema = syncReportFields.refine(validReport, "Invalid sy
   .refine((report) => mirrorJsonBytes(report) <= MIRROR_LIMITS.syncReportBytes, "Sync report exceeds its byte budget.");
 export type SyncReport = z.infer<typeof SyncReportSchema>;
 
+export const AppliedWritebackFilesSchema = z.strictObject({
+  paths: z.array(MirrorPathSchema).max(MIRROR_LIMITS.writebackPaths),
+  total: size,
+}).refine(({ paths, total }) => total >= paths.length && mirrorJsonBytes(paths) <= MIRROR_LIMITS.writebackPathBytes);
+export type AppliedWritebackFiles = z.infer<typeof AppliedWritebackFilesSchema>;
+
 // 字节限额属于传输，不套到 hand 本地记录（包括附加的轮次字段）。
 export const TurnWritebackSchema = syncReportFields.extend({
   // agentId 是 hand Paseo 会话 ID，不是 brain 上的 agentId。
   agentId: z.string().min(1), turnId: z.string().min(1), at: z.iso.datetime(), modelState: WritebackModelStateSchema,
+  appliedFiles: AppliedWritebackFilesSchema.optional(),
 }).refine(validReport, "Invalid writeback counts or status.");
 export type TurnWriteback = z.infer<typeof TurnWritebackSchema>;
 
@@ -379,6 +388,7 @@ export const MirrorSyncEventSchema = z.discriminatedUnion("type", [
 export type MirrorSyncEvent = z.infer<typeof MirrorSyncEventSchema>;
 
 const syncSession = mirror.extend({ agentId: z.string().min(1) });
+const syncTurn = { turnId: z.string().min(1).max(1024).optional() };
 export const mirrorStreams = {
   /**
    * brain MCP 在命令类工具前后请 hand 同步：before_command 推（写回 hand），after_command 拉（hand → 镜像）。
@@ -386,9 +396,9 @@ export const mirrorStreams = {
    */
   "mirror.sync": {
     input: z.discriminatedUnion("reason", [
-      syncSession.extend({ reason: z.literal("before_command"), direction: z.literal("push") }),
+      syncSession.extend({ reason: z.literal("before_command"), direction: z.literal("push"), ...syncTurn }),
       syncSession.extend({ reason: z.literal("after_command"), direction: z.literal("pull") }),
-      syncSession.extend({ reason: z.literal("manual"), sync: HandSyncInputSchema }),
+      syncSession.extend({ reason: z.literal("manual"), sync: HandSyncInputSchema, ...syncTurn }),
     ]),
     event: MirrorSyncEventSchema,
   },

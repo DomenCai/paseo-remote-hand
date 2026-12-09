@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { MIRROR_LIMITS } from "../../shared/mirror.ts";
+import { writebacks } from "../../shared/settings.ts";
 import type { RemoteAgentPort } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
@@ -164,12 +165,19 @@ test("真实镜像回环：首次拉取、命令前写回/后拉取、轮末写�
   const bash = await client.callTool({ name: "hand_bash", arguments: { command: "test \"$(cat base)\" = 'brain edited' && printf from-command > hand-generated" } });
   assert.ok(!bash.isError, JSON.stringify(bash));
   assert.equal(await awaitFile(c.brainPath("hand-generated")), "from-command");
+  await writeFile(c.brainPath("base"), "brain changed twice");
+  await writeFile(c.brainPath("manual"), "manual push");
+  assert.equal((await handSync(client, "push")).isError, false);
+  assert.deepEqual((await hand.mirrors.list(session.id)).turns[0].appliedFiles,
+    { paths: ["base", "manual"], total: 2 });
   await writeFile(c.brainPath("tail"), "brain final");
   await c.record().finish("completed");
   assert.equal((await session.ended(first)).state, "completed");
   assert.equal(await awaitFile(path.join(c.cwd, "tail")), "brain final");
   assert.equal(c.git("diff", "--cached"), "");
   assert.deepEqual((await hand.mirrors.list(session.id)).turns.map(({ status, modelState }) => [status, modelState]), [["written_back", "ended"]]);
+  const page = writebacks.list.output.parse(await hand.mirrors.list(session.id));
+  assert.deepEqual(page.turns[0].appliedFiles, { paths: ["base", "manual", "tail"], total: 3 });
   const second = turnId(await session.prompt("two"));
   const results = [];
   for await (const event of c.initial.brain.open("mirror.sync", { agentId: c.record().handle.id, ...c.identity(), generation: 1, reason: "before_command", direction: "push" })) results.push(event);
@@ -259,6 +267,7 @@ test("断线错过终态、两端重启：从提示和终态证据补推，不�
   assert.equal((await s.ended(id)).state, "completed");
   assert.equal(await awaitFile(path.join(c.cwd, "base")), "brain final while disconnected");
   assert.equal((await hand.mirrors.list(stableAgentId)).turns[0].status, "written_back");
+  assert.deepEqual((await hand.mirrors.list(stableAgentId)).turns[0].appliedFiles, { paths: ["base"], total: 1 });
 });
 
 test("在同一连接上丢失写回数据，自动重新订阅并续接本地意图", { timeout: 12000 }, async (t) => {
@@ -814,4 +823,23 @@ test("hand_sync 的拉取回执丢失时，查询原批次后才持久纳入忽�
   assert.deepEqual((await baseline())!.included, [relative]);
   await c.record().finish("completed");
   await s.ended(turn);
+});
+
+test("轮次写回清单截断展示，保留总数，下一轮不重复记账", { timeout: 12000 }, async (t) => {
+  const c = await setup(t);
+  const hand = c.buildHand();
+  const s = await hand.open();
+  const first = turnId(await s.prompt("one"));
+  const count = MIRROR_LIMITS.writebackPaths + 3;
+  const names = Array.from({ length: count }, (_, i) => `extra-${String(i).padStart(3, "0")}`);
+  await Promise.all(names.map((name) => writeFile(c.brainPath(name), "mirror edit")));
+  await c.record().finish("completed");
+  assert.equal((await s.ended(first)).state, "completed");
+  const page = writebacks.list.output.parse(await hand.mirrors.list(s.id));
+  assert.deepEqual(page.turns[0].appliedFiles, { paths: names.slice(0, MIRROR_LIMITS.writebackPaths), total: count });
+  assert.equal(await readFile(path.join(c.cwd, names.at(-1)!), "utf8"), "mirror edit");
+  const second = turnId(await s.prompt("two"));
+  await c.record().finish("completed");
+  assert.equal((await s.ended(second)).state, "completed");
+  assert.deepEqual((await hand.mirrors.list(s.id)).turns[0].appliedFiles, { paths: [], total: 0 });
 });

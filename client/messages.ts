@@ -151,13 +151,13 @@ export const messages = defineTranslations({
         mirrorNoticeDisk:
           "Source files are stored on the brain's disk; mirroring is not a sandbox.",
         mirrorNoticeGitignore:
-          "Selection follows gitignore rules only (including .git/info/exclude and global excludes); .env and secret files that are not ignored or are already tracked will be synced to the brain.",
+          "Default selection follows Git ignore rules (including .git/info/exclude and global excludes). Tracked or unignored secrets sync to the brain. An explicit hand_sync pull can also include ignored text files.",
         mirrorNoticeRevoke:
           "Revoking a project or disabling mirror stops future syncs and asks the brain to clean up, but cannot guarantee deletion of files already copied.",
         mirrorNoticeBrainBash:
           "Keeping brain native Bash to read-only commands is only a usage convention; the plugin cannot enforce it.",
         mirrorNoticeNoAppend:
-          "Current behavior, pending user confirmation: mirror turns reject follow-up messages while running. Wait for the turn to finish and write back before sending the next message.",
+          "You can send follow-up messages while a mirror turn is running. If writeback is already underway, the message waits for it to finish.",
         projectsSection: "Authorized projects",
         projectsEmpty:
           "No authorized projects yet. Projects are added automatically the first time you use this machine in a workspace.",
@@ -335,13 +335,17 @@ export const messages = defineTranslations({
       },
       writebacks: {
         title: "Mirror writebacks",
-        hint: "Current behavior, pending user confirmation: mirror turns reject follow-up messages while running. Wait for the turn to finish and write back before sending the next message.",
+        hint: "You can send follow-up messages while a mirror turn is running. If writeback is already underway, the message waits for it to finish.",
         loading: "Loading mirror writeback status…",
         loadError: "Unable to load mirror writebacks: {{message}}",
         emptyTitle: "No mirror writebacks",
         emptyDescription:
           "Regular or remote sessions do not record mirror writebacks. Mirror sessions list each turn's model and writeback status here.",
         turnLabel: "Turn {{turnId}}",
+        showFiles: "Show written files ({{count}})",
+        hideFiles: "Hide written files ({{count}})",
+        noWrittenFiles: "No files written back in this turn.",
+        truncatedFiles: "Showing {{shown}} of {{total}} paths.",
         modelStateLabel: "Model",
         writebackStatusLabel: "Writeback",
         endedPendingCallout: "Model finished; waiting to write back to hand",
@@ -494,11 +498,11 @@ export const messages = defineTranslations({
         mirrorNoticeTitle: "镜像会话说明",
         mirrorNoticeDisk: "镜像意味着源码存放在 brain 的磁盘上，它不是沙箱。",
         mirrorNoticeGitignore:
-          "只按 gitignore 选材（含 .git/info/exclude 和全局排除规则）；未被忽略或已被跟踪的 .env 和密钥文件会同步到 brain。",
+          "默认按 Git 忽略规则选材（含 .git/info/exclude 和全局排除规则）；未被忽略或已被跟踪的密钥文件会同步到 brain。hand_sync 也能显式纳入被忽略的文本。",
         mirrorNoticeRevoke:
           "撤销项目授权或关闭允许镜像可停止后续传输，并尽力通知 brain 清理，但不能保证删掉已经复制过去的内容。",
         mirrorNoticeBrainBash: "“brain 原生 Bash 只做只读命令”只是使用约定，插件无法强制。",
-        mirrorNoticeNoAppend: "当前实现，待用户确认：镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
+        mirrorNoticeNoAppend: "镜像运行中可以追加消息；如果已开始写回，消息会等写回结束再发送。",
         projectsSection: "已授权项目",
         projectsEmpty: "暂无已授权项目。在某个工作区首次使用这台机器时会自动加入。",
         projectGrantedAt: "授权于 {{time}}",
@@ -660,13 +664,17 @@ export const messages = defineTranslations({
       },
       writebacks: {
         title: "镜像写回",
-        hint: "当前实现，待用户确认：镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
+        hint: "镜像运行中可以追加消息；如果已开始写回，消息会等写回结束再发送。",
         loading: "正在加载镜像写回状态…",
         loadError: "无法加载镜像写回状态：{{message}}",
         emptyTitle: "暂无镜像写回记录",
         emptyDescription:
           "普通会话或远程模式会话不会产生镜像写回记录；镜像会话开始后，每一轮的模型状态与写回状态会显示在这里。",
         turnLabel: "轮次 {{turnId}}",
+        showFiles: "查看写回文件（{{count}}）",
+        hideFiles: "收起写回文件（{{count}}）",
+        noWrittenFiles: "本轮没有写回文件。",
+        truncatedFiles: "展示 {{shown}} 条，共 {{total}} 条路径。",
         modelStateLabel: "模型状态",
         writebackStatusLabel: "写回状态",
         endedPendingCallout: "模型已答完，待写回 hand",

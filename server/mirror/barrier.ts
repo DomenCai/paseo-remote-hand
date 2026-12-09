@@ -101,6 +101,8 @@ export interface BrainSyncBarrier {
 export interface BrainCommandContext {
   agentId: string;
   deviceId: string;
+  /** brain 调用工具时观察到的轮次，用于归集前推文件。 */
+  turnId?: string;
   /** 同一次工具执行的前后钩子复用同一份租约；过期时 hand 必须拒绝。 */
   mirror: MirrorLease;
   tool: Extract<HandToolName, "hand_bash" | "hand_paseo">;

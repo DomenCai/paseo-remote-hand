@@ -82,6 +82,7 @@ export function MirrorWritebacksPanel({
   const agentId = params.agentId;
 
   const [turns, setTurns] = useState<WritebackTurn[]>([]);
+  const [expandedTurn, setExpandedTurn] = useState<string | null>(null);
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -132,6 +133,7 @@ export function MirrorWritebacksPanel({
     if (prevAgentIdRef.current !== agentId) {
       prevAgentIdRef.current = agentId;
       setTurns([]);
+      setExpandedTurn(null);
       setNextCursor(undefined);
       setHasLoaded(false);
       setError(null);
@@ -222,6 +224,8 @@ export function MirrorWritebacksPanel({
             {turns.map((turn) => {
               const endedPending = turn.modelState === "ended" && turn.status === "pending";
               const unknownModel = turn.modelState === "unknown";
+              const files = turn.appliedFiles;
+              const expanded = expandedTurn === turn.turnId;
 
               return (
                 <View
@@ -304,6 +308,39 @@ export function MirrorWritebacksPanel({
                       </Text>
                     </View>
                   ) : null}
+
+                  {files && (files.total === 0 ? (
+                    <Text style={[styles.fileText, { color: theme.colors.foregroundMuted }]}>
+                      {t("writebacks.noWrittenFiles")}
+                    </Text>
+                  ) : (
+                    <View style={styles.files}>
+                      <View style={styles.fileAction}>
+                        <ActionButton
+                          label={t(expanded ? "writebacks.hideFiles" : "writebacks.showFiles", { count: files.total })}
+                          icon={expanded ? "ChevronUp" : "ChevronDown"}
+                          theme={theme}
+                          variant="outline"
+                          compact
+                          onPress={() => setExpandedTurn(expanded ? null : turn.turnId)}
+                        />
+                      </View>
+                      {expanded && (
+                        <View style={styles.files}>
+                          {files.paths.map((path) => (
+                            <Text key={path} selectable style={[styles.fileText, { color: theme.colors.foreground }]}>
+                              {path}
+                            </Text>
+                          ))}
+                          {files.total > files.paths.length && (
+                            <Text style={[styles.fileText, { color: theme.colors.foregroundMuted }]}>
+                              {t("writebacks.truncatedFiles", { shown: files.paths.length, total: files.total })}
+                            </Text>
+                          )}
+                        </View>
+                      )}
+                    </View>
+                  ))}
 
                   {turn.message ? (
                     <Text
@@ -411,6 +448,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 8,
   },
+  files: { gap: 6 },
+  fileAction: { alignItems: "flex-start" },
+  fileText: { fontSize: 12, lineHeight: 17 },
   footer: {
     alignItems: "center",
     paddingTop: 4,

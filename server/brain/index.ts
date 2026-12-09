@@ -211,7 +211,10 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     const { deviceId, handCwd, handPlatform, mirror } = owner;
     return barrier.placeMirror({ deviceId, handCwd, handPlatform, mirror: mirror!, ...(summary && { summary }) });
   }
-  const links = new Map<string, { port: RemoteAgentPort; signal: AbortSignal; close: () => void }>();
+  const links = new Map<string, {
+    port: RemoteAgentPort; signal: AbortSignal; close: () => void;
+    activeTurn(agentId: string): Promise<string | undefined>;
+  }>();
   const acceptingPrompts = new Set<string>();
   const activeTools = new Map<string, Set<AbortController>>();
   const stopping = new Set<string>();
@@ -262,7 +265,8 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         const sync = handTools.hand_sync.input.safeParse(input);
         if (!sync.success) return { text: sync.error.issues[0].message, isError: true };
         const mirror = await barrier.currentLease({ deviceId, mirror: session.mirror, signal: callSignal });
-        return await runHandSync({ agentId, mirror, port: link.port, signal: callSignal }, sync.data);
+        const turnId = sync.data.op === "push" ? await link.activeTurn(agentId) : undefined;
+        return await runHandSync({ agentId, mirror, port: link.port, signal: callSignal, turnId }, sync.data);
       }
       const known = view ? viewCache.known(deviceId, view) : [];
       let command: BrainCommandContext | undefined;
@@ -271,7 +275,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         try {
           const mirror = await barrier.currentLease({ deviceId, mirror: identity, signal: callSignal });
           callSignal.throwIfAborted();
-          command = { agentId, deviceId, mirror, tool: name as BrainCommandContext["tool"], input, port: link.port, signal: callSignal };
+          command = { agentId, deviceId, mirror, turnId: await link.activeTurn(agentId), tool: name as BrainCommandContext["tool"], input, port: link.port, signal: callSignal };
           const blocked = await barrier.beforeHandCommand(command);
           callSignal.throwIfAborted();
           if (blocked) return { text: blocked.error, isError: true };
@@ -333,7 +337,13 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     const lifetime = new AbortController();
     const signal = AbortSignal.any([port.signal, lifetime.signal]);
     const removers: (() => void)[] = [];
-    const link = { port, signal, close };
+    const getPaseo = () => typeof paseo === "function" ? paseo() : paseo;
+    const link = { port, signal, close, async activeTurn(id: string) {
+      // 宿主快照可确认工具调用时的轮次，避免 hand 尚未收到事件时归到上一轮。
+      try { return (await (await getPaseo()).agents.ref(id).refresh())?.agent.activeTurn?.turnId; }
+      catch { return undefined; } // 仍可用 hand 已确认的轮次，宿主查询失败不拦截 CAS。
+    } };
+
     function close() {
       if (lifetime.signal.aborted) return;
       lifetime.abort();
@@ -343,8 +353,6 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     }
     links.set(deviceId, link);
     port.signal.addEventListener("abort", close, { once: true });
-
-    const getPaseo = () => typeof paseo === "function" ? paseo() : paseo;
     void (async () => resyncShown(await getPaseo()))()
       .catch((error) => console.error(`Remote hand could not count running sessions: ${errorMessage(error)}`));
 

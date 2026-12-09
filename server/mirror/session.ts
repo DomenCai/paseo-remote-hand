@@ -8,7 +8,7 @@ import { z } from "zod";
 import {
   ApplyOpSchema, EntryStateSchema, MIRROR_LIMITS, MirrorBatchSchema, MirrorLeaseSchema, MirrorPathSchema, TurnWritebackSchema,
   mirrorJsonBytes, mirrorStreams, sameEntryState, type ApplyOp, type ApplyResult, type BatchResult, type EntryState, type MirrorBatch,
-  type HandSyncInput, type MirrorLease, type SyncReport, type TurnWriteback,
+  type AppliedWritebackFiles, type HandSyncInput, type MirrorLease, type SyncReport, type TurnWriteback,
 } from "../../shared/mirror.ts";
 import { remoteAgentEvents, type RemoteAgentPort, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
 import { RequestNotSent } from "../frames.ts";
@@ -20,7 +20,7 @@ import { observedSide, reconcile } from "./reconcile.ts";
 import { applyToHand, checkIgnored, confirmHandAbsent, gitState, inspectLeaf, isGitWorktree, mirrorLeaf, readHandBlob, selectFiles, selectRequested, statIfPresent, statKey } from "./source.ts";
 import { applyOnBrain, downloadFromBrain, fetchBrainManifest, sendMetadata, uploadBlobs } from "./transfer.ts";
 
-type Context = HandSessionContext & { agentId?: string };
+type Context = HandSessionContext & { agentId?: string; turnId?: string };
 type ReceiptContext = Parameters<HandSyncBarrier["afterPrompt"]>[0];
 type SyncInput = z.output<typeof mirrorStreams["mirror.sync"]["input"]>;
 type CommandSync = Exclude<SyncInput, { reason: "manual" }>;
@@ -44,6 +44,7 @@ const recordSchema = z.strictObject({
   upload: z.strictObject({ batch: MirrorBatchSchema, next: z.array(EntryStateSchema),
     include: z.array(MirrorPathSchema).max(MIRROR_LIMITS.applyOps).optional() }).optional(),
   local: z.array(localOpSchema).min(1).max(MIRROR_LIMITS.applyOps).optional(),
+  localTurnId: id.optional(),
 });
 const logSchema = z.strictObject({
   mirrors: z.array(recordSchema),
@@ -56,6 +57,8 @@ const logSchema = z.strictObject({
     agentId: id, lease: MirrorLeaseSchema, report: TurnWritebackSchema,
     // 宿主终态与向 hand 交付的终态分开；写回报告与最终事件在同一次原子更新中提交。
     ending: endingSchema.optional(), delivered: endingSchema.optional(),
+    // 未结束时保留完整集合去重；交付终态时只存有界清单和精确总数。
+    applied: z.array(MirrorPathSchema).optional(),
   })),
 });
 type Log = z.output<typeof logSchema>;
@@ -78,6 +81,18 @@ function writeback(agentId: string, turnId: string, modelState: TurnWriteback["m
     notWrittenBack: report.notWrittenBack.slice(0, MIRROR_LIMITS.reportPaths),
     notWrittenBackCount: report.notWrittenBackCount ?? report.notWrittenBack.length,
   };
+}
+
+function summarizeApplied(applied: readonly string[]): AppliedWritebackFiles {
+  const paths: string[] = [];
+  let bytes = 2; // JSON 数组的括号
+  for (const p of applied) {
+    const cost = mirrorJsonBytes(p) + (paths.length ? 1 : 0);
+    if (paths.length === MIRROR_LIMITS.writebackPaths || bytes + cost > MIRROR_LIMITS.writebackPathBytes) break;
+    paths.push(p);
+    bytes += cost;
+  }
+  return { paths, total: applied.length };
 }
 
 function statusText(report: SyncReport) {
@@ -285,11 +300,25 @@ export function createHandMirrorSessions(dir: string, access: {
     base.branch !== now.branch || (base.branch === null && base.head !== now.head);
   const drift = () => mirrorError("branch_drift", "The hand switched branches while brain changes were pending. Return to the original branch before writeback.");
 
-  async function localReceipt(context: Context, lease: MirrorLease, ops: NonNullable<MirrorRecord["local"]>): Promise<ApplyResult[]> {
+  function noteApplied(log: Log, context: Context, lease: MirrorLease, turnId: string, paths: readonly string[]) {
+    if (!context.agentId || !paths.length) return;
+    let turn = resultOf(log, context.sessionId, turnId);
+    // 工具可能早于提示回执。只有当前会话已有待确认的提示，才接受 brain 观察到的新轮次。
+    if (!turn && log.prompts.some((p) => p.sessionId === context.sessionId && p.agentId === context.agentId &&
+        !p.receipt && leaseMatches(p.lease, lease))) {
+      turn = { agentId: context.agentId, lease, report: writeback(context.sessionId, turnId, "active", empty("pending")) };
+      log.turns.push(turn);
+    }
+    if (turn && !turn.delivered && turn.agentId === context.agentId && leaseMatches(turn.lease, lease))
+      turn.applied = [...new Set([...(turn.applied ?? []), ...paths])];
+  }
+
+  async function localReceipt(context: Context, lease: MirrorLease, ops: NonNullable<MirrorRecord["local"]>, turnId?: string, fresh = false): Promise<ApplyResult[]> {
     const { cwd, port, signal } = context;
     const baseline = await baselines.load(lease.mirrorId);
     if (!baseline || branchChanged(baseline.git, await gitState(cwd, signal))) throw drift();
     const results = new Map<string, ApplyResult>();
+    const applied: string[] = [];
     const pending: { op: ApplyOp; before: string | null; leaf: string }[] = [];
     for (const { op, before } of ops) {
       signal.throwIfAborted();
@@ -299,6 +328,7 @@ export function createHandMirrorSessions(dir: string, access: {
       if (typeof actual !== "string" && sameEntryState(actual, op.next)) {
         // 中断恰在本地原子改名之后；只补确认，不反复发布。
         results.set(op.path, { path: op.path, status: "applied" });
+        if (!fresh) applied.push(op.path);
       } else if (typeof actual !== "string" && sameEntryState(actual, op.expect) && (info ? statKey(info) : null) === before) {
         pending.push({ op, before, leaf });
       } else results.set(op.path, { path: op.path, status: "conflict" });
@@ -313,13 +343,25 @@ export function createHandMirrorSessions(dir: string, access: {
         if ((info ? statKey(info) : null) === before) safe.push({ ...op, staged: staged.get(op.path) });
         else results.set(op.path, { path: op.path, status: "conflict" });
       }
-      if (safe.length) for (const result of await applyToHand(cwd, safe, signal, new Set(baseline.included))) results.set(result.path, result);
+      if (safe.length) for (const result of await applyToHand(cwd, safe, signal, new Set(baseline.included))) {
+        results.set(result.path, result);
+        if (result.status === "applied") applied.push(result.path);
+      }
     } finally {
       const first = staged.values().next().value;
       if (first) await rm(path.dirname(first), { recursive: true, force: true });
     }
+    // 先保存已应用的路径，再推进基线、清除意图；重做时按路径去重。
+    if (turnId && applied.length) await update((log) => {
+      current(log, context, lease);
+      noteApplied(log, context, lease, turnId, applied);
+    });
     await baselines.advance(lease.mirrorId, ops.flatMap(({ op }) => results.get(op.path)?.status === "applied" ? [{ path: op.path, state: op.next }] : []));
-    await update((log) => { delete current(log, context, lease).local; });
+    await update((log) => {
+      const record = current(log, context, lease);
+      delete record.local;
+      delete record.localTurnId;
+    });
     return ops.map(({ op }) => results.get(op.path)!);
   }
 
@@ -380,7 +422,7 @@ export function createHandMirrorSessions(dir: string, access: {
       account(report, result);
       if (result.status !== "applied") seen.add(result.path);
     }
-    if (record.local) for (const result of await localReceipt(context, lease, record.local)) {
+    if (record.local) for (const result of await localReceipt(context, lease, record.local, record.localTurnId)) {
       account(report, result);
       if (result.status !== "applied") seen.add(result.path);
     }
@@ -432,8 +474,12 @@ export function createHandMirrorSessions(dir: string, access: {
         const info = await statIfPresent(await mirrorLeaf(cwd, op.path));
         local.push({ op, before: info ? statKey(info) : null });
       }
-      await update((log) => { current(log, context, lease).local = local; });
-      for (const result of await localReceipt(context, lease, local)) {
+      await update((log) => {
+        const record = current(log, context, lease);
+        record.local = local;
+        record.localTurnId = context.turnId;
+      });
+      for (const result of await localReceipt(context, lease, local, context.turnId, true)) {
         account(report, result);
         dirty ||= result.status !== "applied";
       }
@@ -564,7 +610,7 @@ export function createHandMirrorSessions(dir: string, access: {
     });
     if (saved.delivered) return saved.delivered;
     let report: SyncReport;
-    try { ({ report } = await authorized(context, (live) => sync(live, lease, "push"))); }
+    try { ({ report } = await authorized(context, (live) => sync({ ...live, turnId: ending.turnId }, lease, "push"))); }
     catch (error) {
       const known = mirrorErrorOf(error);
       if (!known || known.code === "busy") throw error; // 断线、I/O 或在途批次：重新订阅后续接。
@@ -577,7 +623,8 @@ export function createHandMirrorSessions(dir: string, access: {
     await update((log) => {
       const record = current(log, context, lease);
       const turn = resultOf(log, sessionId, ending.turnId)!;
-      turn.report = writeback(sessionId, ending.turnId, "ended", report, turn.report.at);
+      turn.report = { ...writeback(sessionId, ending.turnId, "ended", report, turn.report.at), appliedFiles: summarizeApplied(turn.applied ?? []) };
+      delete turn.applied;
       turn.delivered = delivered;
       if (report.status !== "written_back") record.dirty = true;
       releaseWriter(log, record);
@@ -662,7 +709,7 @@ export function createHandMirrorSessions(dir: string, access: {
           if (owned.upload || owned.local) await authorized(context, async (live) => {
             const { lease, upload, local } = owned;
             if (upload) await uploadReceipt(live, lease, upload);
-            if (local) await localReceipt(live, lease, local);
+            if (local) await localReceipt(live, lease, local, owned.localTurnId);
           }).catch((error: unknown) => { if (!mirrorErrorOf(error)) throw error; });
           const statuses = new Map<string, { state: "active" | "ended"; outcome?: "completed" | "failed" | "canceled" }>();
           for (const p of log.prompts.filter((p) => p.sessionId === context.sessionId && p.agentId === context.agentId && leaseMatches(p.lease, owned.lease))) {
@@ -796,8 +843,11 @@ export function createHandMirrorSessions(dir: string, access: {
       const all = (await readLog()).turns.filter((t) => t.report.agentId === agentId);
       const offset = cursor === undefined ? all.length : all.findIndex((t) => t.report.turnId === cursor);
       if (offset < 0) return { turns: [] };
-      const turns = all.slice(Math.max(0, offset - 50), offset).reverse().map(({ report: { agentId, turnId, at, modelState, status, message } }) =>
-        ({ agentId, turnId, at, modelState, status, message }));
+      const turns = all.slice(Math.max(0, offset - 50), offset).reverse().map(({ applied, report }) => {
+        const { agentId, turnId, at, modelState, status, message } = report;
+        const appliedFiles = applied ? summarizeApplied(applied) : report.appliedFiles;
+        return { agentId, turnId, at, modelState, status, message, ...(appliedFiles && { appliedFiles }) };
+      });
       return { turns, ...(offset > 50 && { nextCursor: turns.at(-1)?.turnId }) };
     },
   };

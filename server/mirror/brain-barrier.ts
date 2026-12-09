@@ -41,9 +41,11 @@ function needsSync({ tool, input }: BrainCommandContext, direction: "push" | "pu
 }
 
 async function sync(context: BrainCommandContext, direction: "push" | "pull"): Promise<SyncReport> {
-  const { agentId, mirror, port, signal } = context;
+  const { agentId, mirror, port, signal, turnId } = context;
   const method = mirrorStreams["mirror.sync"];
-  const params = { agentId, ...mirror, direction, reason: direction === "push" ? "before_command" : "after_command" };
+  const params = direction === "push"
+    ? { agentId, ...mirror, direction, reason: "before_command", turnId }
+    : { agentId, ...mirror, direction, reason: "after_command" };
   for await (const data of port.open("mirror.sync", toRemoteJson(method.input.parse(params)), signal)) {
     const event = method.event.parse(data);
     if (event.type === "result") return event.report;
@@ -51,9 +53,9 @@ async function sync(context: BrainCommandContext, direction: "push" | "pull"): P
   throw new Error("Mirror sync ended without a result.");
 }
 
-export async function runHandSync({ agentId, mirror, port, signal }: Pick<BrainCommandContext, "agentId" | "mirror" | "port" | "signal">, sync: HandSyncInput) {
+export async function runHandSync({ agentId, mirror, port, signal, turnId }: Pick<BrainCommandContext, "agentId" | "mirror" | "port" | "signal" | "turnId">, sync: HandSyncInput) {
   const method = mirrorStreams["mirror.sync"];
-  const params = method.input.parse({ agentId, ...mirror, reason: "manual", sync });
+  const params = method.input.parse({ agentId, ...mirror, reason: "manual", sync, turnId });
   for await (const data of port.open("mirror.sync", toRemoteJson(params), signal)) {
     const event = method.event.parse(data);
     if (event.type === "manual_result") return { text: event.text, isError: event.isError };

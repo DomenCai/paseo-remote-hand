@@ -487,7 +487,8 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     const session = [...sessions].find((s) => s.brainId === brainId && s.agentId === input.agentId &&
       s.mode === "mirror" && s.mirror?.mirrorId === input.mirrorId);
     const context = session && bindings.get(brainId)?.port === port
-      ? { ...hookContext(session, port, AbortSignal.any([incoming, port.signal, bound, session.lifetime.signal])), agentId: input.agentId }
+      ? { ...hookContext(session, port, AbortSignal.any([incoming, port.signal, bound, session.lifetime.signal])),
+        agentId: input.agentId, turnId: ("turnId" in input && input.turnId) || session.lastAcceptedTurn || session.activeTurn }
       : undefined;
     if (input.reason === "manual") {
       const result = context && mirrors ? await mirrors.syncManual(context, input)

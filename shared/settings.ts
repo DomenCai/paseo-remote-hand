@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { WritebackModelStateSchema, WritebackStatusSchema } from "./mirror.ts";
+import { AppliedWritebackFilesSchema, WritebackModelStateSchema, WritebackStatusSchema } from "./mirror.ts";
 
 export const DEFAULT_RELAY = "relay.paseo.sh:443";
 
@@ -239,6 +239,7 @@ export const writebacks = {
       turns: z.array(z.strictObject({
         agentId: nonEmptyString, turnId: nonEmptyString, at: timestamp,
         modelState: WritebackModelStateSchema, status: WritebackStatusSchema, message: z.string().max(2000).optional(),
+        appliedFiles: AppliedWritebackFilesSchema.optional(),
       })).max(50),
       nextCursor: nonEmptyString.max(1024).optional(),
     }),
