@@ -442,7 +442,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     const session = [...sessions].find((candidate) => candidate.brainId === brainId && candidate.agentId === agentId);
     if (!session || bindings.get(brainId)?.port !== port) throw new Error("This tool call does not belong to an open hand session.");
     // 按会话模式复核：镜像会话不接受 hand_write、hand_edit。
-    if (!handToolSet(session.mode).includes(name)) {
+    if (name === "hand_sync" || !handToolSet(session.mode).includes(name)) {
       yield toRemoteJson(remoteToolEvents.parse({ type: "result", text: `${name} is not available in this hand session.`, isError: true }));
       return;
     }
@@ -486,10 +486,18 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     const input = method.input.parse(params);
     const session = [...sessions].find((s) => s.brainId === brainId && s.agentId === input.agentId &&
       s.mode === "mirror" && s.mirror?.mirrorId === input.mirrorId);
-    const report = session && bindings.get(brainId)?.port === port && mirrors
-      ? await mirrors.syncCommand({ ...hookContext(session, port, AbortSignal.any([incoming, port.signal, bound, session.lifetime.signal])), agentId: input.agentId }, input)
-      : { status: "failed" as const, conflicts: [], notWrittenBack: [], error: { code: "not_authorized" as const, detail: "No matching hand mirror session." } };
-    yield toRemoteJson(method.event.parse({ type: "result", report: boundedSyncReport(report) }));
+    const context = session && bindings.get(brainId)?.port === port
+      ? { ...hookContext(session, port, AbortSignal.any([incoming, port.signal, bound, session.lifetime.signal])), agentId: input.agentId }
+      : undefined;
+    if (input.reason === "manual") {
+      const result = context && mirrors ? await mirrors.syncManual(context, input)
+        : { isError: true, text: "No matching hand mirror session." };
+      yield toRemoteJson(method.event.parse({ type: "manual_result", ...result }));
+    } else {
+      const report = context && mirrors ? await mirrors.syncCommand(context, input)
+        : { status: "failed" as const, conflicts: [], notWrittenBack: [], error: { code: "not_authorized" as const, detail: "No matching hand mirror session." } };
+      yield toRemoteJson(method.event.parse({ type: "result", report: boundedSyncReport(report) }));
+    }
   }
 
   function reconcileDirectory() {

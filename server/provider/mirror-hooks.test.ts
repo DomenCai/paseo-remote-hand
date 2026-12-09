@@ -215,7 +215,7 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   assert.deepEqual(ownerOf(record).mirror, { mirrorId: mirror.mirrorId });
   const prompt = record.opts.config.systemPrompt ?? "";
   assert.match(prompt, /^MIRROR CONTEXT\nUse native tools such as Read, Edit, and Grep/);
-  assert.match(prompt, /hand_read, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view\./);
+  assert.match(prompt, /hand_read, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view, hand_sync\./);
   assert.doesNotMatch(prompt, /Use only these tools/);
   const row = (record.handle.timeline as unknown as { refetch: () => Promise<{ entries: { item: { type: string; text?: string } }[] }> });
   const [message] = (await row.refetch()).entries;
@@ -226,7 +226,7 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
 
   const client = await mcpClient(t, record.launch!);
   const names = (await client.listTools()).tools.map(({ name }) => name);
-  assert.deepEqual(names, ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view"]);
+  assert.deepEqual(names, ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view", "hand_sync"]);
   const bash = await client.callTool({ name: "hand_bash", arguments: { command: process.platform === "win32" ? "Write-Output ran" : "printf ran" } });
   assert.match((bash.content as { text: string }[])[0].text, /ran[\s\S]*\n\npulled 0 files$/);
   await client.callTool({ name: "hand_glob", arguments: { pattern: "*" } });

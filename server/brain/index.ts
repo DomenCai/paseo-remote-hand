@@ -18,7 +18,7 @@ import { isHandProviderId } from "../../shared/settings.ts";
 import { ProtocolError } from "../frames.ts";
 import { absolutePath } from "../hand-tools/paths.ts";
 import { noopBrainSyncBarrier, type BrainCommandContext, type BrainSyncBarrier } from "../mirror/barrier.ts";
-import { brainMirrorJournal, mirrorOutcome } from "../mirror/brain-barrier.ts";
+import { brainMirrorJournal, mirrorOutcome, runHandSync } from "../mirror/brain-barrier.ts";
 import { createMirrorRequestHandlers } from "../mirror/brain-service.ts";
 import { mirrorError } from "../mirror/errors.ts";
 import { errorMessage, toRemoteJson } from "../remote-agent-stream.ts";
@@ -85,7 +85,9 @@ function toolInstructions(mode: HandMcpSession["mode"], tools: readonly HandTool
     "Use the hand for git, builds, tests, and project-related Paseo commands. " +
     "Use hand read tools for files outside the mirror or to check the hand version. " +
     `The ${handMcpName} MCP server provides: ${tools.join(", ")}. ` +
-    "Use the hand computer's absolute paths and shell syntax for those tools. Do not automatically retry commands with unknown results.";
+    (tools.includes("hand_sync") ? "Use project-relative paths for hand_sync, and hand absolute paths and shell syntax for the other tools. " :
+      "Use the hand computer's absolute paths and shell syntax for those tools. ") + "Do not automatically retry commands with unknown results." +
+    (tools.includes("hand_sync") ? " Use hand_sync to pull ignored generated text or pull after a hand_paseo --no-wait agent has finished. hand_paseo wait already pulls." : "");
 }
 
 // 目录、思考档位和新建校验共用同一份读取结果；agent.catalog 不带档位，见 shared/remote-agent.ts。
@@ -255,6 +257,13 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
     // 镜像会话里，命令类工具前推后拉。远程会话不经过钩子。
     const view = name === "hand_view" ? handTools.hand_view.input.safeParse(input).data : undefined;
     try {
+      if (name === "hand_sync") {
+        if (session.mode !== "mirror" || !session.mirror) return { text: "hand_sync requires a mirror session.", isError: true };
+        const sync = handTools.hand_sync.input.safeParse(input);
+        if (!sync.success) return { text: sync.error.issues[0].message, isError: true };
+        const mirror = await barrier.currentLease({ deviceId, mirror: session.mirror, signal: callSignal });
+        return await runHandSync({ agentId, mirror, port: link.port, signal: callSignal }, sync.data);
+      }
       const known = view ? viewCache.known(deviceId, view) : [];
       let command: BrainCommandContext | undefined;
       if (session.mode === "mirror" && session.mirror && HAND_COMMAND_TOOLS.has(name)) {

@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import fs, { chmod, copyFile, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
+import fs, { chmod, copyFile, lstat, mkdir, mkdtemp, open, opendir, readdir, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
 import path from "node:path";
-import { isMirrorPath, sameEntryState, type ApplyOp, type ApplyResult, type EntryState, type ManifestEntry, type MirrorScan, type MirrorSkip, type MirrorSkipReason, type MirrorSummary } from "../../shared/mirror.ts";
+import { isMirrorPath, MIRROR_LIMITS, sameEntryState, type ApplyOp, type ApplyResult, type EntryState, type ManifestEntry, type MirrorScan, type MirrorSkip, type MirrorSkipReason, type MirrorSummary } from "../../shared/mirror.ts";
 import { mirrorError, mirrorErrorOf } from "./errors.ts";
 import { MIRROR_CONFLICT_DIR } from "./layout.ts";
 import { isObservedDirectory, observedDirectoryDetail } from "./reconcile.ts";
@@ -86,7 +86,8 @@ export async function mirrorLeaf(root: string, relative: string, createParents =
       info = await statIfPresent(next);
     }
     if (!info) break;
-    if (!info.isDirectory() || await realpath(next) !== next) throw mirrorError("invalid", "Path has an unsafe ancestor.");
+    if (!info.isDirectory() || await realpath(next) !== next || await statIfPresent(path.join(next, ".git")))
+      throw mirrorError("invalid", "Path has an unsafe ancestor or crosses a nested Git worktree.");
     current = next;
   }
   return path.join(root, ...parts);
@@ -133,7 +134,7 @@ export function statKey(info: Stats): string {
 }
 
 /** 只对普通文件读流，保留原始字节并确认读取期间没有换 inode、改权限或修改内容。 */
-export async function classifyFile(file: string, signal: AbortSignal): Promise<EntryState> {
+export async function classifyFile(file: string, signal: AbortSignal, maxBytes = Infinity): Promise<EntryState> {
   signal.throwIfAborted();
   const initial = await statIfPresent(file);
   if (!initial) return absent;
@@ -142,6 +143,8 @@ export async function classifyFile(file: string, signal: AbortSignal): Promise<E
   try {
     const before = await fd.stat();
     if (!before.isFile() || statKey(before) !== statKey(initial)) throw mirrorError("conflict", "File changed while opening it.");
+    const overLimit = () => mirrorError("limit", "File exceeds the remaining text byte limit.");
+    if (before.size > maxBytes) throw overLimit();
     const hash = createHash("sha256"), utf8 = decoder(), buffer = Buffer.allocUnsafe(64 * 1024);
     let binary = false, count = 0;
     for (;;) {
@@ -149,6 +152,7 @@ export async function classifyFile(file: string, signal: AbortSignal): Promise<E
       const { bytesRead } = await fd.read(buffer);
       if (bytesRead === 0) break;
       count += bytesRead;
+      if (count > maxBytes) throw overLimit();
       const bytes = buffer.subarray(0, bytesRead);
       if (bytes.includes(0)) { binary = true; break; }
       try { utf8.decode(bytes, { stream: true }); }
@@ -228,7 +232,7 @@ function coveringPrefix(relative: string, prefixes: ReadonlySet<string>): string
 }
 
 /** 选材后再观察文件；git 的缺项（ignored、漏扫、范围外）本身不能作为删除证据。 */
-export async function selectFiles(root: string, options: { maxTotalBytes: number; signal: AbortSignal }): Promise<Selection> {
+export async function selectFiles(root: string, options: { maxTotalBytes: number; signal: AbortSignal; included?: ReadonlySet<string> }): Promise<Selection> {
   const { signal, maxTotalBytes } = options;
   if (!await isGitWorktree(root, signal)) throw mirrorError("not_git", "Use remote mode for a non-Git workspace.");
   root = await realpath(root);
@@ -251,6 +255,8 @@ export async function selectFiles(root: string, options: { maxTotalBytes: number
       candidates.add(relative.replace(/\/$/, ""));
     } catch { skip(bytes.toString(), "invalid_name"); }
   }
+  const extras = new Set([...options.included ?? []].filter((relative) => !candidates.has(relative)));
+  for (const relative of extras) candidates.add(relative);
   const collisions = caseConflicts(candidates), entries: ManifestEntry[] = [];
   const blocked = new Set<string>();
   let textFiles = 0, textBytes = 0;
@@ -277,6 +283,7 @@ export async function selectFiles(root: string, options: { maxTotalBytes: number
             blocked.add(prefix);
             break;
           }
+          if (await statIfPresent(path.join(parent, ".git"))) { skip(prefix, "submodule"); blocked.add(prefix); break; }
           if (!readableDirectory(info)) throw mirrorError("invalid", "Unreadable directory.");
         } catch { skip(prefix, "unreadable"); blocked.add(prefix); break; }
       }
@@ -290,6 +297,7 @@ export async function selectFiles(root: string, options: { maxTotalBytes: number
         skips.set(relative, { path: relative, reason: "special", detail: observedDirectoryDetail });
         continue;
       }
+      if (extras.has(relative) && info?.isSymbolicLink()) { skip(relative, "special"); continue; }
       const state = await inspectLeaf(root, file, info, signal);
       if (typeof state === "string") skip(relative, state);
       else if (state.type === "absent" && sparse.has(relative)) skip(relative, "unreadable");
@@ -305,6 +313,99 @@ export async function selectFiles(root: string, options: { maxTotalBytes: number
   const counts: MirrorSummary["skipped"] = {};
   for (const { reason } of skipped) counts[reason] = (counts[reason] ?? 0) + 1;
   return { root, entries, skipped, summary: { textFiles, textBytes, skipped: counts, git: gitInfo } };
+}
+
+export type RequestedSkip = { path: string; reason: MirrorSkipReason | "not_text" | "not_found" | "entry_limit" | "size_limit" | "inclusion_limit" };
+
+/** 仅显式 pull 使用。只走实际目录，不跟随链接；普通选择集继续负责全量大小和删除证据。 */
+export async function selectRequested(
+  selection: Selection, paths: readonly string[], included: ReadonlySet<string>, signal: AbortSignal,
+): Promise<{ selection: Selection; paths: Set<string>; extra: Set<string>; skipped: RequestedSkip[] }> {
+  const { root } = selection;
+  const { links } = await gitIndexScope(root, signal);
+  const known = new Map(selection.entries.map((entry) => [entry.path, entry]));
+  const blocked = new Map(selection.skipped.filter((skip) => !isObservedDirectory(skip)).map((skip) => [skip.path, skip.reason]));
+  const blockedPaths = new Set(blocked.keys());
+  const selected = new Set<string>();
+  const extra = new Map<string, ManifestEntry>();
+  const skipped = new Map<string, RequestedSkip>();
+  const visited = new Set<string>();
+  let entriesLeft = MIRROR_LIMITS.requestedEntries;
+  let requestBytesLeft = MIRROR_LIMITS.defaultTotalBytes;
+  let totalBytesLeft = MIRROR_LIMITS.defaultTotalBytes - selection.summary.textBytes;
+  const skip = (p: string, reason: RequestedSkip["reason"]) => { skipped.set(p, { path: p, reason }); };
+
+  async function visit(relative: string, explicit: boolean) {
+    if (visited.has(relative)) return;
+    visited.add(relative);
+    signal.throwIfAborted();
+    if (coveringPrefix(relative, links)) return skip(relative, "submodule");
+    if (!usablePath(relative) || isConflictPath(relative)) return skip(relative, "invalid_name");
+    if (isExecConfig(relative)) return skip(relative, "exec_config");
+    const prefix = coveringPrefix(relative, blockedPaths);
+    if (prefix) return skip(relative, blocked.get(prefix)!);
+    try {
+      if (explicit) {
+        let dir = root;
+        for (const part of relative.split("/")) {
+          const parent = await statIfPresent(dir);
+          if (!parent) break;
+          if (!parent.isDirectory() || await realpath(dir) !== dir) return skip(relative, "symlink_outside");
+          if (dir !== root && await statIfPresent(path.join(dir, ".git"))) return skip(relative, "submodule");
+          await checkCase(dir, part);
+          dir = path.join(dir, part);
+        }
+      }
+      const file = await mirrorLeaf(root, relative);
+      const info = await statIfPresent(file);
+      if (!info) return skip(relative, "not_found");
+      if (info.isSymbolicLink()) return skip(relative, "not_text");
+      if (info.isDirectory()) {
+        if (await realpath(file) !== file || !readableDirectory(info)) return skip(relative, "unreadable");
+        if (await statIfPresent(path.join(file, ".git"))) return skip(relative, "submodule");
+        const children: string[] = [];
+        for await (const item of await opendir(file)) {
+          signal.throwIfAborted();
+          if (--entriesLeft < 0) return skip(relative, "entry_limit");
+          if (item.name.includes("�")) { skip(relative + "/" + item.name, "invalid_name"); continue; }
+          children.push(item.name);
+        }
+        const collisions = caseConflicts(children);
+        for (const child of children.sort()) {
+          const name = `${relative}/${child}`;
+          if (collisions.has(child)) skip(name, "case_conflict");
+          else await visit(name, false);
+        }
+        return;
+      }
+      if (!info.isFile()) return skip(relative, "special");
+      const current = known.get(relative);
+      if (current && current.type !== "text") return skip(relative, "not_text");
+      if (!current && !included.has(relative) && included.size + extra.size >= MIRROR_LIMITS.includedPaths)
+        return skip(relative, "inclusion_limit");
+      const budget = Math.min(requestBytesLeft, current ? requestBytesLeft : totalBytesLeft);
+      if (info.size > budget) return skip(relative, "size_limit");
+      const state = current ?? await classifyFile(file, signal, budget);
+      if (state.type !== "text") return skip(relative, state.type === "binary" ? "binary" : "not_text");
+      if (state.size > budget) return skip(relative, "size_limit");
+      selected.add(relative);
+      requestBytesLeft -= state.size;
+      if (!current) {
+        extra.set(relative, { path: relative, ...state });
+        totalBytesLeft -= state.size;
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      skip(relative, mirrorErrorOf(error)?.code === "limit" ? "size_limit" : "unreadable");
+    }
+  }
+
+  for (const relative of paths) await visit(relative, true);
+  const ignored = await checkIgnored(root, [...extra.keys()], signal);
+  return {
+    selection: { ...selection, entries: [...selection.entries, ...extra.values()] },
+    paths: selected, extra: ignored, skipped: [...skipped.values()],
+  };
 }
 
 function selectionLimit(entries: ManifestEntry[], total: number, max: number) {
@@ -354,7 +455,7 @@ export async function checkIgnored(root: string, paths: readonly string[], signa
 }
 
 /** 给 observedSide 提供 hand 的缺项证据；只确认范围内、未被 ignore 或 gitlink 遮住的路径。 */
-export async function confirmHandAbsent(selection: Selection, paths: Iterable<string>, signal: AbortSignal): Promise<Set<string>> {
+export async function confirmHandAbsent(selection: Selection, paths: Iterable<string>, signal: AbortSignal, included: ReadonlySet<string> = new Set()): Promise<Set<string>> {
   const { root } = selection;
   const candidates: string[] = [], { links, sparse } = await gitIndexScope(root, signal);
   const seen = new Set(selection.entries.map(({ path }) => path));
@@ -372,7 +473,8 @@ export async function confirmHandAbsent(selection: Selection, paths: Iterable<st
         let names = dirs.get(dir);
         if (!names) {
           const state = await statIfPresent(dir);
-          if (!state || !readableDirectory(state) || await realpath(dir) !== dir) break;
+          if (!state || !readableDirectory(state) || await realpath(dir) !== dir ||
+              (dir !== root && await statIfPresent(path.join(dir, ".git")))) break;
           names = new Set((await readdir(dir)).map(caseKey));
           dirs.set(dir, names);
         }
@@ -381,7 +483,7 @@ export async function confirmHandAbsent(selection: Selection, paths: Iterable<st
       }
     } catch { signal.throwIfAborted(); }
   }
-  const ignored = await checkIgnored(root, candidates, signal);
+  const ignored = await checkIgnored(root, candidates.filter((relative) => !included.has(relative)), signal);
   return new Set(candidates.filter((relative) => !ignored.has(relative)));
 }
 
@@ -427,7 +529,7 @@ function writebackMode(mode: number, executable: boolean): number {
 
 /** 写回只改工作树；每项最后一次复核重新读取哈希和可执行位，不用扫描缓存。
  * 新建不覆盖；替换现有文件时，Node 的跨平台文件 API 无法锁住其它进程在复核与改名之间的写入。 */
-export async function applyToHand(root: string, ops: readonly HandApplyOp[], signal: AbortSignal): Promise<ApplyResult[]> {
+export async function applyToHand(root: string, ops: readonly HandApplyOp[], signal: AbortSignal, included: ReadonlySet<string> = new Set()): Promise<ApplyResult[]> {
   const results: ApplyResult[] = [], { links, sparse } = await gitIndexScope(root, signal);
   for (const op of ops) {
     signal.throwIfAborted();
@@ -452,7 +554,7 @@ export async function applyToHand(root: string, ops: readonly HandApplyOp[], sig
         return { status: "applied" };
       }
       if (!op.staged) return { status: "missing_blob" };
-      if (op.expect.type === "absent" && (sparse.has(op.path) || (await checkIgnored(root, [op.path], signal)).has(op.path))) {
+      if (op.expect.type === "absent" && (sparse.has(op.path) || (!included.has(op.path) && (await checkIgnored(root, [op.path], signal)).has(op.path)))) {
         return { status: "rejected" };
       }
       await mirrorLeaf(root, op.path, true);

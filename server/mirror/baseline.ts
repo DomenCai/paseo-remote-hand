@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { EntryStateSchema, MirrorIdentitySchema, MirrorPathSchema, MirrorSummarySchema, type EntryState, type MirrorIdentity, type MirrorSummary } from "../../shared/mirror.ts";
+import { EntryStateSchema, MIRROR_LIMITS, MirrorIdentitySchema, MirrorPathSchema, MirrorSummarySchema, type EntryState, type MirrorIdentity, type MirrorSummary } from "../../shared/mirror.ts";
 import { mirrorError } from "./errors.ts";
 
 // hand 端持久化的基线：上一次两边一致时每个路径的状态。三方对账的第三方。L3 实现。
@@ -17,6 +17,8 @@ export interface Baseline {
   /** 建立或上次推进基线时的分支与 HEAD，用来检测分支漂移。 */
   git: MirrorSummary["git"];
   entries: Map<string, EntryState>;
+  /** 显式拉回并确认的额外选材，按 mirrorId 保留（包括之后被删除的文件）。 */
+  included?: string[];
 }
 
 export interface BaselineStore {
@@ -26,13 +28,14 @@ export interface BaselineStore {
    * 只在接收方确认应用成功后调用（批次结果为 applied 的项、advance 的项），把这些路径推进到新状态。
    * absent 表示从基线移除。
    */
-  advance(mirrorId: string, changes: ReadonlyArray<{ path: string; state: EntryState }>): Promise<void>;
+  advance(mirrorId: string, changes: ReadonlyArray<{ path: string; state: EntryState; include?: boolean }>): Promise<void>;
   remove(mirrorId: string): Promise<void>;
 }
 
 const baselineSchema = z.strictObject({
   identity: MirrorIdentitySchema, brainId: z.string().min(1), root: z.string().min(1),
   git: MirrorSummarySchema.shape.git, entries: z.array(z.tuple([MirrorPathSchema, EntryStateSchema])),
+  included: z.array(MirrorPathSchema).max(MIRROR_LIMITS.includedPaths).optional(),
 });
 
 // 单个插件进程内，不同 store 实例也串行更新同一份记录。
@@ -93,10 +96,13 @@ export function openBaselineStore(dir: string): BaselineStore {
       return serialize(file, async () => {
         const baseline = await load(mirrorId);
         if (!baseline) throw mirrorError("not_found", "Mirror baseline not found.");
-        for (const { path, state } of changes) {
+        const included = new Set(baseline.included);
+        for (const { path, state, include } of changes) {
+          if (include && state.type === "text") included.add(path);
           if (state.type === "absent") baseline.entries.delete(path);
           else baseline.entries.set(path, state);
         }
+        if (included.size) baseline.included = [...included].sort();
         await save(file, baseline);
       });
     },

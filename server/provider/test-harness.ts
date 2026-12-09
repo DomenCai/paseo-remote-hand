@@ -168,6 +168,14 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
     };
   }
 
+  async function openAgent(cwd: string, opts: PaseoWorkspaceAgentCreateOptions, reason: "create" | "resume" = "create") {
+    return (hooks.get("agent.open.before") as OpenHook | undefined)?.({ request: {
+      agentId: opts.agentId!, workspaceId: "workspace", cwd, provider: opts.config.provider.split("/")[0],
+      reason, purpose: "interactive", tools: [], labels: {}, metadata: opts.metadata ?? {},
+      env: {}, mcpServers: {}, title: opts.title ?? null, background: opts.background ?? false,
+    } });
+  }
+
   const api = {
     config: { async get() {
       const providers = Object.fromEntries(Object.entries({ "claude-sub": "claude", ...providerBases })
@@ -200,11 +208,7 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
           name: titles.get(cwd) ?? null,
           async setTitle(title: string) { titles.set(cwd, title); },
           agents: { async create(opts: PaseoWorkspaceAgentCreateOptions) {
-            const result = await (hooks.get("agent.open.before") as OpenHook | undefined)?.({ request: {
-              agentId: opts.agentId!, workspaceId: "workspace", cwd, provider: opts.config.provider.split("/")[0],
-              reason: "create", purpose: "interactive", tools: [], labels: {}, metadata: opts.metadata ?? {},
-              env: {}, mcpServers: {}, title: opts.title ?? null, background: opts.background ?? false,
-            } });
+            const result = await openAgent(cwd, opts);
             const agent = record(cwd, opts, result);
             records.set(agent.handle.id, agent);
             return agent.handle;
@@ -228,6 +232,7 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
   return {
     api: paseoApi, records, titles, responses,
     useStaleSnapshotForNewAgents(value: boolean) { staleSnapshotForNewAgents = value; },
+    openAgent,
     closeAgent: (agent: PluginHookPayload<"agent.close.after">["agent"]) => agentHook("agent.close.after", agent),
     hook: { addHook(name: string, hook: OpenHook | AgentHook) {
       hooks.set(name, hook);

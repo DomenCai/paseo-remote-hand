@@ -126,6 +126,9 @@ export const MIRROR_LIMITS = {
   /** 给 512 KiB 流事件信封留余量。 */
   syncReportBytes: 480 * 1024,
   reportPaths: 1000,
+  requestedPaths: 32,
+  requestedEntries: 2048,
+  includedPaths: 2048,
   manifestPage: 1000,
   hasHashes: 1000,
   uploadBlobs: 64,
@@ -355,6 +358,15 @@ export const mirrorRequests = {
   },
 } as const;
 
+/** hand_sync 与 mirror.sync 共用校验，路径按绑定项目的相对路径解释。 */
+export const HandSyncInputSchema = z.strictObject({
+  op: z.enum(["pull", "push", "status"]),
+  paths: z.array(MirrorPathSchema.refine((p) => !/^[A-Za-z]:/.test(p), "Expected a project-relative path."))
+    .min(1).max(MIRROR_LIMITS.requestedPaths).optional()
+    .describe("Project-relative file or directory paths, with forward slashes and no trailing slash."),
+}).refine((input) => mirrorJsonBytes(input) <= MIRROR_LIMITS.responseBytes, "Mirror sync path list is too large.");
+export type HandSyncInput = z.infer<typeof HandSyncInputSchema>;
+
 // ---------- 流（brain → hand） ----------
 
 export const MirrorSyncEventSchema = z.discriminatedUnion("type", [
@@ -362,20 +374,22 @@ export const MirrorSyncEventSchema = z.discriminatedUnion("type", [
     type: z.literal("progress"), phase: z.enum(["scan", "transfer", "apply"]), done: size, total: size.optional(),
   }),
   z.strictObject({ type: z.literal("result"), report: SyncReportSchema }),
+  z.strictObject({ type: z.literal("manual_result"), text: z.string().max(16_384), isError: z.boolean() }),
 ]);
 export type MirrorSyncEvent = z.infer<typeof MirrorSyncEventSchema>;
 
+const syncSession = mirror.extend({ agentId: z.string().min(1) });
 export const mirrorStreams = {
   /**
    * brain MCP 在命令类工具前后请 hand 同步：before_command 推（写回 hand），after_command 拉（hand → 镜像）。
    * 最后一个事件是 result；断线时结果未知，调用方按「不确定」处理，不自动重跑命令。
    */
   "mirror.sync": {
-    input: mirror.extend({
-      agentId: z.string().min(1),
-      reason: z.enum(["before_command", "after_command"]),
-      direction: z.enum(["push", "pull"]),
-    }),
+    input: z.discriminatedUnion("reason", [
+      syncSession.extend({ reason: z.literal("before_command"), direction: z.literal("push") }),
+      syncSession.extend({ reason: z.literal("after_command"), direction: z.literal("pull") }),
+      syncSession.extend({ reason: z.literal("manual"), sync: HandSyncInputSchema }),
+    ]),
     event: MirrorSyncEventSchema,
   },
 } as const;

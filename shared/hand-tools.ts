@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { SessionMode } from "./mirror.ts";
+import { HandSyncInputSchema, type SessionMode } from "./mirror.ts";
 
 // 共享层只描述协议；绝对路径按 hand 的平台在执行时校验。
 const filePath = z.string().min(1).max(32767).describe("Absolute path on the hand machine.");
@@ -110,6 +110,11 @@ export const handTools = {
         .describe(`Longest edge in pixels after resizing. Defaults to ${HAND_VIEW_LIMITS.defaultMaxEdge}.`),
     }),
   },
+  hand_sync: {
+    name: "hand_sync",
+    description: "Synchronize the current mirror now. Pull without paths to reconcile all files; use project-relative paths to pull ignored generated text and keep it in this mirror's sync set. Pull after a hand_paseo --no-wait agent has finished changing files; hand_paseo wait already pulls. Push all or selected changes with conflict checks, or check status without changing files.",
+    input: HandSyncInputSchema,
+  },
 } as const;
 
 export type HandToolName = keyof typeof handTools;
@@ -121,6 +126,7 @@ export type HandGrepMatch =
   | { path: string; line: number; text: string; match: boolean };
 
 export interface HandToolOutputs {
+  hand_sync: never;
   hand_read: { sha256: string; totalLines: number; offset: number; nextOffset?: number; binary?: true };
   hand_write: { path: string; sha256: string };
   hand_edit: { path: string; sha256: string; replacements: number };
@@ -197,7 +203,7 @@ const MIRROR_EXCLUDED: ReadonlySet<HandToolName> = new Set(["hand_write", "hand_
  * brain 不知道 hand 的权限级别，所以这里也不接收它。
  */
 export function handToolSet(mode: SessionMode): HandToolName[] {
-  return HAND_TOOL_NAMES.filter((name) => mode !== "mirror" || !MIRROR_EXCLUDED.has(name));
+  return HAND_TOOL_NAMES.filter((name) => mode === "mirror" ? !MIRROR_EXCLUDED.has(name) : name !== "hand_sync");
 }
 
 /** 会在 hand 上执行命令的工具。镜像会话里，brain 在它们前后请 hand 同步。 */

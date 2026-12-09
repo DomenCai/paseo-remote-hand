@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import { handTools } from "../../shared/hand-tools.ts";
-import { mirrorStreams, type SyncReport } from "../../shared/mirror.ts";
+import { mirrorStreams, type HandSyncInput, type SyncReport } from "../../shared/mirror.ts";
 import { classifyPaseoArgs } from "../hand-tools/paseo.ts";
 import { toRemoteJson } from "../remote-agent-stream.ts";
 import type { BrainCommandContext, BrainSyncBarrier, MirrorPromptKey } from "./barrier.ts";
@@ -47,6 +47,16 @@ async function sync(context: BrainCommandContext, direction: "push" | "pull"): P
   for await (const data of port.open("mirror.sync", toRemoteJson(method.input.parse(params)), signal)) {
     const event = method.event.parse(data);
     if (event.type === "result") return event.report;
+  }
+  throw new Error("Mirror sync ended without a result.");
+}
+
+export async function runHandSync({ agentId, mirror, port, signal }: Pick<BrainCommandContext, "agentId" | "mirror" | "port" | "signal">, sync: HandSyncInput) {
+  const method = mirrorStreams["mirror.sync"];
+  const params = method.input.parse({ agentId, ...mirror, reason: "manual", sync });
+  for await (const data of port.open("mirror.sync", toRemoteJson(params), signal)) {
+    const event = method.event.parse(data);
+    if (event.type === "manual_result") return { text: event.text, isError: event.isError };
   }
   throw new Error("Mirror sync ended without a result.");
 }
