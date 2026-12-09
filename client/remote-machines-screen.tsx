@@ -127,9 +127,11 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
           <SettingsCard>
             {items.map((brain) => {
               const directFallback = isDirectFallback(brain);
-              const metaText = [t(osLabelKey(brain.os)), t(policyShortKey(brain.policy))].join(
-                " · ",
-              );
+              const metaText = [
+                t(osLabelKey(brain.os)),
+                t(policyShortKey(brain.policy)),
+                ...(brain.allowMirror ? [t("remoteMachines.mirrorBadge")] : []),
+              ].join(" · ");
               const padH = layout.compact ? 14 : 16;
 
               return (

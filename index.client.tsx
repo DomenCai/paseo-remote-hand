@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { ConnectedDevicesScreen } from "./client/connected-devices-screen";
 import { messages } from "./client/messages";
+import { MirrorWritebacksPanel } from "./client/mirror-writebacks-panel";
 import { RemoteMachinesScreen } from "./client/remote-machines-screen";
 
 export default function contribute(client: PluginClientContext) {
@@ -16,9 +17,16 @@ export default function contribute(client: PluginClientContext) {
     icon: "Laptop",
     Component: ConnectedDevicesScreen,
   });
+  const removeMirrorWritebacks = client.addAgentPanel?.({
+    id: "mirror-writebacks",
+    title: messages.message("panels.mirrorWritebacks"),
+    icon: "RefreshCw",
+    Component: MirrorWritebacksPanel,
+  });
 
   return () => {
     removeRemoteMachines();
     removeConnectedDevices();
+    removeMirrorWritebacks?.();
   };
 }

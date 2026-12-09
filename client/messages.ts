@@ -1,5 +1,9 @@
 import { defineTranslations } from "@getpaseo/plugin/client";
+import type { z } from "zod";
+import type { WritebackModelStateSchema, WritebackStatus } from "../shared/mirror";
 import type { BrainOs, BrainPolicy, BrainStatus, Endpoint } from "../shared/settings";
+
+export type WritebackModelState = z.infer<typeof WritebackModelStateSchema>;
 
 export const messages = defineTranslations({
   resources: {
@@ -7,6 +11,9 @@ export const messages = defineTranslations({
       screens: {
         remoteMachines: "Remote machines",
         connectedDevices: "Connected devices",
+      },
+      panels: {
+        mirrorWritebacks: "Mirror writebacks",
       },
       common: {
         cancel: "Cancel",
@@ -57,6 +64,17 @@ export const messages = defineTranslations({
         restrictedShort: "Restricted",
         full: "Full",
       },
+      writebackModelState: {
+        active: "Running",
+        ended: "Finished",
+        unknown: "Unknown",
+      },
+      writebackStatus: {
+        written_back: "Written back to hand",
+        pending: "Pending writeback",
+        conflict: "Conflict",
+        failed: "Failed",
+      },
       remoteMachines: {
         sectionTitle: "Remote machines",
         addButton: "Add machine",
@@ -105,14 +123,43 @@ export const messages = defineTranslations({
         permissionsSection: "Permissions",
         policyLabel: "Permission level",
         policyHintRestricted:
-          "File tools can only access authorized project directories. Running commands is disabled.",
+          "File tools and image viewing (hand_view) can only access authorized project directories; downscaled previews are sent to the brain and its model provider. Shell commands (hand_bash) are disabled; hand_paseo restricts subcommands and rejects explicit --mode. Mirror mode is independent and can be enabled at this level.",
         policyHintFull:
-          "File tools and command execution are both enabled for this remote machine.",
+          "Allows reading and writing any file your user can access, running shell commands (hand_bash), and using whitelisted hand_paseo subcommands. hand_view sends downscaled previews to the brain and its model provider. Mirror mode is independent.",
         policyUpdated: "Permission level updated",
         fullPolicyModalTitle: "Switch to full permissions",
         fullPolicyConfirmBody:
           "Agents on this machine will be able to run arbitrary commands as your user.",
         fullPolicyConfirmAction: "Enable full permissions",
+        mirrorBadge: "Mirror",
+        mirrorSection: "Mirror sessions",
+        allowMirrorLabel: "Allow mirror",
+        allowMirrorHint:
+          "Registers an extra mirror provider for this machine (both sides must be updated). Works independently of the permission level. Toggling reloads the plugin, which disconnects remote sessions on this computer and, if this computer is also a brain, interrupts hand tools other devices are using.",
+        mirrorUpdated: "Mirror settings updated",
+        enableMirrorModalTitle: "Enable mirror mode",
+        enableMirrorConfirmBody:
+          "Mirror sessions copy project text files (including .env and secret files that are not gitignored or are already tracked) onto this brain's disk. It is not a sandbox, and revocation cannot guarantee deletion of already copied files. The plugin reloads, which disconnects remote sessions on this computer and, if this computer is also a brain, interrupts hand tools other devices are using.",
+        enableMirrorConfirmAction: "Enable mirror",
+        mirrorDefaultStartLabel: "Default mirror start",
+        mirrorStartCurrent: "Current workspace",
+        mirrorStartNewWorktreeUnavailable: "New worktree (unavailable)",
+        mirrorStartCurrentHint:
+          "Mirrors the current workspace (including uncommitted changes). \"New worktree\" (starting from a commit without uncommitted or untracked files or dependencies) is currently unavailable until Paseo support is verified; pass a worktree option explicitly when creating a session if needed.",
+        mirrorStartResetAction: "Use current workspace",
+        mirrorNoticeTitle: "How mirror sessions work",
+        mirrorNoticeDisk:
+          "Source files are stored on the brain's disk; mirroring is not a sandbox.",
+        mirrorNoticeGitignore:
+          "Selection follows gitignore rules only (including .git/info/exclude and global excludes); .env and secret files that are not ignored or are already tracked will be synced to the brain.",
+        mirrorNoticeRevoke:
+          "Revoking a project or disabling mirror stops future syncs and asks the brain to clean up, but cannot guarantee deletion of files already copied.",
+        mirrorNoticeBrainBash:
+          "Keeping brain native Bash to read-only commands is only a usage convention; the plugin cannot enforce it.",
+        mirrorNoticeNoAppend:
+          "Messages cannot be appended while a mirror turn is running; wait for the turn to finish and write back before sending the next message.",
+        mirrorNoticeHandView:
+          "Downscaled preview images from hand_view are sent to the brain and its model provider.",
         projectsSection: "Authorized projects",
         projectsEmpty:
           "No authorized projects yet. Projects are added automatically the first time you use this machine in a workspace.",
@@ -288,11 +335,30 @@ export const messages = defineTranslations({
         easyTierImporting: "Importing…",
         easyTierImported: "EasyTier component imported",
       },
+      writebacks: {
+        title: "Mirror writebacks",
+        hint: "Messages cannot be appended while a mirror turn is running; wait for the turn to finish and write back before sending the next message.",
+        loading: "Loading mirror writeback status…",
+        loadError: "Unable to load mirror writebacks: {{message}}",
+        emptyTitle: "No mirror writebacks",
+        emptyDescription:
+          "Regular or remote sessions do not record mirror writebacks. Mirror sessions list each turn's model and writeback status here.",
+        turnLabel: "Turn {{turnId}}",
+        modelStateLabel: "Model",
+        writebackStatusLabel: "Writeback",
+        endedPendingCallout: "Model finished; waiting to write back to hand",
+        unknownStateCallout: "Turn status is unknown; do not treat it as completed.",
+        loadMore: "Load more",
+        loadingMore: "Loading more…",
+      },
     },
     "zh-CN": {
       screens: {
         remoteMachines: "远端机器",
         connectedDevices: "已连接设备",
+      },
+      panels: {
+        mirrorWritebacks: "镜像写回",
       },
       common: {
         cancel: "取消",
@@ -343,6 +409,17 @@ export const messages = defineTranslations({
         restrictedShort: "受限",
         full: "完全",
       },
+      writebackModelState: {
+        active: "运行中",
+        ended: "已答完",
+        unknown: "未知",
+      },
+      writebackStatus: {
+        written_back: "已写回 hand",
+        pending: "待写回 hand",
+        conflict: "写回冲突",
+        failed: "写回失败",
+      },
       remoteMachines: {
         sectionTitle: "远端机器",
         addButton: "添加远端机器",
@@ -387,12 +464,39 @@ export const messages = defineTranslations({
         renameSuccess: "已更新显示名称",
         permissionsSection: "权限设置",
         policyLabel: "权限档",
-        policyHintRestricted: "文件工具仅能访问已授权的项目目录，已禁用命令执行。",
-        policyHintFull: "已启用文件工具和命令执行。",
+        policyHintRestricted:
+          "文件工具与图片查看（hand_view）仅可访问已授权项目目录；缩小后的预览图会发到 brain 和模型服务商。已禁用 shell 命令（hand_bash）；hand_paseo 限制白名单子命令并拒绝显式 --mode。允许镜像与本项独立，受限档也可开启镜像。",
+        policyHintFull:
+          "允许读写你的用户可访问的任意文件、运行 shell 命令（hand_bash），并使用白名单内的 hand_paseo 子命令。hand_view 会将缩小后的预览图发到 brain 和模型服务商。允许镜像与本项独立。",
         policyUpdated: "已更新权限档",
         fullPolicyModalTitle: "切换到“完全”权限",
         fullPolicyConfirmBody: "这台机器上的 agent 将能以你的用户身份运行任意命令",
         fullPolicyConfirmAction: "确认切换",
+        mirrorBadge: "镜像",
+        mirrorSection: "镜像会话",
+        allowMirrorLabel: "允许镜像",
+        allowMirrorHint:
+          "开启后为这台机器额外注册镜像 provider（需两端都更新插件），与权限档相互独立。开关会重载插件，本机的远程会话会断开；本机若同时是 brain，其他设备正在用的 hand 工具也会中断。",
+        mirrorUpdated: "已更新镜像设置",
+        enableMirrorModalTitle: "开启镜像模式",
+        enableMirrorConfirmBody:
+          "使用镜像会话时，项目中的文本文件（含未被 gitignore 忽略或已跟踪的 .env 和密钥文件）会复制到这台 brain 的磁盘上。它不是沙箱，撤销也不能保证删掉已复制的内容。保存后插件会重载，本机的远程会话会断开；本机若同时是 brain，其他设备正在用的 hand 工具也会中断。",
+        enableMirrorConfirmAction: "确认开启",
+        mirrorDefaultStartLabel: "镜像会话默认起点",
+        mirrorStartCurrent: "镜像当前 workspace",
+        mirrorStartNewWorktreeUnavailable: "新建 worktree（暂不可用）",
+        mirrorStartCurrentHint:
+          "默认镜像当前 workspace（含未提交的修改）。“新建 worktree”（从某个提交开始，不含未提交、未跟踪的文件和依赖）待 Paseo 侧能力验证后再开放；如需 worktree，可在新建会话或命令行中显式指定。",
+        mirrorStartResetAction: "改为当前 workspace",
+        mirrorNoticeTitle: "镜像会话说明",
+        mirrorNoticeDisk: "镜像意味着源码存放在 brain 的磁盘上，它不是沙箱。",
+        mirrorNoticeGitignore:
+          "只按 gitignore 选材（含 .git/info/exclude 和全局排除规则）；未被忽略或已被跟踪的 .env 和密钥文件会同步到 brain。",
+        mirrorNoticeRevoke:
+          "撤销项目授权或关闭允许镜像可停止后续传输，并尽力通知 brain 清理，但不能保证删掉已经复制过去的内容。",
+        mirrorNoticeBrainBash: "“brain 原生 Bash 只做只读命令”只是使用约定，插件无法强制。",
+        mirrorNoticeNoAppend: "镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
+        mirrorNoticeHandView: "hand_view 缩小后的预览图会发到 brain 和模型服务商。",
         projectsSection: "已授权项目",
         projectsEmpty: "暂无已授权项目。在某个工作区首次使用这台机器时会自动加入。",
         projectGrantedAt: "授权于 {{time}}",
@@ -552,6 +656,22 @@ export const messages = defineTranslations({
         easyTierImporting: "导入中…",
         easyTierImported: "已导入 EasyTier 组件",
       },
+      writebacks: {
+        title: "镜像写回",
+        hint: "镜像运行中不能追加消息，请等本轮完成并写回后再发送。",
+        loading: "正在加载镜像写回状态…",
+        loadError: "无法加载镜像写回状态：{{message}}",
+        emptyTitle: "暂无镜像写回记录",
+        emptyDescription:
+          "普通会话或远程模式会话不会产生镜像写回记录；镜像会话开始后，每一轮的模型状态与写回状态会显示在这里。",
+        turnLabel: "轮次 {{turnId}}",
+        modelStateLabel: "模型状态",
+        writebackStatusLabel: "写回状态",
+        endedPendingCallout: "模型已答完，待写回 hand",
+        unknownStateCallout: "本轮状态未知，请勿视为已完成。",
+        loadMore: "加载更多",
+        loadingMore: "正在加载…",
+      },
     },
   },
 });
@@ -585,6 +705,18 @@ export function endpointStatusKey(
 
 export function policyShortKey(policy: BrainPolicy): "policy.restrictedShort" | "policy.full" {
   return policy === "full" ? "policy.full" : "policy.restrictedShort";
+}
+
+export function writebackModelStateKey(
+  state: WritebackModelState,
+): `writebackModelState.${WritebackModelState}` {
+  return `writebackModelState.${state}`;
+}
+
+export function writebackStatusKey(
+  status: WritebackStatus,
+): `writebackStatus.${WritebackStatus}` {
+  return `writebackStatus.${status}`;
 }
 
 export function formatTimestamp(iso: string, locale: string): string {

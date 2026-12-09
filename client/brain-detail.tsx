@@ -20,6 +20,7 @@ import {
   type Brain,
   type BrainPolicy,
   type BrainStatus,
+  type MirrorStart,
 } from "../shared/settings";
 import {
   brainStatusKey,
@@ -137,6 +138,7 @@ export function BrainDetailView({
   const renameBrain = useRpc(brains.rename);
   const removeBrain = useRpc(brains.remove);
   const setPolicy = useRpc(brains.setPolicy);
+  const setMirror = useRpc(brains.setMirror);
   const setRelay = useRpc(brains.setRelay);
   const revokeProject = useRpc(brains.revokeProject);
   const setAllowedModels = useRpc(brains.setAllowedModels);
@@ -158,6 +160,10 @@ export function BrainDetailView({
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [confirmFullPolicy, setConfirmFullPolicy] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
+
+  const [savingMirror, setSavingMirror] = useState(false);
+  const [confirmEnableMirror, setConfirmEnableMirror] = useState(false);
+  const [mirrorError, setMirrorError] = useState<string | null>(null);
 
   const [savingModels, setSavingModels] = useState(false);
   const [revokingRoots, setRevokingRoots] = useState<Record<string, boolean>>({});
@@ -281,6 +287,39 @@ export function BrainDetailView({
     [applyPolicy, brain.policy],
   );
 
+  // 两项镜像设置一起替换；开启前弹窗确认风险和插件重载。
+  const applyMirror = useCallback(
+    async (allowMirror: boolean, mirrorDefaultStart: MirrorStart) => {
+      setMirrorError(null);
+      setSavingMirror(true);
+      try {
+        await setMirror({ brainId: brain.brainId, allowMirror, mirrorDefaultStart });
+        toast.show(t("remoteMachines.mirrorUpdated"), { variant: "success" });
+        setConfirmEnableMirror(false);
+      } catch (err) {
+        const msg = errorMessage(err);
+        setMirrorError(msg);
+        toast.error(msg);
+      } finally {
+        setSavingMirror(false);
+      }
+    },
+    [brain.brainId, setMirror, t, toast],
+  );
+
+  const handleAllowMirrorChange = useCallback(
+    (next: boolean) => {
+      if (next === brain.allowMirror) return;
+      if (next) {
+        setMirrorError(null);
+        setConfirmEnableMirror(true);
+        return;
+      }
+      void applyMirror(false, brain.mirrorDefaultStart);
+    },
+    [applyMirror, brain.allowMirror, brain.mirrorDefaultStart],
+  );
+
   const handleRevokeProject = useCallback(
     async (root: string) => {
       setRevokingRoots((current) => ({ ...current, [root]: true }));
@@ -339,6 +378,18 @@ export function BrainDetailView({
   const showRelayHint =
     (!directFallback && Boolean(brain.lastError)) || brain.status === "disconnected";
   const relayHasChanges = relayDraft.trim() !== brain.relay;
+
+  const mirrorNoticeItems = useMemo(
+    () => [
+      t("remoteMachines.mirrorNoticeDisk"),
+      t("remoteMachines.mirrorNoticeGitignore"),
+      t("remoteMachines.mirrorNoticeRevoke"),
+      t("remoteMachines.mirrorNoticeBrainBash"),
+      t("remoteMachines.mirrorNoticeNoAppend"),
+      t("remoteMachines.mirrorNoticeHandView"),
+    ],
+    [t],
+  );
 
   const models = brain.models ?? [];
   const allowedModels = brain.allowedModels;
@@ -521,6 +572,44 @@ export function BrainDetailView({
         </SettingsCard>
       </SettingsSection>
 
+      <SettingsSection title={t("remoteMachines.mirrorSection")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("remoteMachines.allowMirrorLabel")}
+            hint={t("remoteMachines.allowMirrorHint")}
+            error={confirmEnableMirror ? null : mirrorError}
+            value={brain.allowMirror}
+            disabled={savingMirror}
+            onValueChange={handleAllowMirrorChange}
+          />
+          {brain.mirrorDefaultStart === "current" ? (
+            <SettingsRow
+              label={t("remoteMachines.mirrorDefaultStartLabel")}
+              hint={t("remoteMachines.mirrorStartCurrentHint")}
+            >
+              <Text style={[styles.valueText, { color: theme.colors.foreground }]}>
+                {t("remoteMachines.mirrorStartCurrent")}
+              </Text>
+            </SettingsRow>
+          ) : (
+            <SettingsAction
+              label={t("remoteMachines.mirrorDefaultStartLabel")}
+              hint={`${t("remoteMachines.mirrorStartNewWorktreeUnavailable")} · ${t("remoteMachines.mirrorStartCurrentHint")}`}
+              actionLabel={t("remoteMachines.mirrorStartResetAction")}
+              disabled={savingMirror}
+              onPress={() => void applyMirror(brain.allowMirror, "current")}
+            />
+          )}
+        </SettingsCard>
+        <NoticeBox
+          tone={brain.allowMirror ? "warning" : "muted"}
+          icon={brain.allowMirror ? "ShieldAlert" : "Info"}
+          title={t("remoteMachines.mirrorNoticeTitle")}
+          items={mirrorNoticeItems}
+          theme={theme}
+        />
+      </SettingsSection>
+
       <SettingsSection title={t("remoteMachines.projectsSection")}>
         <SettingsCard>
           {brain.projects.length === 0 ? (
@@ -620,6 +709,24 @@ export function BrainDetailView({
         onClose={() => {
           setConfirmFullPolicy(false);
           setPolicyError(null);
+        }}
+      />
+
+      <ConfirmModal
+        open={confirmEnableMirror}
+        title={t("remoteMachines.enableMirrorModalTitle")}
+        body={t("remoteMachines.enableMirrorConfirmBody")}
+        confirmLabel={t("remoteMachines.enableMirrorConfirmAction")}
+        cancelLabel={t("common.cancel")}
+        confirmVariant="primary"
+        icon="ShieldAlert"
+        busy={savingMirror}
+        error={mirrorError}
+        theme={theme}
+        onConfirm={() => void applyMirror(true, brain.mirrorDefaultStart)}
+        onClose={() => {
+          setConfirmEnableMirror(false);
+          setMirrorError(null);
         }}
       />
 
