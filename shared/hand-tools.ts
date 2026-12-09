@@ -12,6 +12,10 @@ export const HAND_VIEW_LIMITS = {
   defaultMaxEdge: 1568,
   minEdge: 64,
   maxEdge: 4096,
+  maxSourceEdge: 16_384,
+  maxPixels: 32_000_000,
+  maxSourceBytes: 24 * 1024 * 1024,
+  processingMs: 15_000,
   /** 缩放、重新编码后的单张字节上限。 */
   maxImageBytes: 2 * 1024 * 1024,
   /** 一次调用所有图片的合计字节上限。 */
@@ -94,14 +98,14 @@ export const handTools = {
   // L2 负责这一项的说明文字和参数细节。
   hand_view: {
     name: "hand_view",
-    description: `View image files on the hand machine. Images are resized on the hand (longest edge ${HAND_VIEW_LIMITS.defaultMaxEdge} pixels by default) and returned as images, not text. Up to ${HAND_VIEW_LIMITS.maxImages} images per call; to review many images, first view them small, then view selected ones larger or crop a region. Animated images show only the first frame.`,
+    description: `View image files on the hand machine. Images are resized on the hand (longest edge ${HAND_VIEW_LIMITS.defaultMaxEdge} pixels by default) and returned as images, not text. Up to ${HAND_VIEW_LIMITS.maxImages} images per call; to review many images, first view them small, then view selected ones larger or crop a region. Animated images show only the first frame. If no system encoder is available, eligible originals may be returned unchanged.`,
     input: z.strictObject({
       images: z.array(z.strictObject({
         path: filePath,
         crop: z.strictObject({
           x: z.number().int().nonnegative(), y: z.number().int().nonnegative(),
           width: z.number().int().positive(), height: z.number().int().positive(),
-        }).optional().describe("Region of the original image in pixels, applied before resizing."),
+        }).optional().describe("Region in original image pixels after applying EXIF orientation, before resizing."),
       })).min(1).max(HAND_VIEW_LIMITS.maxImages),
       max_edge: z.number().int().min(HAND_VIEW_LIMITS.minEdge).max(HAND_VIEW_LIMITS.maxEdge).optional()
         .describe(`Longest edge in pixels after resizing. Defaults to ${HAND_VIEW_LIMITS.defaultMaxEdge}.`),
