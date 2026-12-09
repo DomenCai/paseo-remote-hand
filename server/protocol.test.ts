@@ -263,6 +263,52 @@ test("批次应答丢失后复用持久化的 batchId 在新端口查询，不�
   assert.deepEqual(await second.hand.request("mirror.batch", { mirrorId, batchId }), { state: "done", result: { batchId, results: ["applied"] } });
 });
 
+test("批次只应用一部分被取消：新端口查到 paused 后用原代次与原批次续交", { timeout: 2000 }, async (t) => {
+  const batch = mirrorRequests["mirror.apply"].input.parse({
+    mirrorId: "e78f2cbc-8358-4334-aa18-5f24c822bab7", generation: 2, batchId: "b3e1d625-9c20-47e2-926f-2c888e8a82d8",
+    ops: ["a", "b"].map((path) => ({ path, expect: { type: "absent" }, next: { type: "absent" } })),
+  });
+  const query = { mirrorId: batch.mirrorId, batchId: batch.batchId };
+  const applied: string[] = [];
+  let state: "in_progress" | "paused" | "done" = "in_progress";
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => { started = resolve; });
+  let stopped!: () => void;
+  const finished = new Promise<void>((resolve) => { stopped = resolve; });
+  const first = await pair(t);
+  first.brain.handle("mirror.apply", async (_, signal) => {
+    applied.push(batch.ops[0].path);
+    started();
+    await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    state = "paused";
+    stopped();
+    signal.throwIfAborted();
+    return null;
+  });
+  const pending = assert.rejects(first.hand.request("mirror.apply", batch), { code: "disconnected" });
+  await ready;
+  assert.deepEqual(applied, ["a"]);
+  first.left.close();
+  await Promise.all([pending, finished]);
+  const second = await pair(t);
+  const result = { batchId: batch.batchId, results: ["applied", "applied"] };
+  second.brain.handle("mirror.batch", async () => mirrorRequests["mirror.batch"].output.parse(state === "done" ? { state, result } : { state }));
+  second.brain.handle("mirror.apply", async (input) => {
+    const resumed = mirrorRequests["mirror.apply"].input.parse(input);
+    if (resumed.generation !== batch.generation) throw new ProtocolError("failure", "mirror.stale_generation: Old batch lease.");
+    assert.deepEqual(resumed, batch);
+    assert.equal(state, "paused");
+    applied.push(...resumed.ops.slice(applied.length).map(({ path }) => path));
+    state = "done";
+    return mirrorRequests["mirror.apply"].output.parse(result);
+  });
+  assert.deepEqual(await second.hand.request("mirror.batch", query), { state: "paused" });
+  await assert.rejects(second.hand.request("mirror.apply", { ...batch, generation: 1 }), /mirror\.stale_generation/);
+  assert.deepEqual(await second.hand.request("mirror.apply", batch), result);
+  assert.deepEqual(await second.hand.request("mirror.batch", query), { state: "done", result });
+  assert.deepEqual(applied, ["a", "b"]);
+});
+
 test("普通请求可以按需改超时", { timeout: 2000 }, async (t) => {
   const { hand, brain } = await pair(t);
   brain.handle("never", (_, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })));

@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import {
   ApplyOpSchema, EntryStateSchema, formatMirrorError, isMirrorPath, ManifestEntrySchema, MIRROR_LIMITS, mirrorRequests,
-  mirrorStreams, parseMirrorError, sameEntryState, SyncReportSchema, type SyncReport,
+  mirrorStreams, parseMirrorError, sameEntryState, SyncReportSchema, TurnWritebackSchema, type SyncReport,
 } from "../../shared/mirror.ts";
 import { remoteAgentRequests, remoteAgentStreams, type RemoteAgentPort } from "../../shared/remote-agent.ts";
 import { MethodSchema } from "../frames.ts";
@@ -94,6 +94,22 @@ test("同步业务错误和真实计数随 result 返回，超限明细按 UTF-8
   assert.ok(report.notWrittenBack.length > 0 && report.notWrittenBack.length < input.notWrittenBack.length);
 });
 
+test("恰好达到流字节上限的同步报告仍能附加轮次字段落盘", () => {
+  const report: SyncReport = { status: "conflict", conflicts: [], notWrittenBack: [] };
+  const budget = MIRROR_LIMITS.syncReportBytes;
+  const bytes = () => Buffer.byteLength(JSON.stringify(report));
+  while (budget - bytes() > 4000 + 3) report.conflicts.push("x".repeat(4000));
+  const remainder = budget - bytes() - 3; // 已有元素时，分隔逗号和两侧引号共 3 字节。
+  if (remainder > 0) report.conflicts.push("x".repeat(remainder));
+  assert.equal(bytes(), budget);
+  SyncReportSchema.parse(report);
+  const record = { ...report, agentId: "hand-a", turnId: "turn-1", at: "2026-12-09T00:00:00.000Z", modelState: "ended" };
+  assert.deepEqual(TurnWritebackSchema.parse(record), record);
+  report.conflicts[0] += "x";
+  assert.equal(SyncReportSchema.safeParse(report).success, false);
+  assert.equal(TurnWritebackSchema.safeParse({ ...record, conflictCount: 0 }).success, false);
+});
+
 test("remoteRequest 将镜像超时和 signal 传到端口，旧调用不传选项", async () => {
   const calls: Parameters<RemoteAgentPort["request"]>[] = [];
   const signal = new AbortController().signal;
@@ -157,7 +173,7 @@ test("默认钩子：不支持镜像，其余不做事", async () => {
   const context = { brainId: "b", sessionId: "s", cwd: "/repo", env: {}, port, signal };
   assert.equal(await noopHandSyncBarrier.beforeCreate(context), undefined);
   const session = { ...context, agentId: "a", mirror: { mirrorId: mirror.mirrorId } };
-  assert.equal(await noopHandSyncBarrier.beforePrompt({ ...session, clientMessageId: "m", firstTurn: true, running: false }), undefined);
+  assert.equal(await noopHandSyncBarrier.beforePrompt({ ...session, clientMessageId: "m", firstTurn: true, intent: { type: "start" } }), undefined);
   assert.equal(await noopHandSyncBarrier.afterPrompt({ ...session, clientMessageId: "m", receipt: { type: "turn", turnId: "t" } }), undefined);
   assert.deepEqual(await noopHandSyncBarrier.recover({ ...session, activeTurnId: null }), []);
   assert.equal(await noopHandSyncBarrier.beforeTurnEnd({ ...session, ending: { type: "turn", turnId: "t", state: "completed" } }), undefined);

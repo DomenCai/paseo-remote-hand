@@ -209,7 +209,7 @@ export type NotWrittenBackReason = z.infer<typeof NotWrittenBackReasonSchema>;
 
 const reportPath = z.string().min(1).max(4096);
 const pathList = z.array(reportPath).max(MIRROR_LIMITS.reportPaths);
-export const SyncReportSchema = z.strictObject({
+const syncReportFields = z.strictObject({
   status: WritebackStatusSchema,
   /** 双方都改了且结果不同的路径。冲突副本放在镜像内硬忽略的目录里。 */
   conflicts: pathList,
@@ -220,17 +220,21 @@ export const SyncReportSchema = z.strictObject({
   message: z.string().max(2000).optional(),
   /** mirror.sync 业务错误走 result 而不 reset；reset 不携带说明。 */
   error: MirrorBusinessErrorSchema.optional(),
-}).refine((report) =>
-  (!report.error || report.status !== "written_back") &&
-  (report.conflictCount ?? report.conflicts.length) >= report.conflicts.length &&
-  (report.notWrittenBackCount ?? report.notWrittenBack.length) >= report.notWrittenBack.length &&
-  mirrorJsonBytes(report) <= MIRROR_LIMITS.syncReportBytes, "Invalid sync report counts, status or byte budget.");
+});
+function validReport(report: z.infer<typeof syncReportFields>): boolean {
+  return (!report.error || report.status !== "written_back") &&
+    (report.conflictCount ?? report.conflicts.length) >= report.conflicts.length &&
+    (report.notWrittenBackCount ?? report.notWrittenBack.length) >= report.notWrittenBack.length;
+}
+export const SyncReportSchema = syncReportFields.refine(validReport, "Invalid sync report counts or status.")
+  .refine((report) => mirrorJsonBytes(report) <= MIRROR_LIMITS.syncReportBytes, "Sync report exceeds its byte budget.");
 export type SyncReport = z.infer<typeof SyncReportSchema>;
 
-export const TurnWritebackSchema = SyncReportSchema.safeExtend({
+// 字节限额属于传输，不套到 hand 本地记录（包括附加的轮次字段）。
+export const TurnWritebackSchema = syncReportFields.extend({
   // agentId 是 hand Paseo 会话 ID，不是 brain 上的 agentId。
   agentId: z.string().min(1), turnId: z.string().min(1), at: z.iso.datetime(), modelState: WritebackModelStateSchema,
-});
+}).refine(validReport, "Invalid writeback counts or status.");
 export type TurnWriteback = z.infer<typeof TurnWritebackSchema>;
 
 // ---------- 请求（hand → brain） ----------
@@ -306,18 +310,19 @@ export const mirrorRequests = {
   },
   /**
    * 把一批改动应用到 brain 镜像。逐文件 CAS，不保证整批原子。brain 按 batchId 记住结果：
-   * 同一 batchId 重复提交时直接返回已记录的结果，不再执行。
+   * 同一 batchId 必须是原租约和原 ops：done 返回记录，paused 续做未确认项，有执行者时不得并发应用。
    */
   "mirror.apply": {
     input: MirrorBatchSchema,
     output: BatchResultSchema,
   },
-  /** 确认消息丢失时按 batchId 查询。unknown 表示 brain 没有收到这个批次，可以重发同一个 batchId。 */
+  /** 只读查批次：unknown 无记录，in_progress 有执行者，paused 有记录但无执行者，done 已完成。 */
   "mirror.batch": {
     input: mirrorRef.extend({ batchId: z.uuid() }),
     output: z.discriminatedUnion("state", [
       z.strictObject({ state: z.literal("unknown") }),
       z.strictObject({ state: z.literal("in_progress") }),
+      z.strictObject({ state: z.literal("paused") }),
       z.strictObject({ state: z.literal("done"), result: BatchResultSchema }),
     ]),
   },

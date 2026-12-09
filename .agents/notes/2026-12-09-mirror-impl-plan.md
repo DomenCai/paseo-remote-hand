@@ -63,10 +63,11 @@
 | `mirror.has` | hand → brain | brain 缓存里缺哪些 sha256 |
 | `mirror.upload` | hand → brain | 写进 brain 的内容寻址缓存；小文件打包、大文件按 offset 分片、可选 gzip；单请求数据 ≤ 64 KiB，解压后 ≤ 1 MiB |
 | `mirror.apply` | hand → brain | 逐文件 CAS（类型、sha256、可执行位或链接目标），请求上限 96 KiB / 256 项，按 `batchId` 记录结果；应答只含与原 ops 等长同序的状态数组 |
-| `mirror.batch` | hand → brain | 应答丢失时按 `mirrorId + batchId` 查：unknown / in_progress / done，done 返回同一份紧凑结果；查询不要求旧租约仍有效 |
+| `mirror.batch` | hand → brain | 按 `mirrorId + batchId` 查：unknown 无记录、in_progress 有执行者、paused 有进度但无执行者、done 返回紧凑结果；查询不要求旧租约仍有效 |
 | `mirror.download` | hand → brain | 读镜像里文件的一段，用于写回；hand 拼完自己校验 sha256 |
 | `mirror.metadata` | hand → brain | 跳过清单和二进制清单分页写到镜像外，最后一页带摘要 |
 | `mirror.release` | hand → brain | 仅代次和当前记录精确匹配、且无在途修改才清理；不存在回 removed=false，代次不符报 stale_generation |
+| `mirror.prompt` | hand → brain | 仅镜像会话使用（`shared/remote-agent.ts`）；`intent: { type: "start" }` 表示已拉取，`{ type: "append", turnId }` 只能追加给指定轮次；回执可明确拒绝 |
 | `mirror.turn-status` | hand → brain | L4 按 brain agentId + clientMessageId 查询提示是否关联轮次；只读，不重发提示（见 §6） |
 | `mirror.sync`（流） | brain → hand | 命令前后请 hand 推或拉；最后一个事件 `result` (`SyncReport`)，报告 ≤ 480 KiB，业务失败走 `report.error` |
 
@@ -75,7 +76,7 @@
 - 跳过原因 `MirrorSkipReason`：binary、symlink_outside、case_conflict、submodule、special、unreadable、invalid_name、exec_config。
 - 写回记录 `TurnWriteback` 按 **hand 本机 Paseo agentId（provider 的 sessionId）+ turnId**；`status` 分 written_back / pending / conflict / failed，`modelState` 分 active / ended / unknown。`writebacks.list({ agentId, cursor? })`（`mirror.writebacks.list`）在 hand 本机查询摘要，详见 §6/§7，由 L4 注册、F1 调用。
 - 普通请求错误：**不新增协议错误码**（旧版收到未知 code 会断开连接），而是 `ProtocolError("failure", "mirror.<code>: 说明")`，整条 ≤ 500 字符。brain 端用 `server/mirror/errors.ts` 的 `mirrorError(code, detail)` 抛，任一端用 `mirrorErrorOf(error)` 解析。hand 本机抛给宿主的错误也用同一格式（`formatMirrorError`）。错误码：limit、not_authorized、busy、conflict、unsupported、not_git、stale_generation、not_found、branch_drift、invalid。
-- 流 reset 只带协议码，不带说明。`mirror.sync` 的业务失败（含 stale_generation、授权、冲突、分支漂移）回 `result.report.error: { code, detail }`；断线、取消、协议错误才终止流。发送前用 `boundedSyncReport` 按实际 UTF-8 JSON 字节截断明细，保留真实计数；缺失 result/异常 reset = 同步结果未知，不能放行前置命令或重跑命令。
+- 流 reset 只带协议码，不带说明。`mirror.sync` 的业务失败（含 stale_generation、授权、冲突、分支漂移）回 `result.report.error: { code, detail }`；断线、取消、协议错误才终止流。发送前用 `boundedSyncReport` 按实际 UTF-8 JSON 字节截断明细，保留真实计数；本地 `TurnWriteback` 共享状态和计数校验，但不受流的字节预算限制；缺失 result/异常 reset = 同步结果未知，不能放行前置命令或重跑命令。
 - 限额集中在 `MIRROR_LIMITS`：单请求数据 64 KiB、在途 4 个、镜像请求超时 60 秒、文本总量默认 256 MiB 等。分页以实际 JSON 字节为准（包括转义、游标和摘要等），下载也要按 blob 字节和路径开销拆包。
 
 ### 1.7 brain 上的目录（`server/mirror/layout.ts`，已实现）
@@ -94,11 +95,11 @@
 | 钩子 | 位置 | 语义 |
 |---|---|---|
 | `HandSyncBarrier.beforeCreate` | `provider/index.ts` 的 `createRemoteAgent`，`agent.create` 之前 | 调用前已确认 brain 宣告 `mirror-v1`，否则直接报 `mirror.unsupported`。钩子内依次：核对授权 → 拿写锁 → 首次同步，返回 `MirrorCreate`；返回 undefined 表示不支持 |
-| `HandSyncBarrier.beforePrompt` / `afterPrompt` | `sendPrompt`，`agent.prompt` 前 / 收到回执后（未释放事件 gate） | 前置拿锁、发布代次、拉取，运行中追加时跳过这三步；发送前记录 clientMessageId，回执后记录 turnId 或确认无需轮次。`prependText` 可带冲突说明 |
-| `HandSyncBarrier.beforeTurnEnd` | 结束事件（含 `ready` 从内存补出的结束）交给界面前 | 先持久化终态再写回；返回 `error` 时改报 failed；可重试错误抛出，不交付事件，在线时框架也会重新订阅 |
-| `HandSyncBarrier.recover` | 每次收到 `ready`，交付结束事件、开放新提示前 | 用持久记录补查/补推，返回已经处理的结束事件；不依赖实时 `turn_completed` 重放。恢复或重连遇到不宣告 `mirror-v1` 的 brain，不开流、不动待写回状态 |
+| `HandSyncBarrier.beforePrompt` / `afterPrompt` | `sendPrompt`，`mirror.prompt` 前 / 收到回执后（未释放事件 gate） | start 前拿锁、发布代次、拉取；append 必须绑定 turnId，不得回退为 start。发送前记 clientMessageId；收到 turn/completed/rejected 回执后收尾，明确拒绝保留原文，日志收尾成功时不重订阅。`prependText` 可带冲突说明 |
+| `HandSyncBarrier.beforeTurnEnd` | 实时结束事件交给界面前 | 先持久化终态再写回；返回 `error` 时改报 failed；可重试错误抛出，不交付事件，在线时框架也会重新订阅 |
+| `HandSyncBarrier.recover` | 每次收到 `ready`，交付恢复出的结束事件、开放新提示前 | 用持久记录补查/补推，只返回有本轮终态证据且已处理的结束事件；`ready` 只提供查询线索，不能补造完成/失败。不宣告 `mirror-v1` 的 brain 不开流、不动待写回状态 |
 | `BrainSyncBarrier.placeMirror` | `brain/index.ts` 的 `agent.create` 与 `openHook` | 返回镜像会话的 cwd、项目名和 system prompt 里的项目说明；必须确定；返回 undefined 时 brain 报 `mirror.unsupported` |
-| `BrainSyncBarrier.currentLease` | 每个镜像命令类工具请求开始时 | 从 brain 的镜像元数据拿当前代次；不是从 owner 或 MCP 注册快照读 |
+| `BrainSyncBarrier.currentLease` | 镜像 agent 创建 workspace 和 agent 前；每个镜像命令类工具请求开始时 | 从 brain 镜像登记读代次；创建请求的租约不匹配则拒绝，命令前后复用当前快照；不从 owner 或 MCP 注册快照读 |
 | `BrainSyncBarrier.beforeHandCommand` | brain MCP 工具调用外层，`hand_bash`、`hand_paseo` 执行前 | 返回 `error` 时不执行，作为工具错误交给模型；抛错同样不执行 |
 | `BrainSyncBarrier.afterHandCommand` | 同上，工具返回后（取消时不调用） | 返回 `appendText` 附在结果正文后；抛错时附一句「同步失败」 |
 
@@ -110,14 +111,14 @@
 |---|---|---|
 | `shared/capabilities.ts` | 各任务 | 只改自己那一行：L1 `hand-paseo`，L2 `hand-view`，L4 `mirror-v1` |
 | `shared/hand-tools.ts` | 框架 | L1 只改 `hand_paseo` 条目和 `HandToolOutputs["hand_paseo"]`；L2 只改 `hand_view` 条目、`HAND_VIEW_LIMITS`、`HAND_IMAGE_MIME_TYPES`、`HandToolOutputs["hand_view"]`。改动须兼容现有字段 |
-| `shared/remote-agent.ts`、`shared/mirror.ts`、`shared/settings.ts` | 框架 | 含 L3/L4 持久化接缝、`mirror.turn-status` 和 F1 查询契约，不改；需要时找协调者 |
+| `shared/remote-agent.ts`、`shared/mirror.ts`、`shared/settings.ts` | 框架 | 含 L3/L4 持久化接缝、`mirror.prompt`、`mirror.turn-status` 和 F1 查询契约，不改；需要时找协调者 |
 | `server/protocol{,.test}.ts`、`server/legacy-wire-fixture.ts`、`server/remote-agent-stream.ts`、`server/direct/selected-port.ts`、`server/tool-result{,.test}.ts`、`server/brain.ts`、`server/identity.test.ts`、`server/brain/hand-mcp.ts`、`server/mirror/barrier.ts`、`server/mirror/errors.ts`、`server/mirror/layout.ts`、`server/not-implemented.ts` | 框架 | 不改；图片原始下标与撤销回调已接好 |
 | `server/provider/mirror-hooks.test.ts` | 框架 | L4 真实实现另加测试，保留本组通过 |
 | `server/hand-tools/paseo.ts`、`server/hand-tools/paseo.test.ts`（新）、`server/provider/paseo.test.ts`（新，可选） | L1 | |
 | `server/hand-tools/shell.ts`、`server/hand-tools/executables.ts` | L1 | 只做为复用而导出、拆分的小改动，`hand_bash` 行为不变 |
 | `server/hand-tools/view.ts`、`server/hand-tools/view.test.ts`（新）、`server/brain/view-cache.ts`、`server/brain/view-cache.test.ts`、`server/provider/view.test.ts`（新） | L2 | |
 | `server/hand-tools/index.ts` | 框架 | 分发已写好；确需改动时只改自己工具的 `case` |
-| `server/mirror/source.ts`、`store.ts`、`reconcile.ts`、`baseline.ts`、`transfer.ts`、`brain-service.ts` 及其测试（新） | L3 | `server/mirror/protocol.test.ts` 归框架 |
+| `server/mirror/source.ts`、`store.ts`、`reconcile.ts`、`baseline.ts`、`transfer.ts`、`brain-service.ts` 及其测试（新） | L3 | 含 paused 批次续接和 `readMirrorInfo`；`server/mirror/protocol.test.ts` 归框架 |
 | `server/mirror/session.ts`、`server/mirror/brain-barrier.ts`（新）及其测试、`server/provider/mirror-session.test.ts`（新） | L4 | |
 | `server/provider/index.ts`、`server/brain/index.ts`、`server/brain/timeline.ts`、`index.server.ts`、`server/hand.ts`、`server/state.ts` | L4 | 接线、brain 轮次查询与 hand 本机写回查询；L1、L2、L3、F1 都不改 |
 | `server/provider/test-harness.ts` | 共用 | 只允许加可选参数之类的向后兼容改动；L4 优先 |
@@ -187,10 +188,10 @@
 - `reconcile.ts`：`reconcile(baseline, brain, hand)`；两端用 `observedSide(scan, paths, confirmAbsent)` 组装状态（候选来自基线和两侧已观察条目）。仅在完整扫描、未被跳过的范围内并有不存在证据时填 `absent`：可由完整目录枚举或安全的逐路径核对确认；权限错误、祖先目录不可读/被跳过、范围外、过滤后的缺项都不是证据。只有确认且在镜像范围内的基线路径才可写回删除；任一侧未观察则不操作、不推进基线。brain 按同一 scanId 分页暴露包括祖先在内的跳过项；hand 结合选材与 ignore 检查。对账、两端 CAS 共用 `sameEntryState`，实际二进制不能覆盖。
 - `source.ts`（hand）：`isGitWorktree`、`selectFiles`（`git ls-files -z -co --exclude-standard`；流式判定文本并算哈希；总量超限报 `mirror.limit` 并列出最大的目录和文件；工作树内的符号链接记为 `symlink`，指向外面的跳过；子模块、只差大小写、特殊文件、`exec_config` 跳过）、`classifyFile`、`readHandBlob`、`checkIgnored`、`gitState`、`applyToHand`（逐文件 CAS，临时文件 + 原子改名，只同步可执行位，**不碰暂存区**）。
 - `exec_config` 的清单由 L3 确定并写进代码注释，至少考虑 `.claude/settings.json`、`.claude/settings.local.json`、`.mcp.json`、`.codex/config.toml`；`.claude/skills/`、`CLAUDE.md`、`AGENTS.md` 等上下文要保留。
-- `store.ts`（brain）：`openBlobCache`（分片可乱序、到齐后校验、只增不改、物化用复制或 `COPYFILE_FICLONE`）、`openMirrorStore`（`open` 保存项目名与代次，`manifest` 按字节分页且返回跳过项、mtime+size 仅缓存哈希、排除冲突目录，`apply` 逐项 CAS 并持久化 batchId、进度和状态，`batch`、`read`、`writeMetadata`、`release`）。所有路径确认位于镜像根内，拒绝经由符号链接逃出。批次按原 ops 顺序确认；同 ID 不能换 payload，重启时不能留下永远 in_progress 的批次。中断恰落在改文件之后、记录之前时，用持久意图和现场重核来确认或对账，不盲目重复。校验租约和修改/清理须防竞态。
+- `store.ts`（brain）：`openBlobCache`（分片可乱序、到齐后校验、只增不改、物化用复制或 `COPYFILE_FICLONE`）、`openMirrorStore`（`open` 保存项目名与代次，`manifest` 按字节分页且返回跳过项、mtime+size 仅缓存哈希、排除冲突目录，`apply` 逐项 CAS 并持久化 batchId、进度和状态，`batch`、`read`、`writeMetadata`、`release`）。所有路径确认位于镜像根内，拒绝经由符号链接逃出。批次按原 ops 顺序确认；同 ID 不能换租约或 payload。仅仍有执行者时报告 in_progress；取消时先停止修改、落进度再释放执行权，之后报 paused；重启发现未完成的记录也报 paused。paused 由 hand 重交原批次续做，不在 brain 后台自动续做；有执行者时不能再应用同一批次。中断恰落在改文件之后、记录之前时，用持久意图和现场重核来确认或对账，不盲目重复。校验租约和修改/清理须防竞态。
 - `baseline.ts`（hand）：原子保存的基线，`advance` 只推进接收方确认过的路径。
-- `transfer.ts`（hand）：`fetchBrainManifest` 合并同一个 scanId 的 entries/skipped、`uploadBlobs`（去重、打包、分片、按收益 gzip）、`applyOnBrain(port, batch, signal)`（调用者给完整持久批次；先查 batch，done 校验 ID 与条数，unknown 才发原批次，in_progress 等待再查；断线交回 L4）、`downloadFromBrain`、`sendMetadata`。在途请求 ≤ `MIRROR_LIMITS.inFlight`，通过 `remoteRequest` 传 `{ timeoutMs: MIRROR_LIMITS.requestTimeoutMs }`。
-- `brain-service.ts`：`createMirrorRequestHandlers({ paseoHome, deviceId })` 实现 `shared/mirror.ts` 的普通请求；不负责 `mirror.turn-status`。`readMirrorLease(paseoHome, deviceId, mirror, signal)` 从同一份持久元数据读当前代次，供 L4 注入 `currentLease`。mirrorId 不属于该设备时报 `mirror.not_found`；错误用 `mirrorError`。
+- `transfer.ts`（hand）：`fetchBrainManifest` 合并同一个 scanId 的 entries/skipped、`uploadBlobs`（去重、打包、分片、按收益 gzip）、`applyOnBrain(port, batch, signal)`（调用者给完整持久批次；先查 batch，done 校验 ID 与条数，unknown/paused 在原租约仍有效时发原批次，in_progress 等待再查；断线交回 L4）、`downloadFromBrain`、`sendMetadata`。在途请求 ≤ `MIRROR_LIMITS.inFlight`，通过 `remoteRequest` 传 `{ timeoutMs: MIRROR_LIMITS.requestTimeoutMs }`。
+- `brain-service.ts`：`createMirrorRequestHandlers({ paseoHome, deviceId })` 实现 `shared/mirror.ts` 的普通请求；不负责 `mirror.prompt` / `mirror.turn-status`。`readMirrorInfo(paseoHome, deviceId, mirror, signal?)` 从同一份登记信息返回 `{ lease, project, layout, metadata? }`，供 L4 的 `currentLease` 和 `placeMirror` 使用。`project` 是首个 open 落盘的项目名（同一 mirrorId 不改变目录），`metadata` 只返回当前代次已提交的 `{ summary, skippedPath }`，未完成分页时不返回半份结果。mirrorId 不属于该设备、未登记或已释放时报 `mirror.not_found`；错误用 `mirrorError`。
 
 **验收与测试**（`server/mirror/*.test.ts`，用临时 git 仓库）：
 
@@ -198,7 +199,7 @@
 - 选材：已跟踪 + 未跟踪未忽略的都选上，被忽略的不选；NUL、非法 UTF-8、GBK、UTF-16 判为二进制，空文件、带 BOM、CRLF 是文本且哈希按原始字节；可执行位；工作树内外的符号链接；子模块；只差大小写（在大小写敏感的文件系统上）；总量超限的报错内容；非 git 目录；monorepo 子目录。
 - 写回：CAS 冲突不改文件（含扫描后 chmod）；**同一文件已暂存和未暂存的修改，写回后 `git diff --cached` 不变、工作树是新内容**（设计的验收用例）；写回不产生 `index.lock`。
 - 存储：缓存分片乱序、校验失败丢弃；改镜像文件不改缓存；清单分页满足字节上限、中途改动换 scanId；同一 batchId 幂等且重启可查询；旧代次应用/释放被拒；符号链接逃逸被拒。
-- 传输：用 `server/provider/test-harness.ts` 的 `loopback()`，在 brain 端注册 `createMirrorRequestHandlers` 的处理函数，跑完整一轮「选材 → 上传 → 应用 → 清单一致 → 下载写回」；模拟已应用但应答丢失，用新端口和同一持久批次查到 done，并断言没有重复应用；大于 64 KiB 的文件被分片；在途请求不超过 4 个；gzip 解压超限被拒。
+- 传输：用 `server/provider/test-harness.ts` 的 `loopback()`，在 brain 端注册 `createMirrorRequestHandlers` 的处理函数，跑完整一轮「选材 → 上传 → 应用 → 清单一致 → 下载写回」；模拟已应用但应答丢失，用新端口和同一持久批次查到 done，并断言没有重复应用；另覆盖只应用一部分后取消或重启，查到 paused，用原租约和完整批次续交，只续做未确认项；大于 64 KiB 的文件被分片；在途请求不超过 4 个；gzip 解压超限被拒。
 - `npm test`、`npm run typecheck` 通过。
 
 **不打开任何能力。**
@@ -213,21 +214,23 @@
   - mirrorId、代次、写锁、同步日志须原子持久化到插件状态目录下的独立存储（例如 `mirrors.json`），不改 `state.json`。待确认提示以本机 agentId + clientMessageId 为键；待写回轮次以本机 agentId + turnId 为键。保存 brain agentId、镜像身份/租约及未确认批次的完整 `MirrorBatch`，包括原 ops 顺序和代次。
   - 写锁：同一工作树同时只有一个镜像写者；只在「有正在运行的轮次、正在同步、或有没写回的改动」时持有；空闲且写回干净后释放；插件重载后能回收。被占用时报 `mirror.busy`。
   - `beforeCreate`：没开「允许镜像」报 `mirror.not_authorized`；不是 git 工作树报 `mirror.not_git`；然后 `authorizeProject` 自动登记（含同仓库新建的 worktree）→ 拿锁、代次加一 → `mirror.open` → 选材、上传、应用、`mirror.metadata` → 返回 `MirrorCreate`。
-  - `beforePrompt`：非运行中拿锁或续用（新代次先 `mirror.open`）、拉，运行中追加不拉；两种路径都在真正发送提示前持久化 clientMessageId 的意图。`afterPrompt`：确认 turnId，并合并指向同一轮的多个提示；`completed` 回执不创建轮次。上一轮的写回冲突经 `prependText` 注入。
+  - `beforePrompt`：start 拿锁或续用（新代次先 `mirror.open`）、拉；append 绑定原 turnId，不拉也不转换为 start。发送前持久化 clientMessageId 和 intent。`afterPrompt`：turn 回执记录待写回轮次；completed 无新轮次；rejected 记录明确未发送、关闭该意图，不触碰别的轮次的锁或待写回记录。没有回执时才按不确定处理，不自动重发。上一轮的写回冲突经 `prependText` 注入。
   - `beforeTurnEnd`：先保存实际结束事件并把写回状态置为 pending，再推。冲突时返回 error，写明「模型已经完成，不要重跑，先处理写回」。可重试的中断抛出，由框架重订阅触发 `recover`；不可自动恢复的业务失败持久化并返回，不抛入重试循环。
-  - `recover`：先续接未确认的同步，再按日志补查漏掉的回执/轮次状态，不依赖活跃轮次的内存。已结束的轮次先写回再返回结束事件；仍活跃的只保留待写回。状态无法确认时保留 pending，阻止新一轮覆盖未同步数据，不假报已完成、不重发提示。结束处理幂等：写回状态和已处理的结束结果要一起落盘，避免崩溃在写回成功到事件交付之间时重复写回；按 turnId 去重。
-  - 批次确认：L4 按 `MirrorBatchSchema` 的项数和实际字节分批，**发前保存**完整批次，调用 `applyOnBrain`。在同一代次查不到才重发；已换代时可查询旧结果但不能重发旧批次，重新对账。按已确认结果推进基线后才能清理日志；基线推进与日志清理之间崩溃也要能安全重做。hand 本地写回中断同样保留 CAS 预期和目标状态，以现场重核补齐未确认项。
+  - `recover`：先续接未确认的同步，再按日志补查漏掉的回执/轮次状态，不依赖活跃轮次的内存。已结束的轮次先写回再返回结束事件；仍活跃的只保留待写回。`ready` 的 activeTurnId 只用来定位，不是结束或成功证明；`mirror.turn-status` 的 ended 缺 outcome 也不能伪造终态。证据不足时保留 pending，阻止新一轮覆盖未同步数据，不假报已完成、不重发提示。结束处理幂等：写回状态和已处理的结束结果要一起落盘，避免崩溃在写回成功到事件交付之间时重复写回；按 turnId 去重。
+  - 批次确认：L4 按 `MirrorBatchSchema` 的项数和实际字节分批，**发前保存**完整批次，调用 `applyOnBrain`。同一代次的 unknown 或 paused 才重交；in_progress 轮询；已换代时可查询旧结果但不能重发旧批次，重新对账。按已确认结果推进基线后才能清理日志；基线推进与日志清理之间崩溃也要能安全重做。hand 本地写回中断同样保留 CAS 预期和目标状态，以现场重核补齐未确认项。
   - 分支漂移：hand 换了分支而镜像有没写回的改动时暂停写回并通知（`mirror.branch_drift`）；同一分支 HEAD 前进照常对账。
   - 首次同步可以被用户中断：现在 brain 上还没有 agent 时点停止会等到 agent 建好才取消，需要给创建过程加取消。只改镜像会话的行为，远程会话保持原样（或者明确决定并测试两者）。
   - 核实 Paseo 等待第一条提示返回有没有超时；首次同步慢时会不会被宿主判失败。
   - 会话恢复时对端已降级（不再宣告 `mirror-v1`）：保留没写回的改动并停住，不改用远程模式。
   - 撤销项目授权或关闭「允许镜像」时尽力 `mirror.release`；brain 离线时记下原租约，下次连上补发，不用新代次替换旧清理。自动回收只回收写回干净、没有活跃写者的镜像。待写回不能因断线、降级或自动回收被丢弃。
 - `server/mirror/brain-barrier.ts`（brain）：`BrainSyncBarrier` 的实现。
-  - `placeMirror`：用 `mirrorLayout()`；项目说明要写明镜像根目录、hand 上的项目路径对照、覆盖范围与各类跳过计数、二进制只在 hand 上、明细文件的位置、git/编译/测试/paseo 要用 hand 工具在 hand 上执行，以及委派内置 subagent 时要写进任务的规则（设计「子 agent 和外部 agent」一节）。
-  - `currentLease`：调用 L3 的 `readMirrorLease`，每次命令拿一次，前后复用；hand 在 `mirror.sync` 校验设备、本机当前写者、镜像和代次。
+  - `placeMirror`：用 L3 的 `readMirrorInfo`，以 `layout.root` 和记录的 `project` 放置，恢复用已提交的 `metadata.summary` / `skippedPath`，不直接读 L3 私有文件或按 handCwd 猜目录。项目说明要写明镜像根目录、hand 上的项目路径对照、覆盖范围与各类跳过计数、二进制只在 hand 上、明细文件的位置、git/编译/测试/paseo 要用 hand 工具在 hand 上执行，以及委派内置 subagent 时要写进任务的规则（设计「子 agent 和外部 agent」一节）。
+  - `currentLease`：读 L3 的 `readMirrorInfo(...).lease`，框架在创建前精确核对，hand 持锁到创建结束；每次命令拿一次，前后复用。hand 在 `mirror.sync` 校验设备、本机当前写者、镜像和代次。
   - `beforeHandCommand`、`afterHandCommand`：`hand_bash` 前推后拉，`hand_paseo` 按 `classifyPaseoArgs(...).sync`；经 `mirror.sync` 流请 hand 执行；推送没有全部成功（包含 `report.error`、非 written_back 或结果未知）就返回 error（命令不执行）；冲突交给模型合并。
 - 接线：
-  - `brain/index.ts` 的 `attach` 里用 L3 的 `createMirrorRequestHandlers` 注册引擎请求；`createBrainAgentService` 传入 brain 钩子。L4 另注册 `mirror.turn-status`：先校验 agent 归该设备且是镜像会话，再按 clientMessageId 查持久化 user_message 行和 turnId（可复用 `promptTurn` 的时间线查询，不能调用 `agent.send`）。有行无 turnId 回 no_turn，无证据回 unobserved；有 turnId 时获取一致的新快照区分 active/ended，只有能证明终态才附 outcome（不把快照中另一轮的错误归到本轮）。证据不足回 unobserved。
+  - `brain/index.ts` 的 `attach` 里用 L3 的 `createMirrorRequestHandlers` 注册引擎请求；`createBrainAgentService` 传入 brain 钩子。L4 另注册 `mirror.turn-status`：先校验 agent 归该设备且是镜像会话，再按 clientMessageId 查持久化 user_message 行和 turnId（可复用 `promptTurn` 的时间线查询，不能调用 `agent.send`）。有行无 turnId 回 no_turn，无证据回 unobserved；有 turnId 时获取一致的新证据区分 active/ended，只有能证明本轮终态才附 outcome。
+  - L4 在 brain 复用 `agent.turn.after` 通知，按 brain agentId + 非空 turnId 原子保存可证实的 `outcome.kind`，供断线时 `mirror.turn-status` 查询；只处理镜像 owner。该通知不能阻塞提示，也不保证插件停机期间不漏，缺记录仍保留待写回，不能用全局状态补造终态。
+  - 镜像提示走框架已有的 `mirror.prompt`，旧 `agent.prompt` 不能绕过。start 受理前重读 brain 活跃状态；append 先核对指定 turnId，但 SDK 0.17.3 没有原子绑定轮次的追加接口，即使轮次还活跃也明确拒绝。不能用普通 send/steer/queue 模拟追加。brain 上的镜像 agent 是内部会话，不从 brain UI/CLI 等绕开此同步入口直接发提示。
   - `provider/index.ts` 在 `reconcileDirectory` 的端口绑定里注册 `mirror.sync` 处理函数；`createHandProvider` 传入 hand 钩子；`HandBrainDirectory` 按需增加读取镜像设置的方法。
   - `index.server.ts`：对 `allowMirror` 为 true 的 brain 额外 `registerProvider(provider.registration(brainId, label, "mirror"))`，label 建议「brain 名 · 镜像」并与 F1 的文案一致；`brains.setMirror` 在 `allowMirror` 变化时 `reloadAfterReply()`。
   - `index.server.ts` 注册 `writebacks.list`：只从 hand 本地存储按 hand agentId 分页读写回摘要，最新在前、游标稳定、每页最多 50 条；非镜像/无记录返回空页。写回状态按轮次保存，agent label 只放最新摘要；查询失效或未知时不推断成功。
@@ -238,7 +241,7 @@
 
 **验收与测试**：
 
-- `server/provider/mirror-hooks.test.ts` 继续通过（这组测试锁定了调用点）。
+- `server/provider/mirror-hooks.test.ts` 继续通过：旧租约不能创建 workspace、迟到追加不能开新轮、无证据的 ready 不报告结束、拒绝回执保存原错误且不当成断线。真实存储、恢复和宿主行为另做集成测试。
 - 新的回环测试（`server/provider/mirror-session.test.ts` 等）：完整一轮「建会话 → 首次同步 → brain 改文件 → hand_bash 前推 → hand 上改文件 → 命令后拉 → 一轮结束写回」；冲突在 `hand_bash` 前报工具错误、在一轮结束时这一轮报 failed 且下一轮注入；写锁占用报 busy；第一轮释放 → 第二轮重拿锁 → 迟到写回/清理被拒；批次已应用但应答丢失、写回中断后重启（无 turn 事件重放）、relay 在线写回失败后重新订阅都能安全续接；恢复或重连发现 brain 降级时保留 pending 且不订阅；逐轮查询区分模型已结束与待写回；分支漂移暂停写回；新 hand + 旧 brain 在发出任何清单之前报不支持；旧 hand + 新 brain 走远程路径；已有远程会话不受影响。
 - 实测并记录：冷启动、暖启动的首轮可用时间，同步中途取消和工具调用的延迟，relay 和直连各一遍（记到 `.agents/notes/`）。
 
@@ -275,7 +278,8 @@
 - 图片按 256 KiB 分块；限额 8 张、单张 2 MiB、合计 8 MiB。图片索引保留原始槽位，缓存按设备撤销，不因断线清空；未命中提示模型重看。
 - 普通请求可放宽超时（最多 10 分钟），镜像请求统一显式传 60 秒。
 - 稳定镜像身份和动态写租约分离。hand 写锁状态、brain 的 `mirror.open` 代次记录是各自权威；旧清理不能以新代次重发，也不能删已重新启用的镜像。release 保留代次水位以拒绝同代次的迟到 open；若先清理后收到较新代次的合法 open，按新建处理并重建基线。
-- 不依赖终态事件重放：重订阅补的是时间线与 ready 快照，`turn_completed` 等来自实时订阅。待确认提示、写回轮次和批次由 hand 持久化，L3 提供新端口的批次查询，L4 恢复并提供查询，F1 按两个状态显示（§5–§7）。
+- 重订阅补的是时间线与 ready 快照，不是实时终态；即使旧 activeTurn 消失也不能推断完成。L4 按持久化的提示/轮次证据恢复；L3 让新端口查到 done 或续做 paused，F1 按两个状态显示（§5–§7）。
+- 镜像提示单设 `mirror.prompt`，不改远程 wire。只有宿主发送前确认拒绝才回 rejected；发送后无回执不自动重发。SDK 不支持按 turnId 原子追加，v1 先拒绝，不以可能启动新轮的普通 send 替代。
 需要后续验证的：
 
 - SDK 0.17.3 已声明 `workspace.create.before`，但能否满足 UI、CLI、自动化等入口的 worktree 创建语义仍须宿主实测；存在钩子不等于功能可用。

@@ -94,6 +94,19 @@ export const remoteToolEvents = z.discriminatedUnion("type", [
 ]);
 export type RemoteToolEvent = z.infer<typeof remoteToolEvents>;
 
+const promptInput = agent.extend({
+  clientMessageId: id, text: z.string(), images: z.array(z.strictObject({ data: id, mimeType: id })).optional(),
+});
+const promptAccepted = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("turn"), turnId: id }),
+  z.strictObject({ type: z.literal("completed") }),
+]);
+const mirrorPromptIntent = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("start") }), // hand 已完成本轮拉取
+  z.strictObject({ type: z.literal("append"), turnId: id }), // 绝不能转成新一轮
+]);
+export type MirrorPromptIntent = z.infer<typeof mirrorPromptIntent>;
+
 export const remoteAgentRequests = {
   ...mirrorRequests,
   "agent.catalog": { input: empty, output: catalog },
@@ -109,13 +122,14 @@ export const remoteAgentRequests = {
     }).refine((input) => (input.mode === "mirror") === (input.mirror !== undefined), "mode and mirror must be sent together."),
     output: agent.extend({ modeId: id.optional() }),
   },
-  "agent.prompt": {
-    input: agent.extend({
-      clientMessageId: id, text: z.string(), images: z.array(z.strictObject({ data: id, mimeType: id })).optional(),
-    }),
+  "agent.prompt": { input: promptInput, output: promptAccepted },
+  // 单独的方法保证旧远程提示的请求和应答 schema 原样不动。
+  "mirror.prompt": {
+    input: promptInput.extend({ intent: mirrorPromptIntent }),
     output: z.discriminatedUnion("type", [
-      z.strictObject({ type: z.literal("turn"), turnId: id }),
-      z.strictObject({ type: z.literal("completed") }),
+      ...promptAccepted.options,
+      // 仅在确定尚未调用 Paseo 发送接口时使用；调用后的错误或断线并不证明未执行。
+      z.strictObject({ type: z.literal("rejected"), error: z.strictObject({ message: z.string().max(500) }) }),
     ]),
   },
   // L4 在 brain 端恢复已受理的提示，不重发 prompt；仅属于该设备的镜像会话可查。

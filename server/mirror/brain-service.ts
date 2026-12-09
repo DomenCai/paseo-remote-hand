@@ -1,5 +1,6 @@
 import type { z } from "zod";
-import type { MirrorIdentity, MirrorLease, mirrorRequests } from "../../shared/mirror.ts";
+import type { MirrorIdentity, MirrorLease, MirrorSummary, mirrorRequests } from "../../shared/mirror.ts";
+import type { MirrorLayout } from "./layout.ts";
 import { NotImplementedError } from "../not-implemented.ts";
 
 // brain 端 mirror.* 请求的处理函数：把校验过的输入交给 store.ts。L3 实现，L4 在 brain/index.ts 的 attach 里
@@ -14,10 +15,18 @@ export type MirrorRequestHandlers = {
   ) => Promise<z.input<(typeof mirrorRequests)[M]["output"]>>;
 };
 
-/** 读 mirror.open 持久化的当前代次；未找到/已释放则抛 mirror.not_found。供 L4 的 brain barrier 使用。 */
-export async function readMirrorLease(paseoHome: string, deviceId: string, mirror: MirrorIdentity, signal: AbortSignal): Promise<MirrorLease> {
+export interface MirrorInfo {
+  lease: MirrorLease;
+  project: string;
+  layout: MirrorLayout;
+  /** 最近一次同代次已提交的元数据；分页未结束时不暴露半份结果。 */
+  metadata?: { summary: MirrorSummary; skippedPath: string };
+}
+
+/** 供 L4 读租约和恢复 cwd/说明。按设备和镜像 ID 读同一份登记信息；未找到/已释放报 mirror.not_found。 */
+export async function readMirrorInfo(paseoHome: string, deviceId: string, mirror: MirrorIdentity, signal?: AbortSignal): Promise<MirrorInfo> {
   void paseoHome; void deviceId; void mirror; void signal;
-  throw new NotImplementedError("readMirrorLease");
+  throw new NotImplementedError("readMirrorInfo");
 }
 
 export function createMirrorRequestHandlers(options: { paseoHome: string; deviceId: string }): MirrorRequestHandlers {

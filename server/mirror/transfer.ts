@@ -26,7 +26,8 @@ export async function uploadBlobs(
 
 /**
  * 处理一个由 L4 分批并持久化好的批次。每次都先用同一 batchId 查 mirror.batch：done 用记录结果，
- * unknown 才发送原批次，in_progress 等待再查。验证应答 batchId 和状态条数与 ops 相符。
+ * unknown/paused 才用当前代次重交完整原批次；in_progress 等待再查。旧代次只能查，不能执行。
+ * 验证应答 batchId 和状态条数与 ops 相符。
  * 不生成 ID，不把断线当作没执行；端口失效交回调用方，用新端口传入同一预算内的批次续接。
  */
 export async function applyOnBrain(port: RemoteAgentPort, batch: MirrorBatch, signal: AbortSignal): Promise<BatchResult> {

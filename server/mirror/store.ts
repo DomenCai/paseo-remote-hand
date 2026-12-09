@@ -1,5 +1,6 @@
+import type { z } from "zod";
 import type {
-  BatchResult, MirrorBatch, MirrorLease, MirrorScan, MirrorSkip, MirrorSummary,
+  BatchResult, MirrorBatch, MirrorLease, MirrorScan, MirrorSkip, MirrorSummary, mirrorRequests,
 } from "../../shared/mirror.ts";
 import { NotImplementedError } from "../not-implemented.ts";
 import type { MirrorLayout } from "./layout.ts";
@@ -25,10 +26,7 @@ export function openBlobCache(dir: string): BlobCache {
   throw new NotImplementedError("openBlobCache");
 }
 
-export type BatchState =
-  | { state: "unknown" }
-  | { state: "in_progress" }
-  | { state: "done"; result: BatchResult };
+export type BatchState = z.output<(typeof mirrorRequests)["mirror.batch"]["output"]>;
 
 /** open 之外的租约操作必须精确匹配代次；应用和清理的校验与修改须在同一临界区。 */
 export interface MirrorStore {
@@ -41,9 +39,9 @@ export interface MirrorStore {
    */
   manifest(lease: MirrorLease, cursor: string | undefined, limit: number | undefined, signal: AbortSignal):
     Promise<MirrorScan & { scanId: string; nextCursor?: string }>;
-  /** 持久化批次进度及逐项 CAS 结果；同一 batchId 再来时只续接未确认项或返回记录，不重复已确认的操作。 */
+  /** 同 ID 必须匹配原租约与原 ops。单一执行者；取消后先停止修改、保留进度再释放执行权，paused 由原批次重交续做。 */
   apply(batch: MirrorBatch, cache: BlobCache, signal: AbortSignal): Promise<BatchResult>;
-  /** 只读查询；open 推进代次后仍可以查旧批次结果，不能以旧代次执行 unknown 的批次。 */
+  /** in_progress 只表示仍有执行者；重启后尚未完成的记录为 paused。旧代次仍可查，但不得继续执行。 */
   batch(batchId: string): Promise<BatchState>;
   /** 读镜像里文件的一段原始字节；文件不存在返回 undefined。 */
   read(lease: MirrorLease, path: string, offset: number, length: number, signal: AbortSignal):

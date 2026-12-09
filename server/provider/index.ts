@@ -8,14 +8,14 @@ import { handToolSet } from "../../shared/hand-tools.ts";
 import { formatMirrorError, MirrorIdentitySchema, type SessionMode } from "../../shared/mirror.ts";
 import {
   remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
-  type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort, type RemoteTurnEnd,
+  type MirrorPromptIntent, type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
 } from "../../shared/remote-agent.ts";
 import { handProviderId, mirrorProviderId } from "../../shared/settings.ts";
 import { DirectLinkLost } from "../direct/selected-port.ts";
 import { ProtocolError } from "../frames.ts";
 import { executeHandTool } from "../hand-tools/index.ts";
 import { absolutePath, sameCanonicalPath } from "../hand-tools/paths.ts";
-import { noopHandSyncBarrier, type HandSessionContext, type HandSyncBarrier } from "../mirror/barrier.ts";
+import { noopHandSyncBarrier, type HandSessionContext, type HandSyncBarrier, type MirrorPromptReceipt } from "../mirror/barrier.ts";
 import { errorMessage, RemoteEventQueue, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { toolResultEvents } from "../tool-result.ts";
 
@@ -145,18 +145,10 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
   /** 镜像会话：一轮结束的事件交给界面之前先写回。写回有问题时把这一轮改报为 failed。 */
   async function settleTurnEnd(session: Session, port: RemoteAgentPort, event: RemoteAgentEvent, signal: AbortSignal): Promise<RemoteAgentEvent> {
     const { agentId, mirror } = session;
-    if (session.mode !== "mirror" || !agentId || !mirror) return event;
-    let ending: RemoteTurnEnd | undefined;
-    if (event.type === "turn" && event.state !== "started" && !session.endedTurns.has(event.turnId)) {
-      ending = { ...event, state: event.state };
-    } else if (event.type === "ready" && session.activeTurn && session.activeTurn !== event.activeTurnId) {
-      ending = { type: "turn", turnId: session.activeTurn, state: event.error ? "failed" : "completed", error: event.error, usage: event.usage };
-    }
-    if (!ending) return event;
+    if (!agentId || !mirror || event.type !== "turn" || event.state === "started" || session.endedTurns.has(event.turnId)) return event;
+    const ending = { ...event, state: event.state };
     const outcome = await barrier.beforeTurnEnd({ ...hookContext(session, port, signal), agentId, mirror, ending });
-    if (!outcome?.error) return event;
-    if (event.type === "turn") return { ...event, state: "failed", error: outcome.error };
-    return event.type === "ready" ? { ...event, error: outcome.error } : event;
+    return outcome?.error ? { ...event, state: "failed", error: outcome.error } : event;
   }
 
   function ready(session: Session) {
@@ -234,7 +226,8 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
         break;
       }
       case "ready": {
-        if (session.activeTurn && session.activeTurn !== event.activeTurnId) {
+        // 远程模式保留旧兜底；镜像快照没有指定轮次的终态证据。
+        if (session.mode === "remote" && session.activeTurn && session.activeTurn !== event.activeTurnId) {
           turn(session, { type: "turn", turnId: session.activeTurn, state: event.error ? "failed" : "completed", error: event.error, usage: event.usage });
         }
         if (event.activeTurnId) turn(session, { type: "turn", turnId: event.activeTurnId, state: "started" });
@@ -292,9 +285,10 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
               const recovered = await barrier.recover({ ...hookContext(session, port, signal), agentId, mirror: session.mirror, activeTurnId: event.activeTurnId });
               signal.throwIfAborted();
               for (const ended of recovered) turn(session, ended);
+            } else {
+              event = await settleTurnEnd(session, port, event, signal);
+              signal.throwIfAborted();
             }
-            event = await settleTurnEnd(session, port, event, signal);
-            signal.throwIfAborted();
             source.syncing = false;
             handlingMirrorEvent = false;
           }
@@ -606,6 +600,8 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
     let source = session.source;
     let release: (() => void) | undefined;
     let mirrorPromptSent = false;
+    let receipt: MirrorPromptReceipt | undefined;
+    const emitReceipt = (value: MirrorPromptReceipt) => emit(value.type === "rejected" ? { type: "failed", error: value.error } : value);
     try {
       const existing = session.agentId;
       const port = bindings.get(session.brainId)?.port;
@@ -622,32 +618,39 @@ export function createHandProvider(directory: HandBrainDirectory, { barrier = no
       const target = existing && source ? { source, agentId: existing } : await createRemoteAgent(session, session.create!);
       source = target.source;
       const content = prompt.input.content;
-      let text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+      const text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
       const mirrorPrompt = session.mode === "mirror" && session.mirror && {
         ...hookContext(session, source.port, AbortSignal.any([session.lifetime.signal, source.lifetime.signal, source.port.signal])),
         agentId: target.agentId, mirror: session.mirror, clientMessageId: prompt.clientMessageId,
       };
-      if (mirrorPrompt) {
-        const prepared = await barrier.beforePrompt({ ...mirrorPrompt, firstTurn: !existing, running: session.activeTurn !== undefined });
-        mirrorPrompt.signal.throwIfAborted();
-        if (prepared?.prependText) text = `${prepared.prependText}\n\n${text}`;
-      }
-      mirrorPromptSent = Boolean(mirrorPrompt);
-      const result = await remoteRequest(source.port, "agent.prompt", {
+      const params = {
         agentId: target.agentId, clientMessageId: prompt.clientMessageId,
         text,
         images: content.flatMap((part) => part.type === "image" ? [{ data: part.data, mimeType: part.mimeType }] : []),
-      }, source.lifetime.signal);
-      if (mirrorPrompt) await barrier.afterPrompt({ ...mirrorPrompt, receipt: result });
-      emit(result);
+      };
+      if (!mirrorPrompt) {
+        emit(await remoteRequest(source.port, "agent.prompt", params, source.lifetime.signal));
+        return;
+      }
+      // hand 的轮次只是追加目标，不证明它仍活跃；brain 必须核对，绝不能回退到 start。
+      const intent: MirrorPromptIntent = session.activeTurn !== undefined
+        ? { type: "append", turnId: session.activeTurn } : { type: "start" };
+      const prepared = await barrier.beforePrompt({ ...mirrorPrompt, firstTurn: !existing, intent });
+      mirrorPrompt.signal.throwIfAborted();
+      if (prepared?.prependText) params.text = `${prepared.prependText}\n\n${text}`;
+      mirrorPromptSent = true;
+      receipt = await remoteRequest(source.port, "mirror.prompt", { ...params, intent }, mirrorPrompt.signal);
+      await barrier.afterPrompt({ ...mirrorPrompt, receipt });
+      emitReceipt(receipt);
     } catch (error) {
       if (mirrorPromptSent && source && session.source === source && !source.port.signal.aborted) {
-        // 未能确认提示，重订阅以补查已持久化的 intent，而不是重发。
+        // 没拿到回执或本地记录没能收尾：重订阅按日志补查，不重发。
         session.source = undefined;
         source.lifetime.abort();
         drive(session);
       }
-      emit({ type: "failed", error: { message: mirrorPromptSent || source?.port.signal.aborted ?
+      if (receipt) emitReceipt(receipt);
+      else emit({ type: "failed", error: { message: mirrorPromptSent || source?.port.signal.aborted ?
         "提示发送结果未知。重连后请先核对时间线。" : errorMessage(error) } });
     } finally {
       if (release) {

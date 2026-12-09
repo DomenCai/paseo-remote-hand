@@ -1,7 +1,7 @@
 import type { HandToolName, HandToolResult } from "../../shared/hand-tools.ts";
 import type { MirrorCreate, MirrorIdentity, MirrorLease, MirrorSummary } from "../../shared/mirror.ts";
 import type { z } from "zod";
-import type { RemoteAgentPlatform, RemoteAgentPort, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
+import type { MirrorPromptIntent, RemoteAgentPlatform, RemoteAgentPort, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
 import { mirrorError } from "./errors.ts";
 
 // 镜像会话的同步时机。调用点已经插在真实位置上，只对镜像会话调用，远程会话完全不经过这里：
@@ -28,7 +28,7 @@ export interface HandSessionContext {
 }
 
 type MirrorSession = HandSessionContext & { agentId: string; mirror: MirrorIdentity };
-export type MirrorPromptReceipt = z.output<(typeof remoteAgentRequests)["agent.prompt"]["output"]>;
+export type MirrorPromptReceipt = z.output<(typeof remoteAgentRequests)["mirror.prompt"]["output"]>;
 
 export interface HandSyncBarrier {
   /**
@@ -38,17 +38,18 @@ export interface HandSyncBarrier {
    */
   beforeCreate(context: HandSessionContext): Promise<MirrorCreate | undefined>;
   /**
-   * sendPrompt 里、agent.prompt 之前，含第一轮（firstTurn 为 true，此时刚做完首次同步）。
-   * 非运行中：L4 按当前锁记录拿锁/续用，重新拿锁则先用 mirror.open 发布新代次再拉取；运行中追加不重拿锁。
+   * mirror.prompt 之前，含第一轮（firstTurn 为 true，此时刚做完首次同步）。
+   * start 需拿锁/续用并拉取；append 只针对指定 turnId，不重拿锁，不能改成 start。
    * 发送前按 clientMessageId 持久化待确认提示。prependText 可附上上一轮冲突说明。
    */
   beforePrompt(context: MirrorSession & {
-    clientMessageId: string; firstTurn: boolean; running: boolean;
+    clientMessageId: string; firstTurn: boolean; intent: MirrorPromptIntent;
   }): Promise<{ prependText?: string } | undefined>;
-  /** 收到确认、允许后续流事件交付之前：持久化 turnId 的待写回记录，或确认无需开启轮次。 */
+  /** 关闭这条待确认提示：turn 记录待写回，completed 无轮次，rejected 确定未发送且保留原错误。 */
   afterPrompt(context: MirrorSession & { clientMessageId: string; receipt: MirrorPromptReceipt }): Promise<void>;
   /** 初订阅及重连收到 ready 时、允许新提示前：从持久记录补查并同步已结束轮次。
    * 返回已处理的结束事件（含写回失败需改报 failed 的事件）；尚活跃的轮次只保留记录。
+   * activeTurnId 只是查询线索，若没有该轮终态证据则保留 pending、不返回结束事件。
    * 只把可重试的错误抛给调用方；不能依赖事件流重放 turn_completed。 */
   recover(context: MirrorSession & { activeTurnId: string | null }): Promise<readonly RemoteTurnEnd[]>;
   /**
@@ -65,7 +66,7 @@ export interface BrainMirrorOwner {
   handCwd: string;
   handPlatform: RemoteAgentPlatform;
   mirror: MirrorIdentity;
-  /** 只有 agent.create 时有；之后需要时由实现自己从镜像目录外的元数据读取。 */
+  /** 只有 agent.create 时有；恢复时通过 L3 的 readMirrorInfo 查位置和已提交摘要。 */
   summary?: MirrorSummary;
 }
 
@@ -76,7 +77,7 @@ export interface BrainSyncBarrier {
    * 返回 undefined 表示这个版本不支持镜像，agent.create 报 mirror.unsupported。
    */
   placeMirror(owner: BrainMirrorOwner): Promise<{ cwd: string; project: string; context: string } | undefined>;
-  /** 每次执行命令类工具前从 brain 持久化存储读当前租约；由 mirror.open 更新，不缓存进 MCP lease。 */
+  /** 创建镜像 agent 前及每次命令类工具开始时读当前租约；由 mirror.open 更新，不缓存进 owner/MCP lease。 */
   currentLease(context: { deviceId: string; mirror: MirrorIdentity; signal: AbortSignal }): Promise<MirrorLease>;
   /**
    * 镜像会话里 hand_bash、hand_paseo 执行之前（brain MCP 的工具调用外层）。按工具和参数决定是否先推：

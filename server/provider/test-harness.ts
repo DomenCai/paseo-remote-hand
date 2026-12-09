@@ -94,11 +94,12 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       emit({ type: "timeline", provider, item });
       return entry.seqStart;
     }
-    function finish(state: "completed" | "canceled") {
+    function finish(state: "completed" | "canceled", { silent = false } = {}) {
       if (!active) return;
       const turnId = active;
       active = null;
       void agentHook("agent.turn.after", { id, metadata });
+      if (silent) return;
       emit(state === "completed" ? { type: "turn_completed", provider, turnId } :
         { type: "turn_canceled", provider, turnId, reason: "Cancelled" });
     }

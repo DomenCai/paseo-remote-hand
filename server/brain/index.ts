@@ -9,10 +9,10 @@ import {
   HAND_COMMAND_TOOLS, HAND_TOOL_CAPABILITY, HAND_TOOL_NAMES, handTools, handToolSet, LEGACY_HAND_TOOLS,
   type HandToolName, type HandToolResult,
 } from "../../shared/hand-tools.ts";
-import { MirrorIdentitySchema, SessionModeSchema, type MirrorSummary } from "../../shared/mirror.ts";
+import { MirrorIdentitySchema, SessionModeSchema, type MirrorLease, type MirrorSummary } from "../../shared/mirror.ts";
 import {
   remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
-  type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
+  type MirrorPromptIntent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
   type RemoteAgentRequest, type RemoteBrainCatalog, type RemoteBrainThinking,
 } from "../../shared/remote-agent.ts";
 import { isHandProviderId } from "../../shared/settings.ts";
@@ -136,10 +136,19 @@ async function thinking(paseo: BrainApi, access: BrainAccess): Promise<RemoteBra
   })).filter(({ models }) => models.length) };
 }
 
-async function promptTurn(agent: PaseoAgentHandle, input: z.infer<typeof remoteAgentRequests["agent.prompt"]["input"]>, signal: AbortSignal) {
+type PromptInput = z.output<typeof remoteAgentRequests["agent.prompt"]["input"]>;
+
+async function promptTurn(agent: PaseoAgentHandle, input: PromptInput, signal: AbortSignal, admission?: {
+  check: () => Promise<void>; dispatch: () => void;
+}) {
   const head = await fetchPage(agent, { direction: "tail", limit: 1 });
   let cursor = { epoch: head.epoch, seq: head.window.maxSeq };
   signal.throwIfAborted();
+  if (admission) {
+    await admission.check();
+    signal.throwIfAborted();
+    admission.dispatch();
+  }
   await agent.send(input.text, { messageId: input.clientMessageId, images: input.images });
   for (;;) {
     signal.throwIfAborted();
@@ -355,6 +364,64 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
       }));
     }
 
+    async function assertCurrentLease(requested: MirrorLease, signal: AbortSignal) {
+      const mirror = { mirrorId: requested.mirrorId };
+      const current = await barrier.currentLease({ deviceId, mirror, signal });
+      signal.throwIfAborted();
+      if (current.mirrorId !== requested.mirrorId || current.generation !== requested.generation)
+        throw mirrorError("stale_generation", "This mirror write lease is no longer current.");
+    }
+
+    async function acceptPrompt(input: PromptInput, callSignal: AbortSignal, mirror?: { intent: MirrorPromptIntent; dispatch: () => void }) {
+      const { agentId } = input;
+      const promptKey = JSON.stringify([deviceId, agentId]);
+      if (acceptingPrompts.has(promptKey)) {
+        const message = "A prompt is already being accepted for this session.";
+        throw mirror ? mirrorError("busy", message) : new Error(message);
+      }
+      acceptingPrompts.add(promptKey);
+      try {
+        const { agent, state, owner } = await owned(agentId, callSignal);
+        if (Boolean(mirror) !== (owner.mode === "mirror"))
+          throw mirrorError("invalid", "This prompt method does not match the session mode.");
+        if (!allowsProvider(access, state.provider)) {
+          const message = "This brain provider is no longer allowed.";
+          throw mirror ? mirrorError("not_authorized", message) : new Error(message);
+        }
+        return await queued(deviceId, async () => {
+          // 镜像追加必须绑定轮次，Paseo 0.17.3 的 send/steer 都没有按 turnId 原子追加的契约。
+          if (mirror?.intent.type === "append") {
+            const { state: current } = await owned(agentId, callSignal);
+            if (current.activeTurn?.turnId !== mirror.intent.turnId)
+              throw mirrorError("conflict", "The target turn is no longer active. Wait for writeback before starting a new turn.");
+            throw mirrorError("unsupported", "This Paseo host cannot safely append to a specific mirror turn. Wait for it to finish.");
+          }
+          // 远程会话仍按原有逻辑计数；镜像的新轮不应排队到一个正在运行的轮次之后。
+          await checkConcurrency(await getPaseo(), agentId);
+          if (owner.delivery === "stdio-prompt" && !state.lastUserMessageAt) {
+            const place = await workspaceOf(owner);
+            if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
+            const { mode, tools } = sessionOf(owner, state.metadata);
+            const prefix = `${place.context}\n${toolInstructions(mode, tools)}\n\nUser request:\n`;
+            // 先持久化边界，再让带前缀的消息进入时间线。只保存标识和长度，不复制用户正文。
+            await agent.setMetadata({ [promptPrefixKey]: { clientMessageId: input.clientMessageId, length: prefix.length } });
+            input = { ...input, text: prefix + input.text };
+          }
+          return promptTurn(agent, input, callSignal, mirror && {
+            async check() {
+              // 排队和读时间线都可能等很久，调用 send 前重新查宿主，不使用请求入口的快照。
+              const { state: current } = await owned(agentId, callSignal);
+              if (current.activeTurn || current.status === "running" || current.status === "initializing")
+                throw mirrorError("busy", "A mirror turn is already active. Wait for it to finish and sync before sending another prompt.");
+            },
+            dispatch: mirror.dispatch,
+          });
+        });
+      } finally {
+        acceptingPrompts.delete(promptKey);
+      }
+    }
+
     try {
       handle("agent.catalog", async () => catalog(await getPaseo(), access));
       handle("agent.thinking", async () => thinking(await getPaseo(), access));
@@ -388,6 +455,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
           ...(family !== "claude" && { delivery: promptPrefix ? "stdio-prompt" : "stdio-system" }),
           ...(input.mirror && { mode: "mirror", mirror: { mirrorId: input.mirror.mirrorId } }),
         });
+        if (input.mirror) await assertCurrentLease(input.mirror, callSignal);
         const place = await workspaceOf(owner, input.mirror?.summary);
         if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
         const { cwd, project, context } = place;
@@ -397,6 +465,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         if (workspace.name !== project) await workspace.setTitle(project);
         callSignal.throwIfAborted();
         if (!allowsProvider(access, input.provider)) throw new Error("This brain provider is no longer allowed.");
+        if (input.mirror) await assertCurrentLease(input.mirror, callSignal);
         const agent = await workspace.agents.create({
           agentId: randomUUID(), title: input.title, metadata: {
             [ownerKey]: owner, ...(!sameTools(tools, LEGACY_HAND_TOOLS) && { [toolSetKey]: tools }),
@@ -408,30 +477,16 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = noop
         });
         return { agentId: agent.id, modeId };
       }));
-      handle("agent.prompt", async (input, callSignal) => {
-        const { agentId } = input;
-        const promptKey = JSON.stringify([deviceId, agentId]);
-        if (acceptingPrompts.has(promptKey)) throw new Error("A prompt is already being accepted for this session.");
-        acceptingPrompts.add(promptKey);
+      handle("agent.prompt", (input, callSignal) => acceptPrompt(input, callSignal));
+      handle("mirror.prompt", async ({ intent, ...input }, callSignal) => {
+        let dispatched = false;
         try {
-          const { agent, state, owner } = await owned(agentId, callSignal);
-          if (!allowsProvider(access, state.provider)) throw new Error("This brain provider is no longer allowed.");
-          return await queued(deviceId, async () => {
-            // 已在运行的会话追加消息不占新名额，所以计数时排除它自己。
-            await checkConcurrency(await getPaseo(), agentId);
-            if (owner.delivery === "stdio-prompt" && !state.lastUserMessageAt) {
-              const place = await workspaceOf(owner);
-              if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
-              const { mode, tools } = sessionOf(owner, state.metadata);
-              const prefix = `${place.context}\n${toolInstructions(mode, tools)}\n\nUser request:\n`;
-              // 先持久化边界，再让带前缀的消息进入时间线。只保存标识和长度，不复制用户正文。
-              await agent.setMetadata({ [promptPrefixKey]: { clientMessageId: input.clientMessageId, length: prefix.length } });
-              input = { ...input, text: prefix + input.text };
-            }
-            return promptTurn(agent, input, callSignal);
-          });
-        } finally {
-          acceptingPrompts.delete(promptKey);
+          return await acceptPrompt(input, callSignal, { intent, dispatch: () => { dispatched = true; } });
+        } catch (error) {
+          if (dispatched || callSignal.aborted) throw error;
+          // 只有确认没调用宿主发送接口时才能给拒绝回执；未知异常不把 brain 本机细节发给 hand。
+          const message = error instanceof ProtocolError ? error.message.slice(0, 500) : "The brain rejected the mirror prompt before sending it.";
+          return { type: "rejected", error: { message } };
         }
       });
       handle("agent.cancel", async ({ agentId }, callSignal) => {
