@@ -112,24 +112,45 @@ test("hand_view 的 etag 随内容变化，命中只回引用而且不能跳过�
   }
 });
 
+function viewWithLinuxPath(roots: string[], files: string[], searchPath = ""): { original: string; text: string } {
+  // 隔离编码器查找环境，不改变其他测试的 PATH，也不依赖 macOS 的 sips。
+  const script = `
+    import { executeHandTool } from './server/hand-tools/index.ts';
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    const [roots, ...files] = process.argv.slice(1);
+    const result = await executeHandTool('hand_view', { images: files.map(path => ({path})), max_edge:64 },
+      { roots:JSON.parse(roots), allowShell:false, signal:new AbortController().signal });
+    console.log(JSON.stringify({ original: Buffer.from(result.images?.[0].data ?? []).toString('base64'), text:result.text }));`;
+  return JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", script, JSON.stringify(roots), ...files],
+    { env: { ...process.env, PATH: searchPath }, encoding: "utf8" }));
+}
+
 test("没有系统编码器时只回传符合上限的原图", { skip: process.platform === "win32" }, async (t) => {
   const { root } = await workspace(t);
   const small = path.join(root, "small.png");
   const large = path.join(root, "needs-resize.png");
   const original = png(14, 10);
   await Promise.all([writeFile(small, original), writeFile(large, png(160, 100))]);
-  // 用隔离进程模拟无 sips / ImageMagick 的 Linux，不改变其他测试的 PATH。
-  const script = `
-    import { executeHandTool } from './server/hand-tools/index.ts';
-    Object.defineProperty(process, 'platform', { value: 'linux' });
-    const [root, a, b] = process.argv.slice(1);
-    const result = await executeHandTool('hand_view', { images: [{path:a}, {path:b}], max_edge:64 },
-      { roots:[root], allowShell:false, signal:new AbortController().signal });
-    console.log(JSON.stringify({ original: Buffer.from(result.images?.[0].data ?? []).toString('base64'), text:result.text }));`;
-  const reply = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", script, root, small, large],
-    { env: { ...process.env, PATH: "" }, encoding: "utf8" }));
+  const reply = viewWithLinuxPath([root], [small, large]);
   assert.equal(reply.original, original.toString("base64"));
   assert.match(reply.text, /Preview unavailable/);
+});
+
+test("hand_view 不使用解析后位于任一授权根的 PATH 编码器", { skip: process.platform === "win32" }, async (t) => {
+  const { dir, root } = await workspace(t);
+  const anotherRoot = path.join(dir, "another-project");
+  const bin = path.join(dir, "outside-projects");
+  await Promise.all([mkdir(anotherRoot), mkdir(bin)]);
+  const program = path.join(anotherRoot, "magick");
+  await writeFile(program, "#!/bin/sh\nexit 42\n", { mode: 0o700 });
+  await symlink(program, path.join(bin, "magick"));
+  const input = path.join(root, "image.png");
+  const original = png(14, 10);
+  await writeFile(input, original);
+  for (const searchPath of [anotherRoot, bin]) {
+    const reply = viewWithLinuxPath([root, anotherRoot], [input], searchPath);
+    assert.equal(reply.original, original.toString("base64"), reply.text);
+  }
 });
 
 test("hand_view 限制解码前的源图像素数与文件字节", async (t) => {
@@ -165,7 +186,7 @@ test("hand_view 缩放长边、按原图像素裁剪并核对区域", async (t) 
   assert.notEqual(whole.etag, cropped.etag);
 });
 
-test("macOS sips 应用 JPEG EXIF 方向后裁剪缩放，不保留元数据", { skip: process.platform !== "darwin" }, async (t) => {
+test("macOS sips 应用 JPEG EXIF 方向后裁剪缩放，保留色彩描述但去掉 EXIF", { skip: process.platform !== "darwin" }, async (t) => {
   const { view, root } = await workspace(t);
   const source = path.join(root, "source.png");
   const encoded = path.join(root, "encoded.jpg");
@@ -183,7 +204,9 @@ test("macOS sips 应用 JPEG EXIF 方向后裁剪缩放，不保留元数据", {
   assert.deepEqual([image.width, image.height, region.width, region.height], [40, 64, 64, 48]);
   const [r,, b] = firstPixel(region.data);
   assert.ok(b > 200 && r < 50, `expected blue, got ${firstPixel(region.data)}`);
-  assert.equal(Buffer.from(region.data).includes("eXIf"), false);
+  const encodedRegion = Buffer.from(region.data);
+  assert.ok(["iCCP", "cICP", "sRGB", "gAMA", "cHRM"].some((type) => encodedRegion.includes(type)));
+  assert.equal(encodedRegion.includes("eXIf"), false);
 });
 
 test("hand_view 的 GIF / WebP 动画只发第一帧", async (t) => {

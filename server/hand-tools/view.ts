@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -10,12 +10,13 @@ import {
   HAND_VIEW_LIMITS as limits, type HandImageMimeType, type HandToolInput, type HandToolOutputs, type HandToolResult,
 } from "../../shared/hand-tools.ts";
 import { FileTooLarge, readRegular } from "./files.ts";
-import type { HandPaths } from "./paths.ts";
+import { withinCanonicalRoot, type HandPaths } from "./paths.ts";
 
 /** 编码器或变换规则变更时更新。 */
-export const VIEW_ENCODER_VERSION = "1";
+export const VIEW_ENCODER_VERSION = "2";
 
 export interface ViewOptions {
+  roots: readonly string[] | null;
   ifNoneMatch?: readonly string[];
   signal: AbortSignal;
 }
@@ -33,7 +34,7 @@ const run = promisify(execFile);
 const unzip = promisify(inflate);
 class PreviewError extends Error {}
 const invalid = () => new PreviewError("The image is invalid, incomplete, or could not be decoded.");
-const unavailable = () => new PreviewError("Preview unavailable: no system image encoder is installed (sips or ImageMagick).");
+const unavailable = () => new PreviewError("Preview unavailable: no system image encoder is available (sips or ImageMagick).");
 
 function imageKind(bytes: Buffer): Kind {
   const ascii = (start: number, end: number) => bytes.toString("ascii", start, end);
@@ -187,19 +188,41 @@ function checkSize({ width, height }: Size) {
   }
 }
 
+async function resolveExecutable(candidate: string): Promise<string | undefined> {
+  try {
+    const program = await realpath(candidate);
+    if (!(await stat(program)).isFile()) return;
+    await access(program, constants.X_OK);
+    return program;
+  } catch {
+    return;
+  }
+}
+
 async function findEncoder(): Promise<Encoder | undefined> {
   if (process.platform === "darwin") {
-    if (await access("/usr/bin/sips", constants.X_OK).then(() => true, () => false)) return { program: "/usr/bin/sips", kind: "sips" };
+    const program = await resolveExecutable("/usr/bin/sips");
+    if (program) return { program, kind: "sips" };
   }
   // 只在插件进程的绝对 PATH 目录中查找，不使用工作区或会话传入的 PATH。
   for (const name of process.platform === "win32" ? ["magick.exe"] : ["magick", "convert"]) {
     for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
       if (!path.isAbsolute(dir)) continue;
-      const program = path.join(dir, name);
-      if (await stat(program).then((entry) => entry.isFile(), () => false) &&
-          await access(program, constants.X_OK).then(() => true, () => false)) return { program, kind: "magick" };
+      const program = await resolveExecutable(path.join(dir, name));
+      if (program) return { program, kind: "magick" };
     }
   }
+}
+
+async function trustedEncoder(roots: ViewOptions["roots"]): Promise<Encoder | undefined> {
+  const encoder = await findEncoder();
+  if (!encoder) return;
+  // 授权项目里的可执行文件仍可能被文件工具改写；用解析后的路径检查所有授权根。
+  for (const root of roots ?? []) {
+    const canonical = await realpath(root).catch(() => root);
+    if (await withinCanonicalRoot(canonical, encoder.program).catch(() => true)) return;
+  }
+  return encoder;
 }
 
 // 将原始像素坐标变换到显示方向；crop 使用纠正方向后的原图坐标。
@@ -281,13 +304,14 @@ async function render(bytes: Buffer, kind: Kind, header: Header | undefined, enc
       } else {
         await command([...magickLimits, magickInput, ...(kind === "gif" ? ["-coalesce"] : []), "+repage", ...magickOrientation[orientation - 1],
           "-crop", `${region.width}x${region.height}+${region.x}+${region.y}`, "+repage", "-resize", `${width}x${height}!`,
-          "-strip", "-colorspace", "sRGB", "-depth", "8", `PNG32:${output}`]);
+          "-depth", "8", `PNG32:${output}`]);
       }
       if ((await stat(out)).size <= limits.maxImageBytes) {
         const png = await readFile(out, { signal });
         const actual = pngHeader(png);
         if (actual.width !== width || actual.height !== height || actual.animated) throw invalid();
-        const essential = new Set(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"]);
+        // 保留编码器为输出像素写入的色彩描述，其余元数据（如 EXIF、文本）仍去掉。
+        const essential = new Set(["IHDR", "PLTE", "tRNS", "iCCP", "cICP", "sRGB", "gAMA", "cHRM", "IDAT", "IEND"]);
         const data = Buffer.concat([pngMagic, ...Array.from(pngChunks(png)).filter(({ type }) => essential.has(type)).map(({ chunk }) => chunk)]);
         return { data, mimeType: "image/png", width, height, ...(header.animated && { firstFrameOnly: true }) };
       }
@@ -338,7 +362,7 @@ const sha256 = (data: Buffer | string) => createHash("sha256").update(data).dige
 export async function viewImages(input: HandToolInput<"hand_view">, paths: HandPaths, options: ViewOptions): Promise<HandToolResult<"hand_view">> {
   const timeout = AbortSignal.timeout(limits.processingMs);
   const signal = AbortSignal.any([options.signal, timeout]);
-  const encoder = await findEncoder();
+  const encoder = await trustedEncoder(options.roots);
   const known = new Set(options.ifNoneMatch);
   const images: NonNullable<HandToolResult<"hand_view">["images"]> = [];
   const details: HandToolOutputs["hand_view"]["images"] = [];

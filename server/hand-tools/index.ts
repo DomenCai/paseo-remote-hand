@@ -70,7 +70,7 @@ export async function executeHandTool(name: string, input: unknown, options: Han
       }
       case "hand_view":
         // 每个路径由 viewImages 分别经 paths.authorize 检查。
-        return await viewImages(handTools[name].input.parse(input), paths, { ifNoneMatch: options.ifNoneMatch, signal });
+        return await viewImages(handTools[name].input.parse(input), paths, { roots: options.roots, ifNoneMatch: options.ifNoneMatch, signal });
       default:
         throw new Error(`Unknown hand tool: ${name}`);
     }
