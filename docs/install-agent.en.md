@@ -43,7 +43,7 @@ Requirements:
 
 | Item | Requirement | If not met |
 |---|---|---|
-| `paseo` | 0.16.1 or later | Ask the user to install or update the Paseo desktop app from <https://paseo.sh> |
+| `paseo` | 0.17.3 or later | Ask the user to install or update the Paseo desktop app from <https://paseo.sh> |
 | `git` | Runs | On macOS, run `xcode-select --install` |
 | `node` | 20.19.0 or later | Install with Homebrew (`brew install node`) or the official installer from nodejs.org |
 | `npm` | Runs | Same as above; it comes with Node |
@@ -195,7 +195,7 @@ After both sides are enabled with rendezvous peers, the first direct negotiation
 |---|---|---|
 | `spawn npm ENOENT` / `spawn git ENOENT` | The Paseo process can't find npm or git | After installing Node / git, have the user fully quit and reopen the Paseo app, then install again. If Node came from nvm or similar, use Homebrew or the official installer instead |
 | `Plugins are globally disabled` | Plugins are turned off | Go back to Step 2 |
-| `requirements` / version not satisfied | Paseo is older than 0.16.1 | Ask the user to update Paseo |
+| `requirements` / version not satisfied | Paseo is older than 0.17.3 | Ask the user to update Paseo |
 | `npm ci` network timeout | The npm registry is slow or blocked | Ask the user to set up a proxy or an npm mirror, then retry |
 | `git clone` fails | GitHub is unreachable | Ask the user to check the network or proxy, then retry |
 | Pairing code invalid or expired | More than 5 minutes passed, or it was already used | Have the brain generate a new pairing code |

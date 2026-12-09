@@ -36,7 +36,7 @@ flowchart LR
 
 ### 1. 安装 Paseo
 
-两台机器都需要 Paseo **0.16.1 或更新版本**，没装的话到 <https://paseo.sh> 下载。查看版本：打开 Paseo App →「设置」→「关于」。
+两台机器都需要 Paseo **0.17.3 或更新版本**，没装的话到 <https://paseo.sh> 下载。查看版本：打开 Paseo App →「设置」→「关于」。
 
 ### 2. 确认电脑上有 git 和 Node
 

@@ -21,7 +21,7 @@ export default function contribute(client: PluginClientContext) {
   });
   // L4 接好本机查询并启用镜像能力后，才向宿主注册面板。
   const removeMirrorWritebacks = ANNOUNCED_CAPABILITIES.includes("mirror-v1")
-    ? client.addAgentPanel?.({
+    ? client.addAgentPanel({
         id: "mirror-writebacks",
         title: messages.message("panels.mirrorWritebacks"),
         icon: "RefreshCw",

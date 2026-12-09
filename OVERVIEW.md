@@ -6,7 +6,7 @@ You can also opt in to **mirror sessions** per brain (requires mirror-capable ve
 
 ## Setup
 
-- Install Paseo 0.16.1 or later on both machines, turn plugins on and install Remote hand on both. The brain must be able to run the chosen provider in Paseo.
+- Install Paseo 0.17.3 or later on both machines, turn plugins on and install Remote hand on both. The brain must be able to run the chosen provider in Paseo.
 - On the brain, open the plugin's **Connected devices** tab and create a pairing code. The code is valid for five minutes and works once. Send it to the hand through a private channel.
 - On the hand, open the **Remote machines** tab, paste the code, review the risk notices and add the brain. It then appears as a provider of its own in the model picker, named with the display name you gave it.
 - The two machines talk over an end-to-end encrypted channel through a relay. The default relay is `relay.paseo.sh:443`. You can use your own relay that speaks the same protocol and has a valid TLS certificate. You do not need the Paseo daemon relay or daemon pairing.

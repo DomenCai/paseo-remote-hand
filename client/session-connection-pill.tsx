@@ -119,7 +119,7 @@ function createComposerPillItem(
   ComposerPill: ComponentType<ComposerPillProps>,
 ): ComponentType<ComposerPillItemProps> {
   const openRemoteMachines = () => {
-    client.openSettings?.("remote-machines");
+    client.openSettings("remote-machines");
   };
 
   function RemoteSessionConnectionPill({
@@ -187,17 +187,13 @@ function createComposerPillItem(
 }
 
 function startImperativeConnectionPills(client: PluginClientContext): () => void {
-  if (typeof client.addComposerPill !== "function" || typeof client.subscribe !== "function") {
-    return () => {};
-  }
-
   let disposed = false;
   const tracked = new Map<string, TrackedAgentEntry>();
   let listSubscription: OwnedSubscription<PaseoAgentListResult> | null = null;
   let unsubscribeListSnapshot: (() => void) | null = null;
 
   const openRemoteMachines = () => {
-    client.openSettings?.("remote-machines");
+    client.openSettings("remote-machines");
   };
 
   const removePill = (entry: TrackedAgentEntry) => {

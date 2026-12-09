@@ -14,7 +14,7 @@
     "docs/images/install-en/18-connected-devices-access.png"
   ],
   "requirements": {
-    "paseo": ">=0.16.1"
+    "paseo": ">=0.17.3"
   },
   "build": [
     [

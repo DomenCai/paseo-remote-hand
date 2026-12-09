@@ -38,7 +38,7 @@ One machine can be both a brain and a hand. **Install the plugin on both machine
 
 ### 1. Install Paseo
 
-Both machines need Paseo **0.16.1 or later**. Download it from <https://paseo.sh> if you don't have it. To check the version, open the Paseo app → **Settings** → **About**.
+Both machines need Paseo **0.17.3 or later**. Download it from <https://paseo.sh> if you don't have it. To check the version, open the Paseo app → **Settings** → **About**.
 
 ### 2. Check that git and Node are installed
 

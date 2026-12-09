@@ -6,7 +6,7 @@ Remote hand 让 agent 在另一台机器上运行，同时操作本机上的项�
 
 ## 设置
 
-- 两台机器都安装 Paseo 0.16.1 或更新版本，启用插件，并都装上 Remote hand。brain 需要能在 Paseo 里运行所选 provider。
+- 两台机器都安装 Paseo 0.17.3 或更新版本，启用插件，并都装上 Remote hand。brain 需要能在 Paseo 里运行所选 provider。
 - 在 brain 上打开插件的「已连接设备」标签页，生成配对码。配对码五分钟内有效，只能用一次；请通过私密渠道发给 hand。
 - 在 hand 上打开「远端机器」标签页，粘贴配对码，阅读风险提示后添加 brain。之后它会以你起的显示名称作为一个单独的 provider 出现在模型选择里。
 - 两台机器经 relay 建立端到端加密通道通信。默认 relay 是 `relay.paseo.sh:443`；也可以用自建 relay，需支持相同协议并有有效的 TLS 证书。不需要开启 Paseo daemon 的 relay，也不需要 daemon 配对。

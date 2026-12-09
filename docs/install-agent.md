@@ -41,7 +41,7 @@ npm --version
 
 | 项目 | 要求 | 不满足时 |
 |---|---|---|
-| `paseo` | 0.16.1 或更新 | 让用户从 <https://paseo.sh> 安装或升级 Paseo 桌面 App |
+| `paseo` | 0.17.3 或更新 | 让用户从 <https://paseo.sh> 安装或升级 Paseo 桌面 App |
 | `git` | 能运行 | macOS 运行 `xcode-select --install` |
 | `node` | 20.19.0 或更新 | 用 Homebrew（`brew install node`）或 nodejs.org 官方安装包安装 |
 | `npm` | 能运行 | 同上，随 Node 一起安装 |
@@ -193,7 +193,7 @@ node dev/rpc.mjs direct.set '{"enabled":true,"peers":["udp://<host>:<port>","tcp
 |---|---|---|
 | `spawn npm ENOENT` / `spawn git ENOENT` | Paseo 进程找不到 npm 或 git | 装好 Node / git 后，让用户彻底退出 Paseo App 再打开，然后重装；Node 由 nvm 等安装时，改用 Homebrew 或官方安装包 |
 | `Plugins are globally disabled` | 插件总开关没开 | 回到第 2 步 |
-| `requirements` / 版本不满足 | Paseo 低于 0.16.1 | 让用户升级 Paseo |
+| `requirements` / 版本不满足 | Paseo 低于 0.17.3 | 让用户升级 Paseo |
 | `npm ci` 网络超时 | 访问 npm registry 慢或被墙 | 让用户配置代理，或给 npm 设置镜像后重试 |
 | `git clone` 失败 | 访问 GitHub 失败 | 让用户检查网络或代理后重试 |
 | 配对码无效或过期 | 超过 5 分钟或已用过 | 让 brain 重新生成配对码 |
