@@ -1,49 +1,167 @@
+import { homedir } from "node:os";
+import path from "node:path";
 import type { HandToolInput, HandToolResult } from "../../shared/hand-tools.ts";
-import { NotImplementedError } from "../not-implemented.ts";
-import type { HandPaths } from "./paths.ts";
-
-// hand_paseo：在 hand 本机执行 paseo CLI。L1 实现。
+import { findPathExecutable } from "./executables.ts";
+import { hasCode, type HandPaths } from "./paths.ts";
+import { runCommands } from "./shell.ts";
 
 export interface PaseoCommand {
   /** 规范化后的子命令，例如 "run"、"wait"、"provider ls"。 */
   subcommand: string;
-  /**
-   * 镜像会话里 brain 据此决定同步：查询类都为 false；run、send 先推；wait 后拉。
-   * run 默认会等子 agent 跑完（没有 --no-wait），这时也要后拉；send 同理按是否等待判断。
-   */
   sync: { pushBefore: boolean; pullAfter: boolean };
-  /** 参数里指向 hand 文件的路径（--cwd、--image、--output-schema 等），受限档下执行前逐个授权。 */
+  /** CLI 会读的文件或目录；受限档下逐项授权。 */
   paths: string[];
 }
 
-/**
- * 纯函数，hand 执行前和 brain 的同步钩子都会调用。
- * 只放行白名单里的子命令（v1：run、send、wait、logs、inspect、ls、provider ls、provider models），
- * 拒绝 daemon、plugin、config、permit、start、restart 等，并拦下 --host、--home 这类把命令转到别的 daemon 的参数
- * （全局和子命令两级都要拦）。受限档下 --mode 由 runPaseo 拒绝，不替调用方改选。
- * 不允许时抛 Error，说明里写清哪个参数不允许。
- */
+// 按 Paseo 0.17.3 的 Commander 定义列举。新选项可能引入新路径或目标，默认拒绝。
+const globalOptions = {
+  flags: ["--json", "-q", "--quiet", "--no-headers", "--no-color", "-h", "--help", "-v", "--version"],
+  values: ["-o", "--format"],
+};
+const runNoWait = ["--no-wait", "--background", "-d", "--detach"];
+const commandOptions = new Map<string, { flags?: string[]; values?: string[] }>([
+  ["run", {
+    flags: runNoWait,
+    values: ["--provider", "--model", "--thinking", "--mode", "--title", "--name", "--cwd", "--image", "--output-schema",
+      "--new-workspace", "--workspace", "--worktree", "--worktree-mode", "--worktree-slug", "--new-branch", "--base",
+      "--branch", "--pr-number", "--forge", "--env", "--label", "--wait-timeout"],
+  }],
+  ["send", { flags: ["--no-wait"], values: ["--prompt", "--prompt-file", "--image", "--behavior"] }],
+  ["wait", { values: ["--timeout"] }],
+  ["logs", { flags: ["-f", "--follow"], values: ["--tail", "--filter", "--since"] }],
+  ["inspect", {}],
+  ["ls", { flags: ["-a", "--all", "-g", "--global", "--background"], values: ["--label", "--thinking"] }],
+  ["provider ls", {}],
+  ["provider models", { flags: ["--thinking"] }],
+]);
+
+const daemonSelectors = new Set(["--host", "--home"]);
+const printOnly = new Set(["-h", "--help", "-v", "--version"]);
+const displayArg = (value: string) => JSON.stringify(value.slice(0, 60));
+
+function parsePaseoArgs(args: readonly string[]) {
+  if (args.some((arg) => arg.includes("\0"))) throw new Error("Paseo arguments cannot contain NUL characters.");
+  const flags = new Set<string>();
+  const paths: string[] = [];
+  let i = 0;
+
+  function readOption(options: { flags?: string[]; values?: string[] } = {}) {
+    const arg = args[i++];
+    const equal = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const name = equal < 0 ? arg : arg.slice(0, equal);
+    if (daemonSelectors.has(name)) throw new Error(`Paseo option ${name} is not allowed; use the hand's local daemon.`);
+    if (globalOptions.values.includes(name) || options.values?.includes(name)) {
+      // Commander 的必填值即使以 '-' 开头也会被消费；不能把提示文字误当成选项。
+      const value = equal < 0 ? args[i++] : arg.slice(equal + 1);
+      if (value === undefined) throw new Error(`Paseo option ${name} requires a value.`);
+      flags.add(name);
+      if (name === "--cwd" || name === "--image") paths.push(value);
+      if (name === "--prompt-file") paths.push(value.trim());
+      if (name === "--output-schema" && !value.trimStart().startsWith("{")) paths.push(value.trim());
+    } else if (equal < 0 && (globalOptions.flags.includes(name) || options.flags?.includes(name))) {
+      flags.add(name);
+    } else {
+      throw new Error(`Paseo option ${displayArg(name)} is not allowed.`);
+    }
+  }
+
+  // 允许在子命令前传全局输出选项，但不允许用 -- 改变子命令的解析边界。
+  while (args[i]?.startsWith("-")) readOption();
+  let subcommand = args[i++] ?? "";
+  if (subcommand === "provider") subcommand += ` ${args[i++] ?? ""}`;
+  const options = commandOptions.get(subcommand);
+  if (!options) throw new Error(`Paseo subcommand ${displayArg(subcommand)} is not allowed.`);
+  while (i < args.length) {
+    if (args[i] === "--") break;
+    if (args[i].startsWith("-") && args[i] !== "-") readOption(options);
+    else i++;
+  }
+  const onlyPrints = [...flags].some((flag) => printOnly.has(flag));
+  const pushBefore = !onlyPrints && (subcommand === "run" || subcommand === "send");
+  const pullAfter = !onlyPrints && (subcommand === "wait"
+    || (subcommand === "run" && !runNoWait.some((flag) => flags.has(flag)))
+    || (subcommand === "send" && !flags.has("--no-wait")));
+  return { command: { subcommand, sync: { pushBefore, pullAfter }, paths }, flags };
+}
+
+/** 同一份纯解析规则供 hand 执行和 brain 的同步钩子使用。 */
 export function classifyPaseoArgs(args: readonly string[]): PaseoCommand {
-  void args;
-  throw new NotImplementedError("classifyPaseoArgs");
+  return parsePaseoArgs(args).command;
 }
 
 export interface PaseoRunOptions {
-  /** hand 会话的环境变量：带 PASEO_AGENT_ID，让子 agent 挂在这个会话下；也用其中的 PATH 找 paseo。 */
+  /** hand 会话环境，含 PATH 与用于父子会话关联的 PASEO_AGENT_ID。 */
   env?: Readonly<Record<string, string>>;
-  /** 受限档：拒绝 --mode，子 agent 一律用 provider 的默认 mode；参数里的路径逐个经 paths 授权。 */
+  /** 受限档只开放 provider/model 查询，不承诺 provider 有审批。 */
   restricted: boolean;
-  /** 本次调用的授权检查器；完全档下放行任意路径。 */
   paths: HandPaths;
   signal: AbortSignal;
   onOutput?: (chunk: string) => void;
 }
 
-/**
- * 以参数数组执行 paseo（不经 shell），cwd 已通过授权检查（缺省为会话绑定的工作树）。
- * 超时与 hand_bash 相同：默认 120 秒，最长 540 秒；输出上限、取消和进程树回收也与 hand_bash 一致。
- */
+function localPaseoEnv(sessionEnv: PaseoRunOptions["env"]): NodeJS.ProcessEnv {
+  const windows = process.platform === "win32";
+  const env = Object.fromEntries([...Object.entries(process.env), ...Object.entries(sessionEnv ?? {})]
+    .map(([key, value]) => [windows ? key.toUpperCase() : key, value]));
+  // 选择插件进程自己的 daemon home，不让会话的 PASEO_HOME 或 HOME 改变目标。
+  const home = process.env.PASEO_HOME ?? "~/.paseo";
+  const localHome = home.startsWith("~/") ? path.join(homedir(), home.slice(2)) : path.resolve(home);
+  return { ...env, PASEO_HOST: undefined, PASEO_HOME: home === "~" ? homedir() : localHome };
+}
+
+async function paseoExecutable(args: readonly string[], env: NodeJS.ProcessEnv) {
+  const windows = process.platform === "win32";
+  const executable = await findPathExecutable(windows ? "paseo.exe" : "paseo", env.PATH);
+  if (executable) return { executable, args };
+  if (windows) {
+    // Windows 的 npm 全局安装把 .cmd 放在 prefix；直接让 Node 执行官方入口，不解析 shim。
+    const entry = await findPathExecutable(path.join("node_modules", "@getpaseo", "cli", "bin", "paseo"), env.PATH);
+    if (entry) {
+      if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
+      return { executable: process.execPath, args: [entry, ...args] };
+    }
+  }
+}
+
+/** 直接传 argv；外层已经授权工作目录。终止 CLI 不会撤销 daemon 已受理的命令。 */
 export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, options: PaseoRunOptions): Promise<HandToolResult<"hand_paseo">> {
-  void input; void cwd; void options;
-  throw new NotImplementedError("hand_paseo");
+  const { signal } = options;
+  signal.throwIfAborted();
+  const { command: { subcommand, paths }, flags } = parsePaseoArgs(input.args);
+  if (options.restricted) {
+    for (const flag of ["--mode", "--env"]) {
+      if (flags.has(flag)) throw new Error(`Paseo option ${flag} is not allowed in restricted mode.`);
+    }
+    for (const target of paths) {
+      signal.throwIfAborted();
+      await options.paths.authorize(target);
+    }
+    if (subcommand === "run" || subcommand === "send") {
+      throw new Error(`Paseo ${subcommand} is disabled in restricted mode: the target provider's command approvals are not guaranteed.`);
+    }
+    // 0.17.x 的 ls（含默认列表）和按 ID 查询没有项目授权边界。
+    if (subcommand !== "provider ls" && subcommand !== "provider models") {
+      throw new Error(`Paseo ${subcommand} is disabled in restricted mode: the CLI cannot scope agent queries to authorized projects.`);
+    }
+  }
+
+  const missing = "paseo was not found on the hand session's PATH. Install the Paseo CLI or add its directory to PATH.";
+  const env = localPaseoEnv(options.env);
+  const command = await paseoExecutable(input.args, env);
+  signal.throwIfAborted();
+  if (!command) throw new Error(missing);
+  const result = await runCommands([command], cwd, {
+    env, signal, onOutput: options.onOutput, timeoutMs: input.timeout_ms, notFound: missing,
+  }).catch((error: unknown) => {
+    if (hasCode(error, "ENOENT")) throw new Error(missing);
+    if (hasCode(error, "EACCES", "EPERM", "ENOEXEC")) throw new Error("Could not execute the Paseo CLI on the hand.");
+    throw error;
+  });
+  const { cancelled, timedOut } = result.structured;
+  const uncertain = (cancelled || timedOut) && (subcommand === "run" || subcommand === "send");
+  return {
+    ...result,
+    text: uncertain ? `${result.text}\nThe daemon may already have accepted the command. Check the agent before retrying.` : result.text,
+    structured: { ...result.structured, subcommand },
+  };
 }

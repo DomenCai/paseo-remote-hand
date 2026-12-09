@@ -72,29 +72,33 @@ function killWindowsTree(pid: number) {
   });
 }
 
-export async function runShell(
-  input: HandToolInput<"hand_bash">,
+type CommandOutput = HandToolOutputs["hand_bash"];
+type CommandOptions = {
+  env?: Readonly<NodeJS.ProcessEnv>;
+  signal: AbortSignal;
+  onOutput?: (chunk: string) => void;
+};
+
+// 两个命令工具共用输出预算、UTF-8 解码和进程树回收；shell 只由调用方选择。
+export async function runCommands(
+  commands: readonly { executable: string; args: readonly string[] }[],
   cwd: string,
-  { shell, env, signal, onOutput }: {
-    shell?: HandShell; env?: Readonly<Record<string, string>>; signal: AbortSignal; onOutput?: (chunk: string) => void;
+  { env, signal, onOutput, timeoutMs = DEFAULT_TIMEOUT_MS, resolveExecutable, notFound }: CommandOptions & {
+    timeoutMs?: number;
+    resolveExecutable?: (candidate: string) => Promise<string | undefined>;
+    notFound: string;
   },
-): Promise<HandToolResult<"hand_bash">> {
-  type Output = HandToolOutputs["hand_bash"];
+): Promise<HandToolResult<"hand_bash"> & { structured: CommandOutput }> {
   const windows = process.platform === "win32";
-  const deadline = Date.now() + (input.timeout_ms ?? DEFAULT_TIMEOUT_MS);
-  const commands = shellCommands(input.command, shell);
+  const deadline = Date.now() + timeoutMs;
 
   for (const { executable: candidate, args } of commands) {
-    const executable = windows && !shell
-      ? candidate === "pwsh.exe"
-        ? await findPathExecutable(candidate)
-        : windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe")
-      : candidate;
+    const executable = resolveExecutable ? await resolveExecutable(candidate) : candidate;
     if (!executable) continue;
     signal.throwIfAborted();
-    const result = await new Promise<Output | undefined>((resolve, reject) => {
+    const result = await new Promise<CommandOutput | undefined>((resolve, reject) => {
       const child = spawn(executable, args, {
-        cwd, env: { ...process.env, ...env }, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+        cwd, env, detached: !windows, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       });
       const decoders = [new StringDecoder("utf8"), new StringDecoder("utf8")];
       const collected: string[] = [];
@@ -183,7 +187,7 @@ export async function runShell(
 
     if (!result) continue;
     const status = result.cancelled ? "Command cancelled." :
-      result.timedOut ? `Command timed out after ${input.timeout_ms ?? DEFAULT_TIMEOUT_MS} ms.` :
+      result.timedOut ? `Command timed out after ${timeoutMs} ms.` :
         result.exitCode !== null ? `Exit code: ${result.exitCode}` : `Command terminated by ${result.signal ?? "an unknown signal"}.`;
     return {
       text: [result.output, status, result.terminationError].filter(Boolean).join("\n"),
@@ -191,5 +195,19 @@ export async function runShell(
       structured: result,
     };
   }
-  throw new Error("PowerShell was not found; install pwsh or configure a Git Bash executable.");
+  throw new Error(notFound);
+}
+
+export function runShell(
+  input: HandToolInput<"hand_bash">,
+  cwd: string,
+  { shell, env, signal, onOutput }: CommandOptions & { shell?: HandShell },
+): Promise<HandToolResult<"hand_bash">> {
+  return runCommands(shellCommands(input.command, shell), cwd, {
+    env: { ...process.env, ...env }, signal, onOutput, timeoutMs: input.timeout_ms,
+    resolveExecutable: process.platform === "win32" && !shell ? async (candidate) => candidate === "pwsh.exe"
+      ? findPathExecutable(candidate)
+      : windowsSystemExecutable("WindowsPowerShell\\v1.0\\powershell.exe") : undefined,
+    notFound: "PowerShell was not found; install pwsh or configure a Git Bash executable.",
+  });
 }

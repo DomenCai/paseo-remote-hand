@@ -7,7 +7,7 @@ export type Capability = (typeof CAPABILITIES)[number];
 // 每行之间隔一行注释，几个任务并行修改时 git 不会判成冲突。
 const announced: Record<Capability, boolean> = {
   // L1：hand 能执行 hand_paseo；brain 能把它放进工具集并转发。
-  "hand-paseo": false,
+  "hand-paseo": true,
   // L2：hand 能执行 hand_view 并逐张发图片事件；brain 能组装 MCP 图片块并缓存。
   "hand-view": true,
   // L4：两端实现 shared/mirror.ts 的全部请求，brain 能放置镜像目录，hand 能注册 -mirror provider。

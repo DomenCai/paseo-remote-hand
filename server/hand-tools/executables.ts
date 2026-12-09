@@ -3,8 +3,10 @@ import { access, stat } from "node:fs/promises";
 import path from "node:path";
 import { absolutePath, hasCode } from "./paths.ts";
 
-export async function findPathExecutable(name: string): Promise<string | undefined> {
-  const directories = process.env.PATH ?? (process.platform === "win32" ? "" : "/usr/bin:/bin");
+export async function findPathExecutable(
+  name: string,
+  directories = process.env.PATH ?? (process.platform === "win32" ? "" : "/usr/bin:/bin"),
+): Promise<string | undefined> {
   for (const entry of directories.split(path.delimiter)) {
     let directory: string;
     try {
