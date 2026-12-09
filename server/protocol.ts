@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ANNOUNCED_CAPABILITIES, CAPABILITY_NAME, MAX_CAPABILITIES } from "../shared/capabilities.ts";
 import { ErrorCodeSchema, JsonSchema, MethodSchema, ProtocolError, RequestIdSchema, type Json, validate } from "./frames.ts";
 import { streamFrame, Streams } from "./streams.ts";
 
@@ -9,6 +10,8 @@ export const MAX_FRAME_BYTES = 128 * 1024;
 const MAX_PENDING = 32;
 const MAX_WRITES = 128;
 const DEADLINE_MS = 10_000;
+// 应用层可以按需放宽单个请求的超时（例如镜像同步），但不超过这个上限。
+export const MAX_REQUEST_TIMEOUT_MS = 10 * 60_000;
 
 const frameSchema = z.discriminatedUnion("type", [
   z.object({
@@ -16,6 +19,8 @@ const frameSchema = z.discriminatedUnion("type", [
     protocolVersion: z.int().positive(),
     pluginVersion: z.string().regex(/^[a-zA-Z0-9.+-]{1,64}$/),
     port: z.literal(true).optional(),
+    // 可选能力位，见 shared/capabilities.ts。旧版的 hello 是非严格 schema，会忽略它。
+    capabilities: z.array(z.string().regex(CAPABILITY_NAME)).max(MAX_CAPABILITIES).optional(),
   }),
   z.object({ type: z.literal("request"), id: RequestIdSchema, method: MethodSchema, payload: z.unknown() }),
   z.object({ type: z.literal("request.cancel"), id: RequestIdSchema }),
@@ -35,9 +40,16 @@ type Pending = {
 };
 type Handler = (payload: Json, signal: AbortSignal) => Promise<Json> | AsyncIterable<Json>;
 
+export interface RequestOptions {
+  /** 默认 10 秒，最多 MAX_REQUEST_TIMEOUT_MS。 */
+  timeoutMs?: number;
+}
+
 export interface ConnectionPort {
   readonly signal: AbortSignal;
-  request(method: string, params: Json, signal?: AbortSignal): Promise<Json>;
+  /** 对端在 hello 里宣告的能力；旧版对端为空集。 */
+  readonly peerCapabilities: ReadonlySet<string>;
+  request(method: string, params: Json, signal?: AbortSignal, options?: RequestOptions): Promise<Json>;
   open(method: string, params: Json, signal?: AbortSignal): AsyncIterable<Json>;
   handle(method: string, handler: Handler): () => void;
 }
@@ -64,6 +76,7 @@ export class Peer {
   #sentHello = false;
   #receivedHello = false;
   #supportsPort = false;
+  #peerCapabilities: ReadonlySet<string> = new Set();
   #failure?: ProtocolError;
   #handler?: ControlHandler;
   #port?: ConnectionPort;
@@ -79,16 +92,23 @@ export class Peer {
   readonly #sendText: (text: string) => Promise<void>;
   readonly #closeTransport: () => void;
   readonly #version: number;
+  readonly #capabilities: readonly string[];
 
-  constructor(sendText: (text: string) => Promise<void>, closeTransport: () => void, version = PROTOCOL_VERSION) {
+  // version、capabilities 只供测试模拟别的版本。
+  constructor(
+    sendText: (text: string) => Promise<void>, closeTransport: () => void, version = PROTOCOL_VERSION,
+    capabilities: readonly string[] = ANNOUNCED_CAPABILITIES,
+  ) {
     this.#sendText = sendText;
     this.#closeTransport = closeTransport;
     this.#version = version;
+    this.#capabilities = capabilities;
     void this.ready.catch(() => {});
   }
 
   get failure() { return this.#failure; }
   get port() { return this.#lifetime.signal.aborted ? undefined : this.#port; }
+  get peerCapabilities() { return this.#peerCapabilities; }
 
   serve(handler: ControlHandler): void {
     this.#handler = handler;
@@ -110,9 +130,11 @@ export class Peer {
     });
     this.#port = {
       signal: this.#lifetime.signal,
-      request: async (method, params, signal) => {
+      peerCapabilities: this.#peerCapabilities,
+      request: async (method, params, signal, options) => {
         this.#checkMethod(method);
-        return validate(JsonSchema, await this.request(method, params, DEADLINE_MS, signal));
+        const timeout = Math.min(Math.max(options?.timeoutMs ?? DEADLINE_MS, 1), MAX_REQUEST_TIMEOUT_MS);
+        return validate(JsonSchema, await this.request(method, params, timeout, signal));
       },
       open: (method, params, signal) => {
         this.#checkMethod(method);
@@ -132,7 +154,9 @@ export class Peer {
 
   start(): void {
     if (this.#failure) return;
-    void this.#send({ type: "hello", protocolVersion: this.#version, pluginVersion: PLUGIN_VERSION, port: true })
+    // 没有能力要宣告时不带这个字段，线上格式与旧版完全一致。
+    const capabilities = this.#capabilities.length ? { capabilities: [...this.#capabilities] } : {};
+    void this.#send({ type: "hello", protocolVersion: this.#version, pluginVersion: PLUGIN_VERSION, port: true, ...capabilities })
       .then(() => { this.#sentHello = true; this.#checkReady(); })
       .catch(() => this.close());
   }
@@ -151,6 +175,7 @@ export class Peer {
           }
           this.#receivedHello = true;
           this.#supportsPort = frame.port === true;
+          this.#peerCapabilities = new Set(frame.capabilities);
           this.#checkReady();
           return;
         case "revoked":

@@ -2,7 +2,8 @@
 
 Relay v2 为 brain 建立一条控制 WebSocket，为每个 hand 连接建立一条数据 WebSocket。应用帧只走强制 protected 的 Noise 通道，均为 UTF-8 JSON，单帧上限 128 KiB。
 
-- 双方首帧为 `hello { protocolVersion: 1, pluginVersion, port?: true }`。协议版本必须相同；两端均支持 `port` 且设备认证成功后才开放应用端口和流帧。
+- 双方首帧为 `hello { protocolVersion: 1, pluginVersion, port?: true, capabilities?: string[] }`。协议版本必须相同；两端均支持 `port` 且设备认证成功后才开放应用端口和流帧。
+- `capabilities` 是可选能力位，取值见 `shared/capabilities.ts`（`hand-paseo`、`hand-view`、`mirror-v1`），不升协议版本。hello 按非严格 schema 解析，旧版忽略这个字段；没有能力要宣告时不发送，线上格式与旧版相同。端口的 `peerCapabilities` 给出对端宣告的集合，旧版对端为空集；直连沿用 relay 连接的能力。不认识的能力名照样接收但无人使用，格式不符（`^[a-z0-9][a-z0-9.-]{0,63}$`，最多 64 个）按协议错误处理。
 - 请求为 `request { id, method, payload }`，成功返回 `response { id, payload }`，失败返回 `error { id, code, message? }`。`message` 只在 handler 抛出插件自己构造的 `ProtocolError` 时附上，例如 brain 的并发上限提示；其他异常一律只回 `failure`，不带文字，以免把本机细节发给对端。旧版收到 `message` 会忽略，仍显示该 code 的默认文字。各方向独立分配递增 ID，响应可乱序，最多 32 个请求在途。取消或超时会向支持端口的对端发送 `request.cancel { id }`，并取消 handler 的 signal。连接关闭后不重放请求。
 - `describe` 可在认证前读取 `brainName`、`os`、`relay`、`risks`，预览不发送邀请秘密。`auth.challenge` 返回连接专用的 32 字节随机数，有效期 15 秒，每连接只允许一次认证尝试。
 - `auth.pair` 发送 Ed25519 公钥、签名、邀请秘密、设备名和已确认风险码；`auth.resume` 只发送公钥和签名。签名覆盖 `["remote-hand/v1", purpose, fingerprint, challenge, ...]` 的 UTF-8 JSON，其中配对的 `purpose` 为 `pair`，并附邀请秘密的 SHA-256；重连使用 `reconnect`。
@@ -11,7 +12,7 @@ Relay v2 为 brain 建立一条控制 WebSocket，为每个 hand 连接建立一
 
 ## 双向端口与流
 
-`BrainService.port(deviceId)` 和 `HandService.port(brainId)` 返回当前认证连接上的 `ConnectionPort`，不可用时返回 `undefined`。两端都可调用 `request(method, params, signal?)`、`open(method, params, signal?)`，并用 `handle(method, handler)` 注册接收端。方法名及数据由应用层约定；普通 handler 返回 `Promise<Json>`，流 handler 返回 `AsyncIterable<Json>`。端口的 `signal` 在断线或撤销时取消，取消单个操作只影响对应 handler。
+`BrainService.port(deviceId)` 和 `HandService.port(brainId)` 返回当前认证连接上的 `ConnectionPort`，不可用时返回 `undefined`。两端都可调用 `request(method, params, signal?, { timeoutMs? })`、`open(method, params, signal?)`，并用 `handle(method, handler)` 注册接收端。普通请求默认 10 秒超时，可按需放宽到最多 10 分钟（例如镜像同步）。方法名及数据由应用层约定；普通 handler 返回 `Promise<Json>`，流 handler 返回 `AsyncIterable<Json>`。端口的 `signal` 在断线或撤销时取消，取消单个操作只影响对应 handler。
 
 - `stream.open { streamId, requestId, method, payload }` 是流式请求，由读取方在第一次 `next()` 时发出。ID 以 `h:` / `b:` 区分发起方向。
 - `stream.credit { streamId, bytes: 524288 }` 允许发送方拉取一个 JSON 事件；初始额度为零。每次 `next()` 只给一份额度，未用完的额度不结转。

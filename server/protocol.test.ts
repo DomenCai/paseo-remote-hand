@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import { SelectedPort } from "./direct/selected-port.ts";
 import { ProtocolError } from "./frames.ts";
 import { Peer } from "./protocol.ts";
 import { CONNECTION_WINDOW_BYTES, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES } from "./streams.ts";
 
 type Packet = { type: string; streamId?: string; bytes?: number; chunk?: string };
 
-async function pair(t: TestContext, route?: (from: "brain" | "hand", frame: Packet, deliver: () => void) => void) {
+async function pair(
+  t: TestContext, route?: (from: "brain" | "hand", frame: Packet, deliver: () => void) => void,
+  capabilities: { hand?: string[]; brain?: string[] } = {},
+) {
   const frames: Packet[] = [];
   function send(from: "brain" | "hand", receive: () => Peer) {
     return async (text: string) => {
@@ -18,8 +22,8 @@ async function pair(t: TestContext, route?: (from: "brain" | "hand", frame: Pack
       else deliver();
     };
   }
-  const left: Peer = new Peer(send("hand", () => right), () => queueMicrotask(() => right.close()));
-  const right: Peer = new Peer(send("brain", () => left), () => queueMicrotask(() => left.close()));
+  const left: Peer = new Peer(send("hand", () => right), () => queueMicrotask(() => right.close()), undefined, capabilities.hand);
+  const right: Peer = new Peer(send("brain", () => left), () => queueMicrotask(() => left.close()), undefined, capabilities.brain);
   t.after(() => { left.close(); right.close(); });
   left.start();
   right.start();
@@ -173,4 +177,62 @@ test("插件构造的错误把说明传给对端，其他异常只回 failure", 
   brain.handle("crash", async () => { throw new Error("ENOENT /home/paseo/secret"); });
   await assert.rejects(hand.request("limited", null), { code: "failure", message: "This device already has 1 running session(s)." });
   await assert.rejects(hand.request("crash", null), { code: "failure", message: "The peer could not complete the Remote hand operation." });
+});
+
+test("没有能力要宣告时 hello 与旧版逐字相同，双方读到空集", { timeout: 2000 }, async (t) => {
+  // 显式传空集：各任务打开自己的能力后，这条仍然检验「不宣告时线上格式不变」。
+  const { hand, brain, frames } = await pair(t, undefined, { hand: [], brain: [] });
+  const hellos = frames.filter(({ type }) => type === "hello");
+  assert.equal(hellos.length, 2);
+  for (const hello of hellos) assert.deepEqual(Object.keys(hello).sort(), ["pluginVersion", "port", "protocolVersion", "type"]);
+  assert.equal(hand.peerCapabilities.size, 0);
+  assert.equal(brain.peerCapabilities.size, 0);
+});
+
+test("新端宣告能力、对端是旧版：照常握手，新端读到空集，旧端看不到新字段", { timeout: 2000 }, async (t) => {
+  const { hand, brain, frames } = await pair(t, undefined, { hand: ["hand-paseo", "mirror-v1"] });
+  assert.deepEqual([...brain.peerCapabilities].sort(), ["hand-paseo", "mirror-v1"]);
+  assert.equal(hand.peerCapabilities.size, 0);
+  const hellos = frames.filter(({ type }) => type === "hello") as Array<Packet & { capabilities?: string[] }>;
+  assert.deepEqual(hellos.map(({ capabilities }) => capabilities), [["hand-paseo", "mirror-v1"], undefined]);
+  // 握手后端口照常可用。
+  brain.handle("echo", async (value) => value);
+  assert.deepEqual(await hand.request("echo", { ok: true }), { ok: true });
+});
+
+test("双方都宣告能力时各自读到对端的集合，SelectedPort 沿用 relay 连接的能力", { timeout: 2000 }, async (t) => {
+  const { hand, brain } = await pair(t, undefined, { hand: ["hand-view"], brain: ["mirror-v1"] });
+  assert.deepEqual([...hand.peerCapabilities], ["mirror-v1"]);
+  assert.deepEqual([...brain.peerCapabilities], ["hand-view"]);
+  assert.deepEqual([...new SelectedPort(hand).peerCapabilities], ["mirror-v1"]);
+});
+
+test("hello 按非严格 schema 解析：旧版据此忽略 capabilities，本版也忽略不认识的字段并保留未知能力名", { timeout: 2000 }, async (t) => {
+  const sent: string[] = [];
+  const peer = new Peer(async (text) => { sent.push(text); }, () => {});
+  t.after(() => peer.close());
+  peer.start();
+  peer.receive(JSON.stringify({
+    type: "hello", protocolVersion: 1, pluginVersion: "9.9.9", port: true,
+    capabilities: ["mirror-v1", "future-x"], future: { anything: true },
+  }));
+  await peer.ready;
+  assert.deepEqual([...peer.peerCapabilities].sort(), ["future-x", "mirror-v1"]);
+  assert.equal(JSON.parse(sent[0]).capabilities, undefined);
+});
+
+test("能力名格式不对算协议错误", { timeout: 2000 }, async (t) => {
+  const peer = new Peer(async () => {}, () => {});
+  t.after(() => peer.close());
+  peer.start();
+  peer.receive(JSON.stringify({ type: "hello", protocolVersion: 1, pluginVersion: "9.9.9", port: true, capabilities: ["Bad Name"] }));
+  await assert.rejects(peer.ready, { code: "invalid" });
+});
+
+test("普通请求可以按需改超时", { timeout: 2000 }, async (t) => {
+  const { hand, brain } = await pair(t);
+  brain.handle("never", (_, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })));
+  const started = Date.now();
+  await assert.rejects(hand.request("never", null, undefined, { timeoutMs: 30 }), { code: "timeout" });
+  assert.ok(Date.now() - started < 1000);
 });
