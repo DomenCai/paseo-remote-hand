@@ -500,8 +500,8 @@ export function createHandMirrorSessions(dir: string, access: {
           signal.throwIfAborted();
           if (allowed(old.brainId, old.cwd)) return;
           const log = await readLog();
-          const row = current(log, { ...context, agentId }, old.lease);
-          if (!row.released && canArchive(log, row, old.lease)) await settleArchive({ ...context, agentId }, old.lease);
+          const row = find(log, context, old.lease.mirrorId);
+          if (row.agentId === agentId && !row.released && canArchive(log, row, old.lease)) await settleArchive({ ...context, agentId }, old.lease);
         });
       }
     },
