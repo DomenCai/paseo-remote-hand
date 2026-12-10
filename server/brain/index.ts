@@ -24,6 +24,7 @@ import { mirrorError } from "../mirror/sync/errors.ts";
 import { errorMessage, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { ToolResultAssembler } from "../tool-result.ts";
 import { createHandMcp, handMcpName, type HandMcpSession } from "./hand-mcp.ts";
+import { listOwnedSubagents } from "./subagents.ts";
 import { agentEvents, fetchPage, findPrompt, promptPrefixKey } from "./timeline.ts";
 import { createViewCache, type ViewCache } from "./view-cache.ts";
 
@@ -331,8 +332,8 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = crea
     };
   }
 
-  function attach({ deviceId, paseo, access, port }: {
-    deviceId: string; paseo: BrainApi | (() => Promise<BrainApi>); access: BrainAccess; port: RemoteAgentPort;
+  function attach({ deviceId, deviceName, paseo, access, port }: {
+    deviceId: string; deviceName?: string; paseo: BrainApi | (() => Promise<BrainApi>); access: BrainAccess; port: RemoteAgentPort;
   }) {
     ownerSchema.shape.deviceId.parse(deviceId);
     port.signal.throwIfAborted();
@@ -447,8 +448,20 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = crea
     }
 
     try {
-      // 协议 v2 固定提供这些方法；只在收到请求后访问镜像存储。
-      const handlers = createMirrorRequestHandlers({ paseoHome, deviceId });
+      // 只在收到请求后访问镜像存储。
+      const handlers = createMirrorRequestHandlers({ paseoHome, deviceId, deviceName, async canArchive(lease, agentId, root, callSignal) {
+        const promptKey = JSON.stringify([deviceId, agentId]);
+        async function idle() {
+          const { state, owner } = await owned(agentId, callSignal);
+          return owner.mode === "mirror" && owner.mirror?.mirrorId === lease.mirrorId &&
+            !acceptingPrompts.has(promptKey) && !activeTools.has(agentId) && !state.activeTurn &&
+            (state.status === "idle" || state.status === "closed") && await realpath(state.cwd) === await realpath(root);
+        }
+        if (!await idle() || !subagents) return false;
+        const native = await listOwnedSubagents(await subagents(), agentId);
+        if (native.some(({ status }) => !["completed", "failed", "canceled"].includes(status))) return false;
+        return idle();
+      } });
       // 一一对应的解析和输出校验仍用和 agent 请求相同的入口。
       for (const method of Object.keys(mirrorRequests) as (keyof typeof mirrorRequests)[]) {
         removers.push(port.handle(method, async (params, incoming) => {

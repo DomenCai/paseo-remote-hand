@@ -56,8 +56,8 @@ test("可执行位变化可被对账和 CAS 识别；跳过的目录不等于 ab
   });
   assert.deepEqual(page.skipped, [{ path: "private", reason: "unreadable" }]);
   const lease = { mirrorId: randomUUID(), generation: 2 };
-  assert.ok(mirrorRequests["mirror.release"].input.safeParse(lease).success);
-  assert.equal(mirrorRequests["mirror.release"].input.safeParse({ mirrorId: lease.mirrorId }).success, false);
+  assert.ok(mirrorRequests["mirror.archive"].input.safeParse({ ...lease, sessionId: "hand-id", agentId: "brain-id", baseline: "a".repeat(64) }).success);
+  assert.equal(mirrorRequests["mirror.archive"].input.safeParse({ mirrorId: lease.mirrorId }).success, false);
 });
 
 test("批次按序列化字节分批，最大明细的 apply/batch 响应仍放得进单帧", () => {
@@ -117,7 +117,7 @@ test("remoteRequest 将镜像超时和 signal 传到端口，旧调用不传选�
     signal, async request(...args) { calls.push(args); return { created: true }; },
     async *open() {}, handle() { return () => {}; },
   };
-  const input = { mirrorId: randomUUID(), generation: 1, project: "repo" };
+  const input = { mirrorId: randomUUID(), generation: 1, project: "repo", worktree: "/repo", sessionId: "hand-session" };
   await remoteRequest(port, "mirror.open", input, signal, { timeoutMs: MIRROR_LIMITS.requestTimeoutMs });
   await remoteRequest(port, "mirror.open", input, signal);
   assert.deepEqual(calls, [["mirror.open", input, signal, { timeoutMs: 60_000 }], ["mirror.open", input, signal]]);
@@ -156,14 +156,14 @@ test("镜像请求并入 remote agent 的方法表，方法名合法，最大的
 test("目录布局：镜像、元数据、缓存分开，且与远程模式的 workspaces 分开", () => {
   const home = path.resolve("/paseo");
   const mirrorId = randomUUID();
-  const layout = mirrorLayout(home, "device-1", mirrorId, "my project");
+  const layout = mirrorLayout(home, "device-1", mirrorId, ["laptop-device-1", "my-project", "2c456834"]);
   const base = path.join(home, "plugin-data", "remote-hand");
-  assert.ok(layout.root.startsWith(path.join(base, "mirrors", "device-1", "my-project-")));
-  assert.equal(layout.meta, path.join(base, "mirror-meta", "device-1", mirrorId));
+  assert.equal(layout.root, path.join(base, "mirrors", "laptop-device-1", "my-project", "2c456834"));
+  assert.equal(layout.meta, path.join(base, "mirror-meta-v3", "device-1", mirrorId));
   assert.equal(layout.cache, path.join(base, "mirror-cache", "device-1"));
-  assert.deepEqual(mirrorLayout(home, "device-1", mirrorId, "my project"), layout);
-  assert.throws(() => mirrorLayout(home, "../x", mirrorId, "p"));
-  assert.throws(() => mirrorLayout(home, "device-1", "../x", "p"));
+  assert.deepEqual(mirrorLayout(home, "device-1", mirrorId, ["laptop-device-1", "my-project", "2c456834"]), layout);
+  assert.throws(() => mirrorLayout(home, "../x", mirrorId, ["laptop-device-1", "p", "2c456834"]));
+  assert.throws(() => mirrorLayout(home, "device-1", "../x", ["laptop-device-1", "p", "2c456834"]));
 });
 
 test("空钩子：不处理镜像同步", async () => {

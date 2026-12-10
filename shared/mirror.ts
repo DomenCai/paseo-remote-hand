@@ -282,6 +282,12 @@ export const MirrorBatchSchema = mirror.extend({ batchId: z.uuid(), ops: z.array
   .refine(fitsPayload, "Mirror apply batch exceeds its byte budget.");
 export type MirrorBatch = z.infer<typeof MirrorBatchSchema>;
 
+/** 由 hand 提供完整对话 ID 和已经规范化的工作树身份，路径仅在 brain 本地分配。 */
+export const MirrorDirectoryBindingSchema = z.strictObject({
+  project: z.string().min(1).max(255), worktree: z.string().min(1).max(4096), sessionId: z.string().min(1).max(1024),
+});
+export type MirrorDirectoryBinding = z.infer<typeof MirrorDirectoryBindingSchema>;
+
 export const mirrorRequests = {
   /** 写回前确认 brain 实现了镜像根身份校验。旧 v2 仍可连接和使用普通远程模式。 */
   "mirror.verify": {
@@ -290,7 +296,7 @@ export const mirrorRequests = {
   },
   /** 建立或找回镜像目录。拒绝比记录旧的代次；已释放的代次也不能重新打开。 */
   "mirror.open": {
-    input: mirror.extend({ project: z.string().min(1).max(255) }),
+    input: mirror.extend(MirrorDirectoryBindingSchema.shape),
     output: z.strictObject({ created: z.boolean() }),
   },
   /** brain 扫描镜像目录得到的当前清单，按游标分页，响应控制在 MIRROR_LIMITS.responseBytes 内。 */
@@ -365,9 +371,11 @@ export const mirrorRequests = {
     }).refine(fitsPayload, "Mirror metadata page exceeds its byte budget."),
     output: empty,
   },
-  /** 只在记录代次与请求相同且无在途修改时删除；迟到的清理不得影响已重新启用的镜像。 */
-  "mirror.release": {
-    input: mirror,
+  /** hand 在主对话归档或撤权时请求清理；只有在线确认宿主及磁盘安全，才返回 removed。
+   * probe 只查询该代次是否已移出工作目录，不发起新的清理。
+   */
+  "mirror.archive": {
+    input: mirror.extend({ sessionId: MirrorDirectoryBindingSchema.shape.sessionId, agentId: z.string().min(1).max(1024), baseline: Sha256Schema, probe: z.literal(true).optional() }),
     output: z.strictObject({ removed: z.boolean() }),
   },
 } as const;

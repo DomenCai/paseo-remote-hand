@@ -9,7 +9,7 @@ import { MIRROR_LIMITS, mirrorJsonBytes, mirrorRequests, type MirrorBatch } from
 import { writeMirrorJson } from "./baseline.ts";
 import { mirrorLayout } from "./layout.ts";
 import { observedSide } from "./reconcile.ts";
-import { openBlobCache, openMirrorStore } from "./store.ts";
+import { openBlobCache, openMirrorStore, openRegisteredMirror } from "./store.ts";
 
 const signal = new AbortController().signal;
 const absent = { type: "absent" } as const;
@@ -19,14 +19,19 @@ async function fixture(t: TestContext) {
   const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "mirror-store-")));
   t.after(() => rm(home, { recursive: true, force: true }));
   const lease = { mirrorId: randomUUID(), generation: 1 };
-  const layout = mirrorLayout(home, "test-device", lease.mirrorId, "project");
+  const directory: [string, string, string] = ["device-12345678", "project", "9a412fe7"];
+  const layout = mirrorLayout(home, "test-device", lease.mirrorId, directory);
+  const open = (lease: { mirrorId: string; generation: number }) => openRegisteredMirror(
+    layout.meta, lease, { project: "project", worktree: "/hand/project", sessionId: "9a412fe7-aaaa" },
+    async () => ({ directory, layout }),
+  );
   const cache = openBlobCache(layout.cache), store = openMirrorStore(layout);
   const put = async (content: string) => {
     const state = text(content);
     assert.equal(await cache.write({ ...state, offset: 0, data: Buffer.from(content) }), true);
     return state;
   };
-  return { home, lease, layout, cache, store, put };
+  return { home, lease, layout, cache, store, put, open };
 }
 
 test("缓存乱序分片验哈希；错包丢弃，物化文件不共享 inode", async (t) => {
@@ -51,8 +56,8 @@ test("缓存乱序分片验哈希；错包丢弃，物化文件不共享 inode",
 });
 
 test("清单按 JSON 字节分页，跳过不可读祖先并在扫描变化时换 ID", { skip: process.platform === "win32" }, async (t) => {
-  const { store, lease, layout } = await fixture(t);
-  await store.open(lease);
+  const { store, lease, layout, open } = await fixture(t);
+  await open(lease);
   // 这些名字会经 JSON 转义，单按项数分页就会超限。
   await Promise.all(Array.from({ length: 240 }, (_, i) => writeFile(path.join(layout.root, `${i}-${"\n".repeat(230)}`), "abc")));
   const locked = path.join(layout.root, "locked");
@@ -82,8 +87,8 @@ test("清单按 JSON 字节分页，跳过不可读祖先并在扫描变化时�
 });
 
 test("批次幂等跨实例，旧代次只允许查询，释放保留水位", async (t) => {
-  const { store, cache, lease, layout, put } = await fixture(t);
-  assert.deepEqual(await store.open(lease), { created: true });
+  const { store, cache, lease, layout, put, open } = await fixture(t);
+  assert.deepEqual(await open(lease), { created: true });
   const next = await put("hello");
   const batch = { ...lease, batchId: randomUUID(), ops: [{ path: "file", expect: absent, next }] };
   assert.deepEqual(await store.batch(batch.batchId), { state: "unknown" });
@@ -96,20 +101,20 @@ test("批次幂等跨实例，旧代次只允许查询，释放保留水位", as
   assert.equal(await readFile(path.join(layout.root, "file"), "utf8"), "changed");
   await assert.rejects(reloaded.apply({ ...batch, ops: [{ ...batch.ops[0], path: "other" }] }, cache, signal), /mirror.invalid/);
   const newer = { ...lease, generation: 2 };
-  assert.deepEqual(await reloaded.open(newer), { created: false });
+  assert.deepEqual(await open(newer), { created: false });
   await assert.rejects(store.apply(batch, cache, signal), /mirror.stale_generation/);
   await assert.rejects(store.release(lease), /mirror.stale_generation/);
   assert.deepEqual(await reloaded.batch(batch.batchId), { state: "done", result });
   assert.equal(await reloaded.release(newer), true);
   assert.equal(await reloaded.release(newer), false);
-  await assert.rejects(store.open(newer), /mirror.stale_generation/);
-  assert.deepEqual(await reloaded.open({ ...newer, generation: 3 }), { created: true });
+  await assert.rejects(open(newer), /mirror.stale_generation/);
+  assert.deepEqual(await open({ ...newer, generation: 3 }), { created: true });
   assert.deepEqual((await reloaded.manifest({ ...newer, generation: 3 }, undefined, undefined, signal)).entries, []);
 });
 
 test("brain 清单中的空目录占用路径，但可确认目录内的缺项", async (t) => {
-  const { store, lease, layout } = await fixture(t);
-  await store.open(lease);
+  const { store, lease, layout, open } = await fixture(t);
+  await open(lease);
   await mkdir(path.join(layout.root, "empty"));
   const scan = await store.manifest(lease, undefined, undefined, signal);
   const observed = observedSide(scan, ["empty", "empty/missing"], () => true);
@@ -117,8 +122,8 @@ test("brain 清单中的空目录占用路径，但可确认目录内的缺项",
 });
 
 test("brain 拒绝应用 Codex 项目 hooks 配置", async (t) => {
-  const { store, cache, lease, layout, put } = await fixture(t);
-  await store.open(lease);
+  const { store, cache, lease, layout, put, open } = await fixture(t);
+  await open(lease);
   const next = await put("{}");
   const batch = { ...lease, batchId: randomUUID(), ops: [{ path: ".codex/hooks.json", expect: absent, next }] };
   assert.deepEqual((await store.apply(batch, cache, signal)).results, ["rejected"]);
@@ -126,8 +131,8 @@ test("brain 拒绝应用 Codex 项目 hooks 配置", async (t) => {
 });
 
 test("不能经链接、特殊文件、配置或二进制覆盖；合法项目链接可拉取", { skip: process.platform === "win32" }, async (t) => {
-  const { store, cache, lease, layout, home, put } = await fixture(t);
-  await store.open(lease);
+  const { store, cache, lease, layout, home, put, open } = await fixture(t);
+  await open(lease);
   await symlink(home, path.join(layout.root, "jump"));
   await writeFile(path.join(home, "outside"), "protected");
   await writeFile(path.join(layout.root, "bin"), Buffer.from([0]));
@@ -148,8 +153,8 @@ test("不能经链接、特殊文件、配置或二进制覆盖；合法项目�
 });
 
 test("brain 提交新文件时若目标刚被创建，返回 conflict 且保留原内容", async (t) => {
-  const { store, cache, lease, layout, put } = await fixture(t);
-  await store.open(lease);
+  const { store, cache, lease, layout, put, open } = await fixture(t);
+  await open(lease);
   const next = await put("from hand"), file = path.join(layout.root, "new");
   const batch = { ...lease, batchId: randomUUID(), ops: [{ path: "new", expect: absent, next }] };
   const link = fs.link;
@@ -166,8 +171,8 @@ test("brain 提交新文件时若目标刚被创建，返回 conflict 且保留�
 
 for (const scenario of ["pending", "published", "replaced", "removed"] as const) {
   test(`brain 原子新建的中断恢复：${scenario}`, async (t) => {
-    const { store, cache, lease, layout, put } = await fixture(t);
-    await store.open(lease);
+    const { store, cache, lease, layout, put, open } = await fixture(t);
+    await open(lease);
     const next = await put("new bytes"), file = path.join(layout.root, "new");
     const batch = { ...lease, batchId: randomUUID(), ops: [{ path: "new", expect: absent, next }] };
     const stage = path.join(layout.meta, "apply-stage", `${batch.batchId}.0`);
@@ -203,8 +208,8 @@ for (const [scenario, initialTarget, status] of [
   ["现场链接指向不同目标", "other", "conflict"],
 ] as const) {
   test(`brain 新建链接的批次重交：${scenario}`, { skip: process.platform === "win32" }, async (t) => {
-    const { store, cache, lease, layout } = await fixture(t);
-    await store.open(lease);
+    const { store, cache, lease, layout, open } = await fixture(t);
+    await open(lease);
     const batch: MirrorBatch = { ...lease, batchId: randomUUID(), ops: [
       { path: "link", expect: absent, next: { type: "symlink", target: "target" } },
     ] };
@@ -228,8 +233,8 @@ for (const [scenario, initialTarget, status] of [
 }
 
 test("重建 store 从持久意图核对改名提交点，不重新覆盖已提交后恢复旧内容的文件", async (t) => {
-  const { store, cache, lease, layout, put } = await fixture(t);
-  await store.open(lease);
+  const { store, cache, lease, layout, put, open } = await fixture(t);
+  await open(lease);
   const expect = await put("old"), next = await put("new");
   for (const scenario of ["rename-pending", "rename-committed", "changed-back", "delete-committed"]) {
     const file = path.join(layout.root, scenario), batchId = randomUUID();

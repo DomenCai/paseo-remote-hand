@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { DEFAULT_ALLOW_MIRROR, MIRROR_V1_ENABLED } from "./shared/mirror-release.ts";
 import { sessionConnectionWatch } from "./shared/session-connection.ts";
-import { access, brains, devices, direct, easyTier, endpoint, handProviderId, localMirrors, mirrorProviderId, writebacks } from "./shared/settings.ts";
+import { access, brains, devices, direct, easyTier, endpoint, handProviderId, isHandProviderId, localMirrors, mirrorProviderId, writebacks } from "./shared/settings.ts";
 import { BrainService } from "./server/brain.ts";
 import { createBrainAgentService } from "./server/brain/index.ts";
 import { resolvePaseoHome } from "./server/daemon-location.mjs";
@@ -26,7 +26,7 @@ export default function contribute(server: PluginServerContext) {
     get maxConcurrentPerDevice() { return brain.access().maxConcurrentPerDevice; },
   };
   const brain = new BrainService(state, Date.now, (deviceId, port) => {
-    agents.attach({ deviceId, paseo: local.api, access: accessPolicy, port });
+    agents.attach({ deviceId, deviceName: state.current.devices[deviceId]?.name, paseo: local.api, access: accessPolicy, port });
   }, agents.activeSessions, agents.revokeDevice);
   const unsubscribeSessions = agents.onActiveSessionsChange(() => brain.snapshots.changed());
   const hand = new HandService(state);
@@ -44,6 +44,18 @@ export default function contribute(server: PluginServerContext) {
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
   }, { mirrors });
   const unregisterHook = agents.registerHook(server);
+  const archiveLifetime = new AbortController();
+  const unregisterArchive = server.addHook("agent.archive.after", async ({ agent, archivedAt }) => {
+    if (agent.parentAgentId || agent.background || (!isHandProviderId(agent.provider) || !agent.provider.endsWith("-mirror"))) return;
+    // 标签关闭事件不作为依据；使用最新宿主状态确认仍是本次归档。
+    await mirrors.archive(agent.id, (brainId) => hand.port(brainId), archiveLifetime.signal, async () => {
+      const current = (await (await local.api()).agents.ref(agent.id).refresh())?.agent;
+      return current?.archivedAt === archivedAt;
+    }).catch((error: unknown) => {
+      if (!archiveLifetime.signal.aborted) console.warn("Remote Hand kept an unconfirmed archived mirror.", error);
+    });
+  });
+
   // 每个 brain 一个 provider，名称即 brain 名称。provider 列表只在启动时读取，增删和改名 brain 后重载插件。
   const mirrorProviders = new Set<string>();
   for (const { brainId, name, allowMirror, status } of hand.brains()) {
@@ -146,6 +158,8 @@ export default function contribute(server: PluginServerContext) {
     unsubscribeModels();
     unsubscribeSessions();
     unregisterHook();
+    unregisterArchive();
+    archiveLifetime.abort();
     await agents.close();
     await provider.dispose();
     hand.stop();

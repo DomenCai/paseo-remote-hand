@@ -3,7 +3,7 @@ import path from "node:path";
 import { MirrorIdentitySchema } from "../../../shared/mirror.ts";
 import type { LocalMirror, LocalMirrorKey } from "../../../shared/settings.ts";
 import { mirrorError, mirrorErrorOf } from "./errors.ts";
-import { mirrorLayout } from "./layout.ts";
+import { mirrorLayout, mirrorMeta, mirrorMetadataRoot } from "./layout.ts";
 import { missingFile, statIfPresent } from "./source.ts";
 import { assertMirrorAvailable, openMirrorStore, readMirrorRegistration, verifyMirrorRoot } from "./store.ts";
 
@@ -16,12 +16,12 @@ async function directories(dir: string) {
 }
 
 export function createLocalMirrorRegistry(paseoHome: string) {
-  const metadataRoot = path.join(paseoHome, "plugin-data", "remote-hand", "mirror-meta");
+  const metadataRoot = mirrorMetadataRoot(paseoHome);
   async function registered(deviceId: string, mirrorId: string) {
-    const { meta } = mirrorLayout(paseoHome, deviceId, mirrorId, "workspace");
+    const meta = mirrorMeta(paseoHome, deviceId, mirrorId);
     const record = await readMirrorRegistration(meta);
     if (record?.lease.mirrorId !== mirrorId) return undefined;
-    const layout = mirrorLayout(paseoHome, deviceId, mirrorId, record.project);
+    const layout = mirrorLayout(paseoHome, deviceId, mirrorId, record.directory);
     return { record, layout };
   }
 

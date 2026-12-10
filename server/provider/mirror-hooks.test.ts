@@ -198,7 +198,7 @@ test("新版开放镜像入口后，普通远程会话仍不触发同步", { tim
   assert.deepEqual(await readdir(path.join(ctx.dir, "brain", "plugin-data", "remote-hand")), ["workspaces"]);
 
   const lease = { mirrorId: randomUUID(), generation: 1 };
-  assert.deepEqual(await remoteRequest(ctx.pair.hand, "mirror.open", { ...lease, project: "mirror" }), { created: true });
+  assert.deepEqual(await remoteRequest(ctx.pair.hand, "mirror.open", { ...lease, project: "mirror", worktree: ctx.cwd, sessionId: "hand-session" }), { created: true });
   assert.deepEqual((await remoteRequest(ctx.pair.hand, "mirror.manifest", lease)).entries, []);
   const mirror = await remoteRequest(ctx.pair.hand, "agent.create", {
     provider: "claude-sub", model: "claude/sonnet", handCwd: ctx.cwd, handPlatform: process.platform,

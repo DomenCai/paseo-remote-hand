@@ -21,6 +21,7 @@ import { applyOnBrain, downloadFromBrain, fetchBrainManifest, sendMetadata, uplo
 const signal = new AbortController().signal;
 const noFile = { type: "absent" } as const;
 const deviceId = "paired-device";
+const directory = { project: "project", worktree: "/worktrees/project", sessionId: "01234567-hand-session-id" };
 function connected(paseoHome: string, override: Partial<MirrorRequestHandlers> = {}) {
   const link = loopback(), handlers = { ...createMirrorRequestHandlers({ paseoHome, deviceId }), ...override };
   function attach<M extends MirrorRequestMethod>(method: M) {
@@ -41,7 +42,7 @@ async function fixture(t: TestContext) {
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
   const lease = { mirrorId: randomUUID(), generation: 1 };
   const { hand } = connected(home);
-  await remoteRequest(hand, "mirror.open", { ...lease, project: "project" }, signal);
+  await remoteRequest(hand, "mirror.open", { ...lease, ...directory }, signal);
   const info = await readMirrorInfo(home, deviceId, lease);
   return { home, hand, root, lease, info };
 }
@@ -182,7 +183,7 @@ test("断线取消只留下已确认项：在途为 in_progress，退出为 paus
   await started;
   assert.deepEqual(await remoteRequest(hand, "mirror.batch", ref, signal), { state: "in_progress" });
   await assert.rejects(remoteRequest(hand, "mirror.apply", batch, signal), /mirror.busy/);
-  await assert.rejects(remoteRequest(hand, "mirror.release", lease, signal), /mirror.busy/);
+  await assert.rejects(remoteRequest(hand, "mirror.archive", { ...lease, sessionId: directory.sessionId, agentId: "agent", baseline: "a".repeat(64), probe: true }, signal), /mirror.busy/);
   stalled.disconnect();
   await run;
   const recovered = connected(home).hand;
@@ -213,12 +214,13 @@ test("设备隔离、首开项目名稳定、元数据分页原子发布，gzip 
     { sha256: "a".repeat(64), offset: 0, size: huge.length, encoding: "gzip", data: gzipSync(huge).toString("base64") },
   ] }, signal), /mirror.limit/);
   const next = { ...lease, generation: 2 };
-  assert.deepEqual(await remoteRequest(hand, "mirror.open", { ...next, project: "ignore new name" }), { created: false });
+  assert.deepEqual(await remoteRequest(hand, "mirror.open", { ...next, ...directory, project: "ignore new name" }), { created: false });
   const current = await readMirrorInfo(home, deviceId, next);
   assert.equal(current.project, info.project);
   assert.equal(current.layout.root, info.layout.root);
   assert.equal(current.metadata, undefined);
-  await assert.rejects(remoteRequest(hand, "mirror.release", lease), /mirror.stale_generation/);
-  assert.deepEqual(await remoteRequest(hand, "mirror.release", next), { removed: true });
-  await assert.rejects(readMirrorInfo(home, deviceId, lease), /mirror.not_found/);
+  const archive = { sessionId: directory.sessionId, agentId: "agent", baseline: "a".repeat(64), probe: true } as const;
+  await assert.rejects(remoteRequest(hand, "mirror.archive", { ...lease, ...archive }), /mirror.stale_generation/);
+  assert.deepEqual(await remoteRequest(hand, "mirror.archive", { ...next, ...archive }), { removed: false });
+  assert.equal((await readMirrorInfo(home, deviceId, lease)).layout.root, stored.layout.root);
 });

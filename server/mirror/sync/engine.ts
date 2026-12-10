@@ -11,6 +11,7 @@ import {
 import type { RemoteAgentPort } from "../../../shared/remote-agent.ts";
 import { ProtocolError, RequestNotSent } from "../../frames.ts";
 import { remoteRequest } from "../../remote-agent-stream.ts";
+import { mirrorArchiveDigest } from "./archive.ts";
 import { openBaselineStore } from "./baseline.ts";
 import { diffMirrorFile } from "./diff.ts";
 import { mirrorError } from "./errors.ts";
@@ -20,6 +21,7 @@ import { applyOnBrain, downloadFromBrain, fetchBrainManifest, sendMetadata, uplo
 
 interface SyncContext {
   brainId: string;
+  sessionId: string;
   cwd: string;
   port: RemoteAgentPort;
   signal: AbortSignal;
@@ -31,10 +33,8 @@ const localOpSchema = z.strictObject({ op: ApplyOpSchema, before: z.string().nul
 export const mirrorSyncStateSchema = z.strictObject({
   brainId: id, project: id, lease: MirrorLeaseSchema,
   // 只有 open 应答和新建基线都已落实才设置 opened。未知时可以按原代次重复 open。
-  opened: z.boolean(), dirty: z.boolean(), release: z.boolean(), released: z.boolean().default(false),
-  releaseGeneration: z.int().positive().optional(),
-  // 清理结果未知时若 open 的回执也丢失，不能把它视为旧镜像延续或新建空镜像。
-  reopening: z.boolean().optional(),
+  opened: z.boolean(), dirty: z.boolean(), released: z.boolean().default(false), archivePending: z.boolean().optional(),
+  tree: id,
   upload: z.strictObject({ batch: MirrorBatchSchema, next: z.array(EntryStateSchema),
     include: z.array(MirrorPathSchema).max(MIRROR_LIMITS.applyOps).optional() }).optional(),
   local: z.array(localOpSchema).min(1).max(MIRROR_LIMITS.applyOps).optional(),
@@ -70,25 +70,13 @@ export function createMirrorSync<Context extends SyncContext>(dir: string, journ
   }
 
   async function open(context: Context, record: MirrorSyncState) {
-    const { lease, project } = record;
+    const { lease, project, tree } = record;
     if (record.opened) return;
-    const old = await baselines.load(lease.mirrorId);
-    if (record.release && !record.reopening) await journal.update(context, lease, (current) => { current.reopening = true; });
-    let created: boolean;
-    try {
-      ({ created } = await remoteRequest(context.port, "mirror.open", { ...lease, project }, context.signal, requestOptions));
-    } catch (error) {
-      if (error instanceof RequestNotSent && record.release && !record.reopening) {
-        await journal.update(context, lease, (current) => { delete current.reopening; });
-      }
-      throw error;
-    }
-    if (!created && old && record.reopening) {
-      // 之前的 open 可能已创建空目录。没有原回执，不能从空基线开始，也不能把缺项当 brain 删除。
-      throw mirrorError("conflict", "The mirror reopen result is unknown. The baseline and cleanup intent were kept.");
-    }
+    const old = record.released ? undefined : await baselines.load(lease.mirrorId);
+    const { created } = await remoteRequest(context.port, "mirror.open",
+      { ...lease, project, worktree: tree, sessionId: context.sessionId }, context.signal, requestOptions);
     if (!old && !created) {
-      // 首次 open 的应答可丢；只在新登记的镜像仍为空时补建基线。
+      // 首次 open（或清理后恢复）的应答可以丢失；只在镜像仍为空时补建基线。
       const scan = await fetchBrainManifest(context.port, lease, context.signal);
       if (scan.entries.length || scan.skipped.length) throw mirrorError("conflict", "The mirror has files but no confirmed baseline.");
     }
@@ -96,11 +84,7 @@ export function createMirrorSync<Context extends SyncContext>(dir: string, journ
       root: context.cwd, git: await gitState(context.cwd, context.signal), entries: new Map() });
     await journal.update(context, lease, (currentRecord) => {
       currentRecord.opened = true;
-      delete currentRecord.reopening;
-      if (created) {
-        currentRecord.release = false;
-        delete currentRecord.releaseGeneration;
-      }
+      currentRecord.released = false;
     });
   }
 
@@ -457,6 +441,16 @@ export function createMirrorSync<Context extends SyncContext>(dir: string, journ
   return {
     sync: (context: Context, lease: MirrorLease, direction: "push" | "pull") => syncFiles(context, lease, direction),
     manualSync, requirePeer,
+    async archive(context: Context, lease: MirrorLease, agentId: string, options?: { probe?: true }) {
+      await requirePeer(context.port, context.signal);
+      const base = await baselines.load(lease.mirrorId);
+      if (!base || base.root !== context.cwd || base.brainId !== context.brainId)
+        throw mirrorError("invalid", "Cannot verify the archived mirror baseline.");
+      const { removed } = await remoteRequest(context.port, "mirror.archive", {
+        ...lease, agentId, sessionId: context.sessionId, baseline: mirrorArchiveDigest(base.entries), ...options,
+      }, context.signal, requestOptions);
+      return removed;
+    },
     forget: baselines.remove,
     async recover(context: Context, lease: MirrorLease) {
       await requirePeer(context.port, context.signal);
