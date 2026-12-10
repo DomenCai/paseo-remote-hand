@@ -7,9 +7,9 @@ import type { z } from "zod";
 import {
   MIRROR_LIMITS, mirrorJsonBytes, mirrorRequests, type BatchResult, type MirrorBatch, type MirrorLease,
   type MirrorScan, type MirrorSkip, type MirrorSummary,
-} from "../../shared/mirror.ts";
-import type { RemoteAgentPort } from "../../shared/remote-agent.ts";
-import { remoteRequest } from "../remote-agent-stream.ts";
+} from "../../../shared/mirror.ts";
+import type { RemoteAgentPort } from "../../../shared/remote-agent.ts";
+import { remoteRequest } from "../../remote-agent-stream.ts";
 import { mirrorError } from "./errors.ts";
 import { classifyFile } from "./source.ts";
 

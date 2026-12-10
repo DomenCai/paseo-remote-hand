@@ -17,7 +17,7 @@ import { ProtocolError, RequestNotSent } from "../frames.ts";
 import { executeHandTool } from "../hand-tools/index.ts";
 import { absolutePath, sameCanonicalPath } from "../hand-tools/paths.ts";
 import { noopHandSyncBarrier, type HandSessionContext, type HandSyncBarrier, type MirrorPromptReceipt } from "../mirror/barrier.ts";
-import { boundedSyncReport } from "../mirror/errors.ts";
+import { boundedSyncReport } from "../mirror/sync/errors.ts";
 import type { HandMirrorSessions } from "../mirror/session.ts";
 import { errorMessage, RemoteEventQueue, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { Snapshots } from "../snapshots.ts";
@@ -515,11 +515,20 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       const binding = new AbortController();
       const remove = port.handle("tool.call", (params, signal) => callTool(id, port, binding.signal, params, signal));
       const removeSync = mirrors && port.handle("mirror.sync", (params, signal) => syncMirror(id, port, binding.signal, params, signal));
+      const removeCanRemove = mirrors && port.handle("mirror.can-remove", async (params, incoming) => {
+        const signal = AbortSignal.any([binding.signal, incoming]);
+        signal.throwIfAborted();
+        const lease = remoteAgentRequests["mirror.can-remove"].input.parse(params);
+        await mirrors.assertCanRemove(id, lease);
+        signal.throwIfAborted();
+        return {};
+      });
       port.signal.addEventListener("abort", reconcileDirectory, { once: true });
       bindings.set(id, { port, remove: () => {
         binding.abort();
         remove();
         removeSync?.();
+        removeCanRemove?.();
         port.signal.removeEventListener("abort", reconcileDirectory);
       } });
     }

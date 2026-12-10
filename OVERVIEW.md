@@ -2,12 +2,12 @@ Remote hand runs an agent on another machine while it works on a project on this
 
 On the hand, start a session with the brain's provider, named after the brain, and pick one of its models. The session runs on the brain with that brain's provider, such as Claude or Codex. In the default **remote mode**, file reads, writes, searches and shell commands for the project run on the hand, so the project never has to be copied to the brain.
 
-The plugin also implements opt-in **mirror sessions** for Git worktrees. This build keeps the mirror release switch off. Mirror sessions sync the project's text files to the brain so the agent can use its native read, edit and search tools, while git, builds, tests and Paseo commands still run on the hand when permitted. Edits are written back to the hand’s working tree without touching the git staging area. Both sides must use the same plugin protocol. Upgrades do not add new tools to existing sessions.
+The plugin also implements opt-in **mirror sessions** for Git worktrees. Mirror sessions sync the project's text files to the brain so the agent can use its native read, edit and search tools, while git, builds, tests and Paseo commands still run on the hand when permitted. Edits are written back to the hand’s working tree without touching the git staging area. Both sides must use the same plugin protocol. Upgrades do not add new tools to existing sessions.
 
 ## Setup
 
 - Install Paseo 0.17.3 or later on both machines, turn plugins on and install Remote hand on both. The brain must be able to run the chosen provider in Paseo.
-- On the brain, open the plugin's **Connected devices** tab and create a pairing code. The code is valid for five minutes and works once. Send it to the hand through a private channel.
+- On the brain, open the plugin's **Devices using this machine** tab and create a pairing code. The code is valid for five minutes and works once. Send it to the hand through a private channel.
 - On the hand, open the **Remote machines** tab, paste the code, review the risk notices and add the brain. It then appears as a provider of its own in the model picker, named with the display name you gave it.
 - The two machines talk over an end-to-end encrypted channel through a relay. The default relay is `relay.paseo.sh:443`. You can use your own relay that speaks the same protocol and has a valid TLS certificate. You do not need the Paseo daemon relay or daemon pairing.
 
@@ -15,7 +15,7 @@ The [README](https://github.com/DomenCai/paseo-remote-hand#readme) and the [illu
 
 ## Controls on the brain
 
-- **Connected devices** lists paired devices, whether they are online and how many sessions each is running. You can revoke a device at any time.
+- **Devices using this machine** lists paired devices, whether they are online and how many sessions each is running. You can revoke a device at any time.
 - **Allowed providers** limits which providers paired devices can use. By default all providers are allowed.
 - **Let devices choose permission modes** is off by default. While it is off, a device can only use the brain's default mode for each provider. When it is on, a device can pick any mode the provider offers, including full access.
 - **Max running sessions per device** limits how many sessions from one device can start or work at the same time. Idle sessions do not count. The default is 1 on a Linux brain, which allows at most 2, and 2 on other systems.
@@ -24,7 +24,7 @@ The [README](https://github.com/DomenCai/paseo-remote-hand#readme) and the [illu
 
 - Each brain starts at the **Restricted** level. File tools and `hand_view` (image viewing) can only reach projects you started sessions in, `hand_bash` shell commands are refused, and `hand_paseo` allows only `provider ls` and `provider models`, rejecting `run`, `send`, `ls`, `wait`, `logs`, `inspect`, `--mode`, and `--env`. You can revoke a project from the brain's page.
 - The **Full** level lets the brain's agent read and write any file, run shell commands (`hand_bash`), and invoke all eight subcommands listed above through `hand_paseo` with the hand user’s permissions. Neither level exposes `stop` through `hand_paseo`. Use Full only for brains you trust.
-- **Allow mirror** (off by default) is independent of the permission level—a Restricted brain can also use mirror sessions, just without `hand_bash`. Turning it on registers an extra mirror provider for that brain; both sides need mirror support. Mirror sessions currently start from the current workspace (including uncommitted changes); automatic new worktree creation is not yet available pending Paseo support. The session’s **Mirror writebacks** panel shows per-turn model and writeback states and the paths written back.
+- **Allow mirror** (on by default) is independent of the permission level—a Restricted brain can also use mirror sessions, just without `hand_bash`. The extra mirror provider is available unless explicitly disabled. Select it per session; both sides need mirror root checks. Mirror sessions currently start from the current workspace (including uncommitted changes); automatic new worktree creation is not yet available pending Paseo support. The session’s **Mirror writebacks** panel shows per-turn model and writeback states and the paths written back.
 - If the brain moves to another relay, you can update the address without pairing again.
 - **Available models** allows every model by default; turn it off to check which models appear in the model picker. With none checked, the brain offers no models.
 - Adding, renaming, removing a brain, or toggling **Allow mirror** reloads the plugin automatically. Remote sessions on the hand disconnect, and if the hand is also a brain, hand tools other devices are using are interrupted.

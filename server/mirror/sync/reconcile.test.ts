@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { EntryState } from "../../shared/mirror.ts";
+import type { EntryState } from "../../../shared/mirror.ts";
 import { openBaselineStore } from "./baseline.ts";
 import { observedSide, reconcile } from "./reconcile.ts";
 

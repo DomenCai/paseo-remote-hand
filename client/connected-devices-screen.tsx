@@ -31,7 +31,7 @@ import {
   type Device,
   type Endpoint,
 } from "../shared/settings";
-import { DirectAccelerationSection } from "./direct-acceleration-section";
+import { LocalMirrorsSection } from "./local-mirrors-section";
 import { InviteDeviceModal } from "./invite-device-modal";
 import {
   endpointStatusKey,
@@ -745,7 +745,7 @@ export function ConnectedDevicesScreen({ theme, layout, host }: PluginSurfacePro
         </SettingsCard>
       </SettingsSection>
 
-      <DirectAccelerationSection theme={theme} layout={layout} />
+      <LocalMirrorsSection theme={theme} hostId={host.id} />
 
       <InviteDeviceModal
         open={inviteOpen}

@@ -103,7 +103,7 @@ You must see `"enabled": true` and `"status": "running"`.
 
 Note the `path` in the output. Below it's called the **plugin directory**. Run the `node dev/*.mjs` commands below with the plugin directory as the working directory. If your terminal tool doesn't keep `cd` between calls, prefix each command with `cd "<plugin directory>" &&`.
 
-The install is now complete. Tell the user: in **Settings** → this machine → **Plugins**, click Remote hand; its details page has two tabs, **Remote machines** (远端机器) and **Connected devices** (已连接设备). All app steps below happen there.
+The install is now complete. Tell the user: in **Settings** → this machine → **Plugins**, click Remote hand; its tabs are **Remote machines**, **Devices using this machine**, and **Direct acceleration**, in that order. All app steps below happen there.
 
 ## Step 5 (brain): Generate a pairing code
 
@@ -128,7 +128,7 @@ Only if this machine will be a brain.
 
 4. Give the pairing code to the user and remind them: **it's valid for 5 minutes, works only once, and should be sent to the other machine only through a private channel.**
 
-The user can also generate it in the app without you: Plugins page → Remote hand → **Connected devices** tab → **Invite device** → **Generate pairing code**.
+The user can also generate it in the app without you: Plugins page → Remote hand → **Devices using this machine** tab → **Invite device** → **Generate pairing code**.
 
 ## Step 6 (hand): Add the remote machine
 
@@ -170,6 +170,8 @@ paseo provider models 'remote-hand-<first 12 characters of brainId>'
 - `provider ls` should include a provider whose ID is `remote-hand-<first 12 characters of brainId>` and whose label is the brain's display name. Adding a brain reloads the plugin automatically; if it isn't there yet, wait a few seconds and check again.
 - `provider models` should list models with IDs like `<provider>/<model>`, displayed as "<provider> · <model>".
 
+From the hand, run `paseo provider ls` to find the provider ID. Use ordinary `remote-hand-<id>` unless the user explicitly requests mirroring, then select `remote-hand-<id>-mirror`. Pass the selected ID as the provider to `paseo run` or to the external call-agent wrapper; there is no separate mirror CLI flag. Report an unavailable mirror provider or a brain that needs an upgrade, and keep the requested mode. Existing sessions and local native providers keep their mode.
+
 Finally, tell the user how to use it:
 
 1. In the Paseo app, open a project workspace and create a new agent.
@@ -201,7 +203,7 @@ After both sides are enabled with rendezvous peers, the first direct negotiation
 | Pairing code invalid or expired | More than 5 minutes passed, or it was already used | Have the brain generate a new pairing code |
 | `endpoint.get` stays `connecting` | Can't reach the relay | Ask the user to check the network; `lastError` has the specific reason |
 | The brain stays `disconnected` | The brain is off, Paseo isn't running, or the network is down | Ask the user to check the brain; `lastError` in `brains.watch` on the hand has the specific reason |
-| Empty model list | The brain has no working provider, or it restricts which providers are offered | Ask the user to check **Connected devices** → **Access control** on the brain |
+| Empty model list | The brain has no working provider, or it restricts which providers are offered | Ask the user to check **Devices using this machine** → **Access control** on the brain |
 
 To view the plugin logs:
 

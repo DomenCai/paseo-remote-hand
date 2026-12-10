@@ -6,9 +6,9 @@ import { mirrorStreams, type HandSyncInput, type SyncReport } from "../../shared
 import { classifyPaseoArgs } from "../hand-tools/paseo.ts";
 import { toRemoteJson } from "../remote-agent-stream.ts";
 import type { BrainCommandContext, BrainSyncBarrier, MirrorPromptKey } from "./barrier.ts";
-import { readMirrorJson, writeMirrorJson } from "./baseline.ts";
-import { readMirrorInfo } from "./brain-service.ts";
-import { mirrorError } from "./errors.ts";
+import { readMirrorJson, writeMirrorJson } from "./sync/baseline.ts";
+import { readMirrorInfo } from "./sync/index.ts";
+import { mirrorError } from "./sync/errors.ts";
 import { pluginStateDir } from "../state.ts";
 
 export const mirrorOutcome = z.enum(["completed", "failed", "canceled"]);
@@ -66,7 +66,7 @@ export async function runHandSync({ agentId, mirror, port, signal, turnId }: Pic
 function describe(report: SyncReport) {
   const conflicts = report.conflicts.slice(0, 10).map((p) => JSON.stringify(p)).join(", ");
   return [report.error && `${report.error.code}: ${report.error.detail}`, report.message,
-    conflicts && `Conflicting paths: ${conflicts}. Compare the hand version via hand_read before merging.`,
+    conflicts && `Conflicting paths: ${conflicts}. Use hand_sync diff to inspect each file before resolving the conflict.`,
     (report.notWrittenBackCount ?? report.notWrittenBack.length) > 0 && "Some paths could not be synchronized.",
   ].filter(Boolean).join(" ");
 }

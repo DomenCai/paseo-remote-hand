@@ -7,7 +7,7 @@ import {
   BatchResultSchema, MIRROR_LIMITS, MirrorBatchSchema, MirrorLeaseSchema, MirrorSkipSchema, MirrorSummarySchema, Sha256Schema,
   mirrorJsonBytes, sameEntryState, type ApplyOp, type BatchResult, type ManifestEntry, type MirrorBatch, type MirrorLease,
   type MirrorScan, type MirrorSkip, type MirrorSummary, type mirrorRequests,
-} from "../../shared/mirror.ts";
+} from "../../../shared/mirror.ts";
 import { readMirrorJson, writeMirrorJson } from "./baseline.ts";
 import { mirrorError, mirrorErrorOf } from "./errors.ts";
 import type { MirrorLayout } from "./layout.ts";
@@ -139,11 +139,12 @@ export interface MirrorStore {
   read(lease: MirrorLease, path: string, offset: number, length: number, signal: AbortSignal):
     Promise<{ data: Uint8Array; eof: boolean } | undefined>;
   writeMetadata(lease: MirrorLease, page: number, final: boolean, skipped: readonly MirrorSkip[], summary?: MirrorSummary): Promise<void>;
-  release(lease: MirrorLease): Promise<boolean>;
+  release(lease: MirrorLease, beforeRemove?: () => Promise<void>): Promise<boolean>;
 }
 
 const registrationSchema = z.strictObject({
   lease: MirrorLeaseSchema, project: z.string().min(1).max(255), released: z.boolean(),
+  rootStamp: z.string().optional(),
   metadata: z.strictObject({ summary: MirrorSummarySchema, file: z.uuid() }).optional(),
 });
 type Registration = z.infer<typeof registrationSchema>;
@@ -152,6 +153,25 @@ const skippedPath = (meta: string, file: string) => path.join(meta, "metadata", 
 export const readMirrorRegistration = (meta: string) => readMirrorJson(registrationPath(meta), registrationSchema);
 export const mirrorSkippedPath = (layout: MirrorLayout, file: string) => skippedPath(layout.meta, file);
 
+async function rootStamp(root: string) {
+  const info = await bigStat(root);
+  if (!info) return undefined;
+  if (!info.isDirectory()) throw mirrorError("conflict", "The registered mirror root is no longer a directory.");
+  // 目录内容会改变 ctime；用身份与创建时间区分原目录和同路径替换。
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+}
+
+function checkRoot(stamp: string | undefined, expected: string | undefined): string {
+  if (!stamp || (expected !== undefined && stamp !== expected))
+    throw mirrorError("conflict", "The registered mirror directory is missing or was replaced. Restore it before syncing.");
+  return stamp;
+}
+
+export async function verifyMirrorRoot(layout: MirrorLayout, record: Registration): Promise<string> {
+  checkRoot(await rootStamp(layout.root), record.rootStamp);
+  return realpath(layout.root);
+}
+
 const batchRecordSchema = z.strictObject({
   batch: MirrorBatchSchema, results: BatchResultSchema.shape.results.element.array().max(MIRROR_LIMITS.applyOps), intent: z.boolean(),
   createStamp: z.string().optional(),
@@ -159,6 +179,10 @@ const batchRecordSchema = z.strictObject({
 type BatchRecord = z.infer<typeof batchRecordSchema>;
 type Status = BatchResult["results"][number];
 const executing = new Map<string, string>();
+const removing = new Set<string>();
+export function assertMirrorAvailable(meta: string) {
+  if (removing.has(path.resolve(meta))) throw mirrorError("busy", "This mirror is being removed.");
+}
 const isSameBatch = (left: MirrorBatch, right: MirrorBatch) => JSON.stringify(left) === JSON.stringify(right);
 const resultOf = (record: BatchRecord): BatchResult => ({ batchId: record.batch.batchId, results: record.results });
 
@@ -176,21 +200,23 @@ export function openMirrorStore(layout: MirrorLayout): MirrorStore {
   };
   const readBatch = (id: string) => readMirrorJson(batchPath(id), batchRecordSchema);
   const getLease = async (lease: MirrorLease) => checkLease(await readMirrorRegistration(key), lease);
-  const resolvedRoot = async () => {
-    if (!(await statIfPresent(layout.root))?.isDirectory()) throw mirrorError("not_found", "Mirror directory not found.");
-    return realpath(layout.root);
-  };
+  const resolvedRoot = (lease: MirrorLease) => getLease(lease).then((record) => verifyMirrorRoot(layout, record));
   const hashes: CachedHashes = new Map();
-  const forLease = <T>(lease: MirrorLease, signal: AbortSignal, run: () => Promise<T>) => serialized(key, async () => {
-    signal.throwIfAborted();
-    await getLease(lease);
-    return run();
-  });
+  function forLease<T>(lease: MirrorLease, signal: AbortSignal, run: () => Promise<T>) {
+    assertMirrorAvailable(key);
+    return serialized(key, async () => {
+      signal.throwIfAborted();
+      await getLease(lease);
+      return run();
+    });
+  }
   return {
     layout,
     open: (lease) => openRegisteredMirror(layout, lease),
     manifest: (lease, cursor, limit, signal) => forLease(lease, signal, async () => {
-      const scan = await scanMirror(await resolvedRoot(), hashes, signal);
+      const root = await resolvedRoot(lease);
+      const scan = await scanMirror(root, hashes, signal);
+      await resolvedRoot(lease);
       return manifestPage(lease, scan, cursor, limit);
     }),
     async apply(input, cache, signal) {
@@ -207,7 +233,7 @@ export function openMirrorStore(layout: MirrorLayout): MirrorStore {
           if (record.results.length === batch.ops.length) return resultOf(record);
           const stageDir = path.join(key, "apply-stage");
           await mkdir(stageDir, { recursive: true, mode: 0o700 });
-          const root = await resolvedRoot();
+          const root = await resolvedRoot(batch);
           while (record.results.length < batch.ops.length) {
             signal.throwIfAborted();
             const i = record.results.length;
@@ -235,7 +261,7 @@ export function openMirrorStore(layout: MirrorLayout): MirrorStore {
       return { state: executing.get(key) === id ? "in_progress" : "paused" };
     },
     read: (lease, relative, offset, length, signal) => forLease(lease, signal, async () => {
-      const file = await mirrorLeaf(await resolvedRoot(), relative);
+      const file = await mirrorLeaf(await resolvedRoot(lease), relative);
       const info = await statIfPresent(file);
       if (!info) return undefined;
       if (!info.isFile()) throw mirrorError("invalid", "Not a readable mirror file.");
@@ -247,24 +273,32 @@ export function openMirrorStore(layout: MirrorLayout): MirrorStore {
     writeMetadata: (lease, page, final, skipped, summary) => forLease(lease, noSignal, async () => {
       await commitMetadata(key, await getLease(lease), page, final, skipped, summary);
     }),
-    async release(lease) {
+    async release(lease, beforeRemove) {
       // 同时存在旧清理和当代批次时，旧请求仍明确报 stale，不会被当作可重试的 busy。
       const current = await readMirrorRegistration(key);
       if (current?.lease.mirrorId === lease.mirrorId && current.lease.generation !== lease.generation) {
         throw mirrorError("stale_generation", "Mirror lease is no longer current.");
       }
       if (executing.has(key) || queues.has(key)) throw mirrorError("busy", "Mirror operations are still running.");
-      return serialized(key, async () => {
-        const record = await readMirrorRegistration(key);
-        if (!record || record.lease.mirrorId !== lease.mirrorId) return false;
-        if (record.lease.generation !== lease.generation) throw mirrorError("stale_generation", "Mirror lease is no longer current.");
-        // 先封住该代次，崩溃后同代 open 也不能找回部分清理的目录。
-        if (!record.released) await writeMirrorJson(registrationPath(key), { ...record, released: true, metadata: undefined });
-        await rm(layout.root, { recursive: true, force: true });
-        for (const name of ["metadata", "metadata-pages", "apply-stage"]) await rm(path.join(key, name), { recursive: true, force: true });
-        hashes.clear();
-        return !record.released;
-      });
+      assertMirrorAvailable(key);
+      removing.add(key);
+      try {
+        return await serialized(key, async () => {
+          const record = await readMirrorRegistration(key);
+          if (!record || record.lease.mirrorId !== lease.mirrorId) return false;
+          if (record.lease.generation !== lease.generation) throw mirrorError("stale_generation", "Mirror lease is no longer current.");
+          // 只在用户主动清理时检查在线 hand 和宿主；锁住此镜像，不影响其他项目。
+          await beforeRemove?.();
+          const stamp = await rootStamp(layout.root);
+          if (stamp !== undefined) checkRoot(stamp, record.rootStamp);
+          // 先封住该代次，崩溃后同代 open 也不能找回部分清理的目录。
+          if (!record.released) await writeMirrorJson(registrationPath(key), { ...record, released: true, metadata: undefined });
+          await rm(layout.root, { recursive: true, force: true });
+          for (const name of ["metadata", "metadata-pages", "apply-stage"]) await rm(path.join(key, name), { recursive: true, force: true });
+          hashes.clear();
+          return !record.released;
+        });
+      } finally { removing.delete(key); }
     },
   };
 }
@@ -274,6 +308,7 @@ export async function openRegisteredMirror(
   layout: MirrorLayout, lease: MirrorLease, project?: string, layoutFor?: (project: string) => MirrorLayout, signal?: AbortSignal,
 ) {
   const key = path.resolve(layout.meta);
+  assertMirrorAvailable(key);
   return serialized(key, async () => {
     const record = await readMirrorRegistration(key);
     signal?.throwIfAborted();
@@ -281,13 +316,21 @@ export async function openRegisteredMirror(
       (record.released && record.lease.generation === lease.generation))) throw mirrorError("stale_generation", "Mirror lease is no longer current.");
     const name = record?.project ?? project ?? path.basename(layout.root);
     const root = layoutFor?.(name).root ?? layout.root;
-    if (record?.released) await rm(root, { recursive: true, force: true });
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    if (!(await lstat(root)).isDirectory()) throw mirrorError("invalid", "Mirror root is not a directory.");
-    if (!record || record.lease.generation !== lease.generation) {
-      await writeMirrorJson(registrationPath(key), { lease, project: name, released: false });
+    const created = !record || record.released;
+    if (created) {
+      if (record?.released) {
+        const stamp = await rootStamp(root);
+        if (stamp !== undefined) checkRoot(stamp, record.rootStamp);
+        await rm(root, { recursive: true, force: true });
+      }
+      await mkdir(root, { recursive: true, mode: 0o700 });
     }
-    return { created: !record || record.released };
+    const stamp = checkRoot(await rootStamp(root), created ? undefined : record.rootStamp);
+    if (created || record.lease.generation !== lease.generation || record.rootStamp === undefined) {
+      const metadata = !created && record.lease.generation === lease.generation ? record.metadata : undefined;
+      await writeMirrorJson(registrationPath(key), { lease, project: name, released: false, rootStamp: stamp, metadata });
+    }
+    return { created };
   });
 }
 

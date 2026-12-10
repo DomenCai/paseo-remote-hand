@@ -21,7 +21,7 @@ Below is a short summary of installing from the command line. Install Paseo 0.17
 paseo plugin install git:DomenCai/paseo-remote-hand
 ```
 
-Paseo clones the repository and runs `npm ci --omit=dev --ignore-scripts`. After installing, open Paseo's Plugins page and click Remote hand; its details page has a **Remote machines** tab (hand) and a **Connected devices** tab (brain). `paseo plugin ls remote-hand --json` shows the install directory as `path`; run the `dev/*.mjs` scripts from that directory.
+Paseo clones the repository and runs `npm ci --omit=dev --ignore-scripts`. After installing, open Paseo's Plugins page and click Remote hand; its details page has a **Remote machines** tab (hand) and a **Devices using this machine** tab (brain). `paseo plugin ls remote-hand --json` shows the install directory as `path`; run the `dev/*.mjs` scripts from that directory.
 
 For development you can also install from a local directory: run `npm ci --omit=dev --ignore-scripts` in the plugin directory, then `paseo plugin install "$PWD"`. After changing server code, run `paseo plugin reload remote-hand`.
 
@@ -70,7 +70,7 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
 ## Usage
 
-1. The hand registers one provider per brain. Its label is the display name you gave the brain, and its ID looks like `remote-hand-<first 12 characters of brainId>`; `paseo provider ls` lists it. Turning on **Allow mirror** for that brain registers an additional `remote-hand-<first 12 characters of brainId>-mirror` provider. On the hand, run `paseo provider models <provider id>` and copy a model ID of the form `<provider>/<model>`. The brain's **Connected devices** tab can limit which providers are offered; **Available models** on the brain's page on the hand further limits which models appear in the model picker. Adding, removing, renaming a brain, or toggling **Allow mirror** reloads the plugin, which disconnects remote sessions running on the hand.
+1. The hand registers one provider per brain. Its label is the display name you gave the brain, and its ID looks like `remote-hand-<first 12 characters of brainId>`; `paseo provider ls` lists it. Unless **Allow mirror** was explicitly disabled for that brain, the hand also registers an additional `remote-hand-<first 12 characters of brainId>-mirror` provider. On the hand, run `paseo provider models <provider id>` and copy a model ID of the form `<provider>/<model>`. The brain's **Devices using this machine** tab can limit which providers are offered; **Available models** on the brain's page on the hand further limits which models appear in the model picker. Adding, removing, renaming a brain, or toggling **Allow mirror** reloads the plugin, which disconnects remote sessions running on the hand.
 2. Start a session from a project directory on the hand. For example:
 
    ```sh
@@ -81,7 +81,7 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
    `--new-workspace local` creates a new workspace for the given directory. Without it, Paseo may reuse the current agent's or terminal's workspace.
 
-   Omit `--mode`, or pick **Use brain default** in the app, to use the default mode the brain has for the selected provider. On the brain, **Connected devices** → **Access control** → **Let devices choose permission modes** is off by default: each provider then offers only its default mode, and requests for any other mode are rejected. Turned on, devices can pick any mode the provider offers, including full access. Agents on the brain can also use the brain's own tools, so turn it on only for devices you trust. When creating a session, the app's mode list merges the options offered by each brain. Cursor's hand tools still ask for approval.
+   Omit `--mode`, or pick **Use brain default** in the app, to use the default mode the brain has for the selected provider. On the brain, **Devices using this machine** → **Access control** → **Let devices choose permission modes** is off by default: each provider then offers only its default mode, and requests for any other mode are rejected. Turned on, devices can pick any mode the provider offers, including full access. Agents on the brain can also use the brain's own tools, so turn it on only for devices you trust. When creating a session, the app's mode list merges the options offered by each brain. Cursor's hand tools still ask for approval.
 3. Use the **hand agent ID** returned by the command to view the timeline, wait, or stop. If a permission request appears, answer it with its request ID.
 
    ```sh
@@ -111,15 +111,13 @@ The hand and brain must use the same Remote Hand protocol version. This build us
 
 ### Mirror sessions (optional)
 
-The mirror release switch is off in this build. When enabled in a build, mirror sessions work in Git worktrees. **Allow mirror** is independent of the permission level; Restricted access still cannot run `hand_bash`. Use the brain’s settings under **Remote machines** or set it by RPC (changing `allowMirror` reloads the plugin):
-
-```sh
-node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"mirrorDefaultStart":"current"}'
-```
+The mirror provider is available by default, while ordinary remote mode remains the default choice when no mode is specified. To opt in for one session, select **Machine · 镜像** in Paseo or use `--provider 'remote-hand-<first 12 characters of brainId>-mirror'`. The first message starts the file sync. Mirror sessions require a Git worktree and a hand and brain that both support mirror root checks. Restricted access still cannot run `hand_bash`. You can turn off **Allow mirror** for an individual brain under **Remote machines**; the plugin reloads.
 
 - **Default start**: currently supports **Current workspace** (including uncommitted changes). **New worktree** (starting from a commit without uncommitted or untracked files or dependencies) is currently unavailable pending Paseo verification; explicit Paseo worktree arguments still take precedence.
 - **Sync and tools**: default selection follows Git ignore rules (including `.git/info/exclude` and global excludes), syncing text files to the brain so the agent can use its native read/edit/search tools. Binary files stay on the hand, and executable configs under `.claude/` and `.codex/` are excluded. Mirror sessions drop `hand_write` and `hand_edit` while keeping read-only tools, `hand_bash`, `hand_paseo`, `hand_view`, and `hand_sync`. `hand_bash` pushes changes to the hand before running and pulls from the hand afterward. `hand_paseo` pushes before `run` or `send`, pulls afterward if those commands wait for completion, and pulls after `wait`; queries do not sync. Writebacks never touch the git staging area.
-- **Manual sync**: use `hand_sync` to pull, push, or check status. Supply project-relative paths to pull ignored text files and keep them in this mirror’s selection. Pull manually after a `hand_paseo --no-wait` agent finishes; `hand_paseo wait` already pulls. Existing sessions keep their original tool set.
+- **Inspect and resolve conflicts**: `hand_sync {"op":"status"}` lists pending paths and change types on both sides. `hand_sync {"op":"diff","paths":["src/a.ts"]}` shows a read-only line diff for one text file (`-hand`, `+brain`). Ordinary pulls and pushes stop before making new writes if they detect a conflict in scope. After inspecting the diff and keeping any brain edits you need, use `hand_sync {"op":"pull","paths":["src/a.ts"],"force":true}` to replace that conflicted brain file with the hand version, then edit and push normally. Force pull still checks both versions; there is no force push to the hand. An earlier batch with an unknown outcome is recovered from its existing record.
+- **Other manual sync**: A scoped ordinary pull may include Git-ignored text files in this mirror. Pull after a `hand_paseo --no-wait` agent finishes; `hand_paseo wait` already pulls.
+- **Local mirrors**: On the brain, open **Devices using this machine** → **Local mirrors** to list copies by source hand, request to open a folder on the brain, or confirm removal of one local copy. Removal is blocked by an online hand's pending sync or writeback, or a running brain session. You can also manage copies from offline hands; edits that only exist in the removed copy may be lost. Global EasyTier settings are under **Direct acceleration**.
 - **Writeback status**: the session’s **Mirror writebacks** panel distinguishes model state from writeback state. Expand a turn to see its written paths and total count.
 - **Security and limitations**:
   - Mirroring stores source files on the brain's disk; it is not a sandbox.

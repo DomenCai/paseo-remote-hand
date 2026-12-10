@@ -112,7 +112,7 @@ export const handTools = {
   },
   hand_sync: {
     name: "hand_sync",
-    description: "Synchronize the current mirror now. Pull without paths to reconcile all files; use project-relative paths to pull ignored generated text and keep it in this mirror's sync set. Pull after a hand_paseo --no-wait agent has finished changing files; hand_paseo wait already pulls. Push all or selected changes with conflict checks, or check status without changing files.",
+    description: "Inspect or synchronize the current mirror. status lists changes; diff with one project-relative file shows current -hand/+brain lines. Neither changes files. Pull (hand to brain) or push (brain to hand) stops for conflicts. To resolve a conflict, inspect diff first. Only pull with force:true and one conflicted file explicitly discards the brain version; then edit and push normally. Scoped pull can include ignored generated text. Pull after a hand_paseo --no-wait agent changes files; hand_paseo wait already pulls.",
     input: HandSyncInputSchema,
   },
 } as const;

@@ -10,7 +10,23 @@ export const messages = defineTranslations({
     en: {
       screens: {
         remoteMachines: "Remote machines",
-        connectedDevices: "Connected devices",
+        connectedDevices: "Devices using this machine",
+        directAcceleration: "Direct acceleration",
+      },
+      localMirrors: {
+        title: "Local mirrors",
+        description: "Copies of hand projects stored on this brain, grouped by source device.",
+        empty: "No local mirrors",
+        unpairedDevice: "Device no longer paired",
+        unavailable: "The registered folder is missing or was replaced.",
+        openFolder: "Open on brain",
+        openRequested: "Requested that the brain open this folder",
+        remove: "Remove local copy",
+        removed: "Local mirror removed",
+        removeTitle: "Remove the local mirror of {{project}}?",
+        removeBody: "Remove {{path}} on this brain? Unsynced changes in this copy may be lost. The hand worktree and other mirrors will not be touched.",
+        loadFailed: "Could not list local mirrors: {{message}}",
+        openFailed: "Could not open the folder on the brain: {{message}}",
       },
       panels: {
         mirrorWritebacks: "Mirror writebacks",
@@ -362,7 +378,23 @@ export const messages = defineTranslations({
     "zh-CN": {
       screens: {
         remoteMachines: "远端机器",
-        connectedDevices: "已连接设备",
+        connectedDevices: "使用本机的设备",
+        directAcceleration: "直连加速",
+      },
+      localMirrors: {
+        title: "本机镜像",
+        description: "按来源设备查看保存在这台 brain 上的 hand 项目副本。",
+        empty: "暂无本机镜像",
+        unpairedDevice: "已不在配对列表的设备",
+        unavailable: "登记的镜像目录缺失或已被替换。",
+        openFolder: "在 brain 上打开",
+        openRequested: "已请求 brain 打开这个文件夹",
+        remove: "移除本机副本",
+        removed: "已移除本机镜像",
+        removeTitle: "移除「{{project}}」的本机镜像？",
+        removeBody: "将移除这台 brain 上的 {{path}}。此副本中尚未写回的改动可能丢失；hand 工作树和其他镜像不会被删除。",
+        loadFailed: "无法列出本机镜像：{{message}}",
+        openFailed: "无法在 brain 上打开文件夹：{{message}}",
       },
       panels: {
         mirrorWritebacks: "镜像写回",

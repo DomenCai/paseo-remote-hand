@@ -9,7 +9,7 @@
     "node": ">=20.19.0"
   },
   "scripts": {
-    "test": "node --test server/*.test.ts server/hand-tools/*.test.ts server/provider/*.test.ts server/brain/*.test.ts server/mirror/*.test.ts",
+    "test": "node --test server/*.test.ts server/hand-tools/*.test.ts server/provider/*.test.ts server/brain/*.test.ts server/mirror/*.test.ts server/mirror/sync/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.client.json",
     "test:direct": "node --test server/direct/*.test.ts"
   },

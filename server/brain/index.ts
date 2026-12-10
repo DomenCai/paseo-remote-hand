@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
-import type { PaseoApi, PaseoAgentHandle } from "@getpaseo/client";
+import type { PaseoApi, PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
 import type { PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -19,9 +19,9 @@ import { ProtocolError } from "../frames.ts";
 import { absolutePath } from "../hand-tools/paths.ts";
 import type { BrainCommandContext, BrainSyncBarrier } from "../mirror/barrier.ts";
 import { brainMirrorJournal, createBrainSyncBarrier, mirrorOutcome, runHandSync } from "../mirror/brain-barrier.ts";
-import { createMirrorRequestHandlers } from "../mirror/brain-service.ts";
-import { mirrorError } from "../mirror/errors.ts";
-import { errorMessage, toRemoteJson } from "../remote-agent-stream.ts";
+import { createMirrorRequestHandlers } from "../mirror/sync/index.ts";
+import { mirrorError } from "../mirror/sync/errors.ts";
+import { errorMessage, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { ToolResultAssembler } from "../tool-result.ts";
 import { createHandMcp, handMcpName, type HandMcpSession } from "./hand-mcp.ts";
 import { agentEvents, fetchPage, findPrompt, promptPrefixKey } from "./timeline.ts";
@@ -177,22 +177,25 @@ function deviceOf(metadata: Record<string, unknown> | undefined) {
 }
 
 // 以宿主的 agent 状态为准，返回启动或运行中的会话：agentId → deviceId。插件重启后也不会漏算。
-async function runningSessions(paseo: BrainApi) {
-  const running = new Map<string, string>();
+async function* runningAgents(paseo: BrainApi): AsyncGenerator<PaseoAgent> {
   let cursor: string | undefined;
   do {
     const { entries, pageInfo } = await paseo.agents.list({
       filter: { statuses: ["initializing", "running"], includeBackground: true }, page: { limit: 200, cursor },
     });
-    for (const { agent } of entries) {
-      const deviceId = deviceOf(agent.metadata);
-      if (deviceId) running.set(agent.id, deviceId);
-    }
+    for (const { agent } of entries) yield agent;
     cursor = pageInfo.hasMore ? pageInfo.nextCursor ?? undefined : undefined;
   } while (cursor);
-  return running;
 }
 
+async function runningSessions(paseo: BrainApi) {
+  const running = new Map<string, string>();
+  for await (const agent of runningAgents(paseo)) {
+    const deviceId = deviceOf(agent.metadata);
+    if (deviceId) running.set(agent.id, deviceId);
+  }
+  return running;
+}
 export function createBrainAgentService({ paseoHome, cancelAgent, barrier = createBrainSyncBarrier(paseoHome), viewCache = createViewCache() }: {
   paseoHome: string;
   cancelAgent: (agentId: string) => Promise<void>;
@@ -493,7 +496,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = crea
         if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
         const { cwd, project, context } = place;
         callSignal.throwIfAborted();
-        await mkdir(cwd, { recursive: true, mode: 0o700 });
+        if (!input.mirror) await mkdir(cwd, { recursive: true, mode: 0o700 });
         const workspace = await paseo.workspaces.open(cwd);
         if (workspace.name !== project) await workspace.setTitle(project);
         callSignal.throwIfAborted();
@@ -585,6 +588,29 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = crea
 
   return {
     attach,
+    async assertMirrorIdle(paseo: BrainApi, deviceId: string, lease: MirrorLease, root: string) {
+      const link = links.get(deviceId);
+      if (link && !link.signal.aborted) {
+        try { await remoteRequest(link.port, "mirror.can-remove", lease, link.signal); }
+        catch (error) {
+          if (error instanceof ProtocolError && error.code === "invalid")
+            throw mirrorError("unsupported", "The connected hand cannot confirm that sync is idle. Update Remote Hand on the hand or disconnect it before removing the local mirror.");
+          throw error;
+        }
+        if (links.get(deviceId) !== link || link.signal.aborted)
+          throw mirrorError("busy", "The hand connection changed while checking the mirror. Refresh and try again.");
+      }
+      const normalize = (dir: string) => process.platform === "win32" ? path.normalize(dir).toLowerCase() : path.normalize(dir);
+      const folder = normalize(await realpath(root).catch(() => root));
+      for await (const agent of runningAgents(paseo)) {
+        const owner = ownerSchema.safeParse(agent.metadata?.[ownerKey]).data;
+        const cwd = normalize(await realpath(agent.cwd).catch(() => agent.cwd));
+        const rel = path.relative(folder, cwd);
+        if ((owner?.deviceId === deviceId && owner.mirror?.mirrorId === lease.mirrorId) ||
+          rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)))
+          throw mirrorError("busy", "A brain session is still running in this mirror. Stop it before removing the mirror.");
+      }
+    },
     revokeDevice(deviceId: string) {
       links.get(deviceId)?.close(); // 先取消在途调用，避免缓存清理后又写入。
       viewCache.clear(deviceId);

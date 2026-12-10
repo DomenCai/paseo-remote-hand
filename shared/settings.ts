@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { AppliedWritebackFilesSchema, WritebackModelStateSchema, WritebackStatusSchema } from "./mirror.ts";
+import { AppliedWritebackFilesSchema, MirrorLeaseSchema, WritebackModelStateSchema, WritebackStatusSchema } from "./mirror.ts";
 
 export const DEFAULT_RELAY = "relay.paseo.sh:443";
 
@@ -244,6 +244,21 @@ export const writebacks = {
       nextCursor: nonEmptyString.max(1024).optional(),
     }),
   }),
+};
+
+const localMirrorKey = MirrorLeaseSchema.extend({ deviceId: z.string().regex(/^[0-9a-f]{64}$/) });
+const localMirrorRow = localMirrorKey.extend({
+  project: nonEmptyString,
+  path: nonEmptyString,
+  deviceName: nonEmptyString.optional(),
+  available: z.boolean(),
+});
+export type LocalMirrorKey = z.infer<typeof localMirrorKey>;
+export type LocalMirror = z.infer<typeof localMirrorRow>;
+export const localMirrors = {
+  list: defineRpc({ name: "mirror.local.list", input: emptyInput, output: z.array(localMirrorRow) }),
+  open: defineRpc({ name: "mirror.local.open", input: localMirrorKey, output: noOutput }),
+  remove: defineRpc({ name: "mirror.local.remove", input: localMirrorKey, output: noOutput }),
 };
 
 export const endpoint = {

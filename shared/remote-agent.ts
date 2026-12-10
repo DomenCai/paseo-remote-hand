@@ -109,6 +109,8 @@ export type MirrorPromptRejection = z.infer<typeof promptRejection>;
 
 export const remoteAgentRequests = {
   ...mirrorRequests,
+  // brain 的用户明确移除本机镜像时，查在线 hand 是否仍有写者或待处理的批次。
+  "mirror.can-remove": { input: MirrorLeaseSchema, output: empty },
   "agent.catalog": { input: empty, output: catalog },
   "agent.thinking": { input: empty, output: thinking },
   "agent.create": {

@@ -149,7 +149,7 @@ curl -fsSL https://raw.githubusercontent.com/DomenCai/paseo-remote-hand/main/dep
    sudo systemctl enable --now remote-hand-rendezvous
    ```
 
-5. 在两端的「直连加速（实验性）」里添加 `udp://<服务器公网地址>:11010` 和 `tcp://<服务器公网地址>:11010`，或在插件目录运行 `direct.set`（见本文开头）。会合节点地址只填在自己的机器上，不要写进公开文档或截图。
+5. 在两端的「直连加速」标签中添加 `udp://<服务器公网地址>:11010` 和 `tcp://<服务器公网地址>:11010`，或在插件目录运行 `direct.set`（见本文开头）。会合节点地址只填在自己的机器上，不要写进公开文档或截图。
 
 空白名单不同于省略，省略默认为 `"*"`；`disable_relay_data` 在 v2.6.4 通过 TOML 设置。插件启动客户端 EasyTier 时已固定设置 `p2p_only = true`，无需手动配置，因此打不通直连时业务仍走已有的 Paseo relay。
 

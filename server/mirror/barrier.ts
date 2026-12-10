@@ -2,7 +2,7 @@ import type { HandToolName, HandToolResult } from "../../shared/hand-tools.ts";
 import type { MirrorCreate, MirrorIdentity, MirrorLease, MirrorSummary } from "../../shared/mirror.ts";
 import type { z } from "zod";
 import type { MirrorPromptIntent, MirrorPromptRejection, RemoteAgentPlatform, RemoteAgentPort, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
-import { mirrorError } from "./errors.ts";
+import { mirrorError } from "./sync/errors.ts";
 
 // 镜像会话的同步时机。调用点已经插在真实位置上，只对镜像会话调用，远程会话完全不经过这里：
 // - hand：server/provider/index.ts 的 createRemoteAgent（beforeCreate）、sendPrompt（beforePrompt）、

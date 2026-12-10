@@ -1,8 +1,8 @@
 import type { z } from "zod";
-import { MIRROR_LIMITS, mirrorJsonBytes, mirrorRequests, type MirrorIdentity, type MirrorLease, type MirrorSummary } from "../../shared/mirror.ts";
+import { MIRROR_LIMITS, mirrorJsonBytes, mirrorRequests, type MirrorIdentity, type MirrorLease, type MirrorSummary } from "../../../shared/mirror.ts";
 import { mirrorError, mirrorErrorOf } from "./errors.ts";
 import { mirrorLayout, type MirrorLayout } from "./layout.ts";
-import { mirrorSkippedPath, openBlobCache, openMirrorStore, openRegisteredMirror, readMirrorRegistration } from "./store.ts";
+import { assertMirrorAvailable, mirrorSkippedPath, openBlobCache, openMirrorStore, openRegisteredMirror, readMirrorRegistration, verifyMirrorRoot } from "./store.ts";
 import { decodeMirrorBytes, downloadFits, encodeMirrorBytes } from "./transfer.ts";
 
 export type MirrorRequestMethod = keyof typeof mirrorRequests;
@@ -29,9 +29,13 @@ function layoutFor(paseoHome: string, deviceId: string, mirrorId: string, projec
 export async function readMirrorInfo(paseoHome: string, deviceId: string, mirror: MirrorIdentity, signal?: AbortSignal): Promise<MirrorInfo> {
   return withMirrorError(signal, async () => {
     const { mirrorId } = mirror;
-    const record = await readMirrorRegistration(layoutFor(paseoHome, deviceId, mirrorId).meta);
+    const meta = layoutFor(paseoHome, deviceId, mirrorId).meta;
+    assertMirrorAvailable(meta);
+    const record = await readMirrorRegistration(meta);
     if (record?.lease.mirrorId !== mirrorId || record.released) throw mirrorError("not_found", "Mirror is not registered for this device.");
     const layout = layoutFor(paseoHome, deviceId, mirrorId, record.project);
+    await verifyMirrorRoot(layout, record);
+    assertMirrorAvailable(meta);
     return {
       lease: record.lease, project: record.project, layout,
       ...(record.metadata && { metadata: { summary: record.metadata.summary, skippedPath: mirrorSkippedPath(layout, record.metadata.file) } }),
@@ -76,6 +80,7 @@ export function createMirrorRequestHandlers({ paseoHome, deviceId }: { paseoHome
   const cacheFor = (mirrorId: string) => openBlobCache(locate(mirrorId).cache);
 
   return {
+    "mirror.verify": (_, signal) => withMirrorError(signal, async () => ({ rootIdentity: true as const })),
     "mirror.open": ({ mirrorId, generation, project }, signal) => withMirrorError(signal, () =>
       openRegisteredMirror(locate(mirrorId, project), { mirrorId, generation }, project, (name) => locate(mirrorId, name), signal)),
     "mirror.manifest": ({ mirrorId, generation, cursor, limit }, signal) => withMirrorError(signal, async () =>

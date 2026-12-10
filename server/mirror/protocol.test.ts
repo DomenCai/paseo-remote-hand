@@ -12,15 +12,15 @@ import { MAX_FRAME_BYTES } from "../protocol.ts";
 import { remoteRequest } from "../remote-agent-stream.ts";
 import { STREAM_WINDOW_BYTES } from "../streams.ts";
 import { noopBrainSyncBarrier, noopHandSyncBarrier } from "./barrier.ts";
-import { boundedSyncReport, mirrorError, mirrorErrorOf } from "./errors.ts";
-import { MIRROR_CONFLICT_DIR, mirrorLayout } from "./layout.ts";
+import { boundedSyncReport, mirrorError, mirrorErrorOf } from "./sync/errors.ts";
+import { MIRROR_CONFLICT_DIR, mirrorLayout } from "./sync/layout.ts";
 // 以下桩由 L3 实现；在这里导入，让 typecheck 覆盖它们的签名。
-import "./baseline.ts";
-import "./brain-service.ts";
-import "./reconcile.ts";
-import "./source.ts";
-import "./store.ts";
-import "./transfer.ts";
+import "./sync/baseline.ts";
+import "./sync/brain-service.ts";
+import "./sync/reconcile.ts";
+import "./sync/source.ts";
+import "./sync/store.ts";
+import "./sync/transfer.ts";
 
 // 公共框架的镜像协议约定。L3、L4 的行为测试放在各自的测试文件里。
 

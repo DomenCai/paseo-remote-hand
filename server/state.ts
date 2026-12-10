@@ -31,7 +31,7 @@ const StateSchema = z.object({
     policy: BrainPolicySchema,
     projects: BrainSchema.shape.projects,
     allowedModels: BrainSchema.shape.allowedModels.default(null),
-    // 用户改过才写入，没改过的状态文件保持原样；读取时按 false、"current" 处理。
+    // 只保存显式设置；缺少字段时由 hand 使用当前版本默认值。
     allowMirror: z.boolean().optional(),
     mirrorDefaultStart: MirrorStartSchema.optional(),
     key: DeviceKeySchema,

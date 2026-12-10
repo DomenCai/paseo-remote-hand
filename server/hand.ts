@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { DEFAULT_ALLOW_MIRROR } from "../shared/mirror-release.ts";
 import {
   BrainPreviewSchema, DEFAULT_MIRROR_START, RelayAddressSchema, RISKS_NOT_ACKNOWLEDGED, type Brain, type BrainPolicy, type BrainPreview,
   type MirrorStart,
@@ -61,7 +62,7 @@ export class HandService {
       name, os, relay, policy, projects, allowedModels, revoked, allowMirror, mirrorDefaultStart,
     }]) => ({
       brainId, name, os, relay, policy, projects, allowedModels,
-      allowMirror: allowMirror ?? false, mirrorDefaultStart: mirrorDefaultStart ?? DEFAULT_MIRROR_START,
+      allowMirror: allowMirror ?? DEFAULT_ALLOW_MIRROR, mirrorDefaultStart: mirrorDefaultStart ?? DEFAULT_MIRROR_START,
       ...(this.#slots.get(brainId)?.view ?? {
         status: revoked ? "revoked" : "connecting", transport: null,
         ...(revoked && { lastError: new ProtocolError("revoked").message }),
@@ -133,7 +134,7 @@ export class HandService {
 
   /** 返回 allowMirror 是否变化：变化时调用方要重载插件，镜像 provider 才会增减。 */
   setMirror(brainId: string, allowMirror: boolean, mirrorDefaultStart: MirrorStart): boolean {
-    const changed = (this.#brain(brainId).allowMirror ?? false) !== allowMirror;
+    const changed = (this.#brain(brainId).allowMirror ?? DEFAULT_ALLOW_MIRROR) !== allowMirror;
     this.#update(brainId, (brain) => {
       brain.allowMirror = allowMirror;
       brain.mirrorDefaultStart = mirrorDefaultStart;

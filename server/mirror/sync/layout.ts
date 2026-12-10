@@ -5,7 +5,7 @@ import path from "node:path";
 // - mirrors/<deviceId>/<项目名>-<mirrorId 前 12 位>/   镜像本身，也就是 agent 的 cwd。和远程模式的 workspaces/ 分开。
 // - mirror-meta/<deviceId>/<mirrorId>/                 同步元数据：代次、批次结果、扫描缓存、跳过清单、摘要。放在镜像外，agent 看不到。
 // - mirror-cache/<deviceId>/<sha256 前 2 位>/<sha256>  按设备的内容寻址缓存，只增不改。放进镜像时复制或 CoW，不用硬链接。
-// 冲突副本放在镜像内的 MIRROR_CONFLICT_DIR，只在有冲突时创建，解决后清理；扫描和对账都跳过它。
+// MIRROR_CONFLICT_DIR 是镜像内的保留路径；扫描和对账跳过，冲突时不写入副本。
 
 export const MIRROR_CONFLICT_DIR = ".remote-hand-conflicts";
 

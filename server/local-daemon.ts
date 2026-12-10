@@ -1,9 +1,28 @@
 import { randomUUID } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { createPaseoApi } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
 import { localDaemonAddress } from "./daemon-location.mjs";
+
+export async function openLocalFolder(folder: string): Promise<void> {
+  const opener = process.platform === "darwin" ? "/usr/bin/open"
+    : process.platform === "win32" ? join(process.env.SystemRoot ?? "C:\\Windows", "explorer.exe")
+    : process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) ? "/usr/bin/xdg-open" : undefined;
+  if (!opener) throw new Error("No desktop file manager is available on this brain. Use the path shown in settings.");
+  try {
+    if (process.platform === "win32") {
+      // Explorer 会把请求交给现有窗口，退出码和进程寿命不表示打开结果。
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(opener, [folder], { detached: true, stdio: "ignore", windowsHide: false });
+        child.once("error", reject);
+        child.once("spawn", () => { child.unref(); resolve(); });
+      });
+    } else await promisify(execFile)(opener, [folder], { timeout: 10_000, windowsHide: true });
+  } catch { throw new Error("The brain could not open its file manager. Use the path shown in settings."); }
+}
 
 export function createLocalDaemon(home: string) {
   let client: ReturnType<typeof createHostClient> | undefined;

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { MIRROR_LIMITS, mirrorJsonBytes, mirrorRequests, type MirrorBatch } from "../../shared/mirror.ts";
+import { MIRROR_LIMITS, mirrorJsonBytes, mirrorRequests, type MirrorBatch } from "../../../shared/mirror.ts";
 import { writeMirrorJson } from "./baseline.ts";
 import { mirrorLayout } from "./layout.ts";
 import { observedSide } from "./reconcile.ts";

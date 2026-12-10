@@ -83,16 +83,19 @@ test("镜像设置：旧状态文件读出默认值且不被改写，设置后�
     version: 1,
     endpoint: { relay: "relay.example:443", serverId: brain.serverId, publicKeyB64: brain.publicKeyB64, secretKeyB64: brain.publicKeyB64 },
     devices: {}, invites: {}, access: { providers: [], allowDeviceModes: false, maxConcurrentPerDevice: 1 },
-    brains: { "brain-a": brain, "brain-b": brain },
+    brains: { "brain-a": brain, "brain-b": brain, "brain-off": { ...brain, allowMirror: false } },
   };
   const file = path.join(dir, "state.json");
   await writeFile(file, JSON.stringify(legacy));
   const hand = new HandService(new StateStore(dir));
   const [a] = hand.brains();
-  assert.equal(a.allowMirror, false);
+  assert.equal(a.allowMirror, true);
+  assert.equal(hand.brains().find(({ brainId }) => brainId === "brain-off")?.allowMirror, false);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), legacy);
   assert.equal(a.mirrorDefaultStart, "current");
   assert.ok(BrainSchema.safeParse(a).success);
 
+  assert.equal(hand.setMirror("brain-a", false, "new-worktree"), true);
   assert.equal(hand.setMirror("brain-a", true, "new-worktree"), true);
   assert.equal(hand.setMirror("brain-a", true, "current"), false);
   const saved = JSON.parse(await readFile(file, "utf8"));

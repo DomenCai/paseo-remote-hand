@@ -2,7 +2,7 @@
 
 中文 | [English](README.en.md)
 
-Remote hand 是 Paseo 插件。**hand** 是保存项目的本机，**brain** 是运行 agent 的机器；每台机器可以同时承担两种角色。在 hand 上选择以 brain 名称命名的 provider 和它的模型，所选 provider 的会话在 brain 运行，默认**远程模式**下项目读写和命令由 hand 的工具执行；也实现了按 brain 授权的**镜像会话**（当前发布开关仍关闭），把文本文件同步到 brain 让 agent 使用原生读写搜索工具，同时在 hand 上执行构建、测试、git 和 Paseo 命令并把改动写回 hand。
+Remote hand 是 Paseo 插件。**hand** 是保存项目的本机，**brain** 是运行 agent 的机器；每台机器可以同时承担两种角色。在 hand 上选择以 brain 名称命名的 provider 和它的模型，所选 provider 的会话在 brain 运行，默认**远程模式**下项目读写和命令由 hand 的工具执行；也实现了按 brain 授权的**镜像会话**，把文本文件同步到 brain 让 agent 使用原生读写搜索工具，同时在 hand 上执行构建、测试、git 和 Paseo 命令并把改动写回 hand。
 
 两端通过插件自己的 relay 端点建立 protected Noise 通道。默认使用 `relay.paseo.sh:443`，自建 relay 需提供同样的 v2 协议和有效 TLS。无需启用 Paseo daemon 的 relay，也无需交换 daemon 配对链接。配对码五分钟内有效，只能使用一次；通过私密渠道交给预期设备。可在两端启用 [EasyTier 直连](docs/direct.md)，会合节点需[自建](docs/direct.md#自建会合节点)，可用[一键部署脚本](deploy/rendezvous.sh)；配对仍走已配置的 relay。
 
@@ -21,7 +21,7 @@ Remote hand 是 Paseo 插件。**hand** 是保存项目的本机，**brain** 是
 paseo plugin install git:DomenCai/paseo-remote-hand
 ```
 
-Paseo 会克隆仓库并执行 `npm ci --omit=dev --ignore-scripts`。安装后在 Paseo 的插件页点 Remote hand，详情页有「远端机器」（hand）和「已连接设备」（brain）两个标签页。用 `paseo plugin ls remote-hand --json` 可找到安装目录的 `path`，`dev/*.mjs` 脚本需在该目录运行。
+Paseo 会克隆仓库并执行 `npm ci --omit=dev --ignore-scripts`。安装后在 Paseo 的插件页点 Remote hand，详情页依次是「远端机器」（hand）、「使用本机的设备」（brain）和「直连加速」（两端）。用 `paseo plugin ls remote-hand --json` 可找到安装目录的 `path`，`dev/*.mjs` 脚本需在该目录运行。
 
 开发时也可从本地目录安装：在插件目录执行 `npm ci --omit=dev --ignore-scripts` 后运行 `paseo plugin install "$PWD"`；改动服务端后执行 `paseo plugin reload remote-hand`。
 
@@ -70,7 +70,7 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
 ## 使用
 
-1. hand 为每个 brain 注册一个 provider，名称就是添加时起的显示名称，id 形如 `remote-hand-<brainId 前 12 位>`，可用 `paseo provider ls` 查看；对该 brain 开启「允许镜像」后，会额外注册 `remote-hand-<brainId 前 12 位>-mirror`。在 hand 上运行 `paseo provider models <provider id>`，复制一个形如 `<provider>/<model>` 的模型 ID。brain 的「已连接设备」可限制开放的 provider；hand 上该 brain 页面的「可用模型」可再限制出现在模型选择里的模型。增删 brain、改名或开关「允许镜像」后插件会自动重载，本机正在进行的远程会话会断开。
+1. hand 为每个 brain 注册一个 provider，名称就是添加时起的显示名称，id 形如 `remote-hand-<brainId 前 12 位>`，可用 `paseo provider ls` 查看；除非明确关闭该 brain 的「允许镜像」，还会注册 `remote-hand-<brainId 前 12 位>-mirror`。在 hand 上运行 `paseo provider models <provider id>`，复制一个形如 `<provider>/<model>` 的模型 ID。brain 的「使用本机的设备」可限制开放的 provider；hand 上该 brain 页面的「可用模型」可再限制出现在模型选择里的模型。增删 brain、改名或开关「允许镜像」后插件会自动重载，本机正在进行的远程会话会断开。
 2. 从 hand 的项目目录发起会话。例如：
 
    ```sh
@@ -81,7 +81,7 @@ node dev/rpc.mjs brains.set-relay '{"brainId":"<brainId>","relay":"relay.example
 
    加 `--new-workspace local` 会按指定目录新建 workspace。省略这个选项时，Paseo 可能沿用当前 agent 或终端的 workspace。
 
-   省略 `--mode`，或在 App 里选择 **Use brain default**，使用 brain 为该 provider 设置的默认 mode。brain 的「已连接设备」→「访问控制」默认关闭「允许设备选择权限模式」，此时每个 provider 只提供默认 mode，指定其他 mode 会被拒绝；开启后设备可选 provider 提供的任意 mode，包括完全访问。agent 在 brain 上也能用 brain 自带的工具，只对信任的设备开启。新建会话时，App 的 mode 列表合并各个 brain 提供的选项。Cursor 的 hand 工具仍会请求审批。
+   省略 `--mode`，或在 App 里选择 **Use brain default**，使用 brain 为该 provider 设置的默认 mode。brain 的「使用本机的设备」→「访问控制」默认关闭「允许设备选择权限模式」，此时每个 provider 只提供默认 mode，指定其他 mode 会被拒绝；开启后设备可选 provider 提供的任意 mode，包括完全访问。agent 在 brain 上也能用 brain 自带的工具，只对信任的设备开启。新建会话时，App 的 mode 列表合并各个 brain 提供的选项。Cursor 的 hand 工具仍会请求审批。
 3. 用命令返回的 **hand agent ID** 查看时间线、等待或停止；如果出现权限请求，用对应请求 ID 应答。
 
    ```sh
@@ -111,15 +111,13 @@ hand 和 brain 必须使用相同的 Remote Hand 协议版本。本版使用 v2�
 
 ### 镜像会话（可选）
 
-当前构建的镜像发布开关仍关闭。启用镜像功能的构建只支持 Git 工作树；「允许镜像」和权限档相互独立，受限档不会提供 shell。启用的构建可在 hand 的「远端机器」里点进目标 brain 开启，或通过 RPC 设置（`allowMirror` 变化会重载插件）：
-
-```sh
-node dev/rpc.mjs brains.set-mirror '{"brainId":"<brainId>","allowMirror":true,"mirrorDefaultStart":"current"}'
-```
+镜像入口默认提供，普通远程仍是未指定模式时的默认选择。新建会话时选择「机器名 · 镜像」，或者将上面的 `--provider` 换成 `remote-hand-<brainId 前 12 位>-mirror`。选取模式只影响这一个会话，首次发送消息才会同步项目。镜像只支持 Git 工作树，而且要求 hand 与 brain 均更新到支持镜像根校验的版本。受限档仍不开放 `hand_bash`。需要关闭某台 brain 的镜像入口，可在 hand 的「远端机器」中关闭「允许镜像」；插件会重载。
 
 - **默认起点**：目前支持「镜像当前 workspace」（含未提交的修改）；「新建 worktree」（从某个提交开始，不含未提交、未跟踪的文件和依赖）待 Paseo 侧能力验证后再开放。调用方显式传入 Paseo 原生 worktree 参数时以参数为准。
 - **同步与工具**：默认按 Git 忽略规则选材（含 `.git/info/exclude` 和全局排除规则），同步文本文件到 brain，让 agent 使用原生读写搜索工具；二进制文件留在 hand 上，`.claude/`、`.codex/` 中可执行命令的配置不进镜像。镜像会话移除 `hand_write`、`hand_edit`，保留只读工具、`hand_bash`、`hand_paseo`、`hand_view` 和 `hand_sync`。`hand_bash` 执行前推送改动到 hand，执行后从 hand 拉取；`hand_paseo` 的 `run`、`send` 执行前推送，等待结束时再拉取，`wait` 执行后拉取，查询类命令不同步。写回 hand 不触碰 git 暂存区。
-- **手动同步**：`hand_sync` 可随时推送、拉取和查看状态。给 `pull` 指定项目相对路径可拉取被忽略的文本，并纳入此镜像之后的同步。用 `hand_paseo --no-wait` 启动的 agent 改完文件后可手动拉取；`hand_paseo wait` 会自动拉取。已有会话保持原来的工具集。
+- **检查和解决冲突**：`hand_sync {"op":"status"}` 列出两侧待同步路径和变化类型；`hand_sync {"op":"diff","paths":["src/a.ts"]}` 显示一个文本文件当前的两侧行差异（`-hand`、`+brain`），不改文件或基线。普通 `pull`、`push` 在写入前发现选区有冲突，这次不会发起新写入。查看差异并保留所需的 brain 改动后，可以显式调用 `hand_sync {"op":"pull","paths":["src/a.ts"],"force":true}` 以 hand 的版本覆盖这一个冲突镜像文件，再由 agent 编辑并正常 `push`。覆盖仍校验两侧版本；没有强制写回 hand 的选项。先前未确认的批次仍按原记录恢复。
+- **其他手动同步**：普通 `pull` 可指定相对路径拉取被忽略的文本，并纳入此镜像之后的同步。用 `hand_paseo --no-wait` 启动的 agent 改完后可手动拉取；`hand_paseo wait` 会自动拉取。
+- **本机镜像管理**：在 brain 的「使用本机的设备」→「本机镜像」查看各 hand 的副本、在 brain 上请求打开文件夹，或确认移除选中的本机副本。在线 hand 有写入或待写回、brain 上有运行中的会话时，移除会被拒绝。离线设备的副本也可管理；只有副本中的未写回改动可能丢失。全局 EasyTier 设置在单独的「直连加速」页。
 - **写回状态**：会话的「镜像写回」面板区分模型状态和写回状态，可按轮展开查看成功写回的路径和总数。
 - **安全与边界说明**：
   - 镜像意味着源码存放在 brain 的磁盘上，它不是沙箱。

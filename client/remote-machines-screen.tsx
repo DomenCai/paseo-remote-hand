@@ -10,7 +10,6 @@ import { MIRROR_V1_ENABLED } from "../shared/mirror-release";
 import { brains, type Brain } from "../shared/settings";
 import { AddBrainModal } from "./add-brain-modal";
 import { BrainDetailView, brainStatusTone, DirectFallback, isDirectFallback } from "./brain-detail";
-import { DirectAccelerationSection } from "./direct-acceleration-section";
 import {
   brainStatusKey,
   messages,
@@ -230,7 +229,6 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
         )}
       </SettingsSection>
 
-      <DirectAccelerationSection theme={theme} layout={layout} />
 
       <AddBrainModal
         open={addModalOpen}

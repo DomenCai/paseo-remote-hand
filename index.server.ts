@@ -1,14 +1,15 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { MIRROR_V1_ENABLED } from "./shared/mirror-release.ts";
+import { DEFAULT_ALLOW_MIRROR, MIRROR_V1_ENABLED } from "./shared/mirror-release.ts";
 import { sessionConnectionWatch } from "./shared/session-connection.ts";
-import { access, brains, devices, direct, easyTier, endpoint, handProviderId, mirrorProviderId, writebacks } from "./shared/settings.ts";
+import { access, brains, devices, direct, easyTier, endpoint, handProviderId, localMirrors, mirrorProviderId, writebacks } from "./shared/settings.ts";
 import { BrainService } from "./server/brain.ts";
 import { createBrainAgentService } from "./server/brain/index.ts";
 import { resolvePaseoHome } from "./server/daemon-location.mjs";
 import { easyTierSnapshots, importEasyTier } from "./server/direct/easytier-binary.ts";
 import { HandService } from "./server/hand.ts";
-import { createLocalDaemon } from "./server/local-daemon.ts";
+import { createLocalDaemon, openLocalFolder } from "./server/local-daemon.ts";
 import { createHandMirrorSessions } from "./server/mirror/session.ts";
+import { createLocalMirrorRegistry } from "./server/mirror/sync/index.ts";
 import { createHandProvider } from "./server/provider/index.ts";
 import { Snapshots } from "./server/snapshots.ts";
 import { pluginStateDir, StateStore } from "./server/state.ts";
@@ -18,6 +19,7 @@ export default function contribute(server: PluginServerContext) {
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
   const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent });
+  const localRegistry = createLocalMirrorRegistry(paseoHome);
   const accessPolicy = {
     get providers() { return state.current.access.providers; },
     get allowDeviceModes() { return state.current.access.allowDeviceModes; },
@@ -31,7 +33,7 @@ export default function contribute(server: PluginServerContext) {
   const mirrors = createHandMirrorSessions(state.dir, {
     read(brainId) {
       const record = state.current.brains[brainId];
-      return record && { allowMirror: record.allowMirror === true && !record.revoked, projects: record.projects.map(({ root }) => root) };
+      return record && { allowMirror: (record.allowMirror ?? DEFAULT_ALLOW_MIRROR) && !record.revoked, projects: record.projects.map(({ root }) => root) };
     },
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
   });
@@ -44,9 +46,9 @@ export default function contribute(server: PluginServerContext) {
   const unregisterHook = agents.registerHook(server);
   // 每个 brain 一个 provider，名称即 brain 名称。provider 列表只在启动时读取，增删和改名 brain 后重载插件。
   const mirrorProviders = new Set<string>();
-  for (const { brainId, name, allowMirror } of hand.brains()) {
+  for (const { brainId, name, allowMirror, status } of hand.brains()) {
     server.registerProvider(provider.registration(brainId, name));
-    if (MIRROR_V1_ENABLED && allowMirror) {
+    if (MIRROR_V1_ENABLED && allowMirror && status !== "revoked") {
       server.registerProvider(provider.registration(brainId, `${name} · 镜像`, "mirror"));
       mirrorProviders.add(brainId);
     }
@@ -96,6 +98,16 @@ export default function contribute(server: PluginServerContext) {
   server.handle(devices.invite, ({ label }) => brain.invite(label));
   server.handle(devices.revoke, ({ deviceId }) => { brain.revoke(deviceId); return null; });
   server.handle(devices.watch, (_, context) => brain.snapshots.watch(context));
+  server.handle(localMirrors.list, async () => (await localRegistry.list()).map((row) => {
+    const deviceName = state.current.devices[row.deviceId]?.name;
+    return { ...row, ...(deviceName && { deviceName }) };
+  }));
+  server.handle(localMirrors.open, async (key) => { await openLocalFolder(await localRegistry.folder(key)); return null; });
+  server.handle(localMirrors.remove, async (key, { paseo }) => {
+    const { deviceId, mirrorId, generation } = key;
+    await localRegistry.remove(key, (root) => agents.assertMirrorIdle(paseo, deviceId, { mirrorId, generation }, root));
+    return null;
+  });
   server.handle(access.get, () => brain.access());
   server.handle(access.set, (input) => { brain.setAccess(input); return null; });
 

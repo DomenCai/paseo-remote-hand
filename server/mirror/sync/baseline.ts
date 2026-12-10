@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { EntryStateSchema, MIRROR_LIMITS, MirrorIdentitySchema, MirrorPathSchema, MirrorSummarySchema, type EntryState, type MirrorIdentity, type MirrorSummary } from "../../shared/mirror.ts";
+import { EntryStateSchema, MIRROR_LIMITS, MirrorIdentitySchema, MirrorPathSchema, MirrorSummarySchema, type EntryState, type MirrorIdentity, type MirrorSummary } from "../../../shared/mirror.ts";
 import { mirrorError } from "./errors.ts";
 
 // hand 端持久化的基线：上一次两边一致时每个路径的状态。三方对账的第三方。L3 实现。

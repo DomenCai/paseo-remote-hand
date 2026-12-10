@@ -101,7 +101,7 @@ paseo plugin ls remote-hand --json
 
 记下输出里的 `path`，后面称它为 **插件目录**。后面的 `node dev/*.mjs` 命令都要以插件目录为工作目录运行。如果你的终端工具每次调用不保留 `cd`，就在每条命令前加上 `cd "<插件目录>" &&`。
 
-到这里安装已经完成。告诉用户：在「设置」→ 本机 →「插件」里点 Remote hand，详情页有「远端机器」和「已连接设备」两个标签页，下文的 App 操作都在这里。
+到这里安装已经完成。告诉用户：在「设置」→ 本机 →「插件」里点 Remote hand，详情页依次有「远端机器」「使用本机的设备」「直连加速」三个标签页，下文的 App 操作都在这里。
 
 ## 第 5 步（brain）：生成配对码
 
@@ -126,7 +126,7 @@ paseo plugin ls remote-hand --json
 
 4. 把配对码交给用户，并提醒：**5 分钟内有效，只能用一次，只通过私密渠道发给另一台机器。**
 
-用户也可以不经过你，自己在 App 里生成：插件页 → Remote hand →「已连接设备」标签 →「邀请设备」→「生成配对码」。
+用户也可以不经过你，自己在 App 里生成：插件页 → Remote hand →「使用本机的设备」标签 →「邀请设备」→「生成配对码」。
 
 ## 第 6 步（hand）：添加远端机器
 
@@ -168,6 +168,8 @@ paseo provider models 'remote-hand-<brainId 前 12 位>'
 - `provider ls` 应有一个 id 为 `remote-hand-<brainId 前 12 位>`、名称为 brain 显示名称的 provider。添加 brain 后插件会自动重载，若没看到就等几秒再查。
 - `provider models` 应列出形如 `<provider>/<model>` 的模型，显示名是「<provider> · <模型>」。
 
+从 hand 调用远端 agent 时，先用 `paseo provider ls` 查注册的 ID。未要求镜像时，保持普通 `remote-hand-<id>`；只在用户明确指定镜像时，选择 `remote-hand-<id>-mirror`。给 `paseo run` 或外部 call-agent 封装传所选的 provider ID；不需要独立的镜像 CLI 参数。找不到指定镜像 provider 或 brain 需要更新时，报错并保持用户选定的模式。已有会话继续使用原模式。本机原生 provider 不受影响。
+
 最后告诉用户怎么用：
 
 1. 在 Paseo App 打开一个项目 workspace，新建 agent。
@@ -199,7 +201,7 @@ node dev/rpc.mjs direct.set '{"enabled":true,"peers":["udp://<host>:<port>","tcp
 | 配对码无效或过期 | 超过 5 分钟或已用过 | 让 brain 重新生成配对码 |
 | `endpoint.get` 一直是 `connecting` | 连不上 relay | 让用户检查网络；`lastError` 里有具体原因 |
 | brain 一直是 `disconnected` | brain 关机、Paseo 未运行或网络不通 | 让用户检查 brain；hand 上 `brains.watch` 的 `lastError` 有具体原因 |
-| 模型列表为空 | brain 上没有可用 provider，或 brain 限制了开放的 provider | 让用户在 brain 的「已连接设备」→「访问控制」里检查 |
+| 模型列表为空 | brain 上没有可用 provider，或 brain 限制了开放的 provider | 让用户在 brain 的「使用本机的设备」→「访问控制」里检查 |
 
 查看插件日志：
 

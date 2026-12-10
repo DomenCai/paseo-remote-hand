@@ -216,7 +216,7 @@ const reportPath = z.string().min(1).max(4096);
 const pathList = z.array(reportPath).max(MIRROR_LIMITS.reportPaths);
 const syncReportFields = z.strictObject({
   status: WritebackStatusSchema,
-  /** 双方都改了且结果不同的路径。冲突副本放在镜像内硬忽略的目录里。 */
+  /** 双方都改了且结果不同的路径。工具返回路径供 agent 处理，不生成冲突副本。 */
   conflicts: pathList,
   notWrittenBack: z.array(z.strictObject({ path: reportPath, reason: NotWrittenBackReasonSchema })).max(MIRROR_LIMITS.reportPaths),
   /** 列表被截断时的真实总数。 */
@@ -283,6 +283,11 @@ export const MirrorBatchSchema = mirror.extend({ batchId: z.uuid(), ops: z.array
 export type MirrorBatch = z.infer<typeof MirrorBatchSchema>;
 
 export const mirrorRequests = {
+  /** 写回前确认 brain 实现了镜像根身份校验。旧 v2 仍可连接和使用普通远程模式。 */
+  "mirror.verify": {
+    input: empty,
+    output: z.strictObject({ rootIdentity: z.literal(true) }),
+  },
   /** 建立或找回镜像目录。拒绝比记录旧的代次；已释放的代次也不能重新打开。 */
   "mirror.open": {
     input: mirror.extend({ project: z.string().min(1).max(255) }),
@@ -369,11 +374,16 @@ export const mirrorRequests = {
 
 /** hand_sync 与 mirror.sync 共用校验，路径按绑定项目的相对路径解释。 */
 export const HandSyncInputSchema = z.strictObject({
-  op: z.enum(["pull", "push", "status"]),
+  op: z.enum(["pull", "push", "status", "diff"]),
   paths: z.array(MirrorPathSchema.refine((p) => !/^[A-Za-z]:/.test(p), "Expected a project-relative path."))
     .min(1).max(MIRROR_LIMITS.requestedPaths).optional()
-    .describe("Project-relative file or directory paths, with forward slashes and no trailing slash."),
-}).refine((input) => mirrorJsonBytes(input) <= MIRROR_LIMITS.responseBytes, "Mirror sync path list is too large.");
+    .describe("Project-relative paths with forward slashes. diff and force pull each require exactly one file path."),
+  force: z.literal(true).optional()
+    .describe("Only for pull of one conflicted text file: explicitly replace the brain version with the current hand version."),
+})
+  .refine(({ op, paths }) => op !== "diff" || paths?.length === 1, "Mirror diff requires one file path.")
+  .refine(({ op, paths, force }) => !force || (op === "pull" && paths?.length === 1), "Force is only available for pull of one file path.")
+  .refine((input) => mirrorJsonBytes(input) <= MIRROR_LIMITS.responseBytes, "Mirror sync path list is too large.");
 export type HandSyncInput = z.infer<typeof HandSyncInputSchema>;
 
 // ---------- 流（brain → hand） ----------

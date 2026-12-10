@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { MIRROR_V1_ENABLED } from "./shared/mirror-release";
 import { ConnectedDevicesScreen } from "./client/connected-devices-screen";
+import { DirectAccelerationSection } from "./client/direct-acceleration-section";
 import { messages } from "./client/messages";
 import { MirrorWritebacksPanel } from "./client/mirror-writebacks-panel";
 import { RemoteMachinesScreen } from "./client/remote-machines-screen";
@@ -19,6 +20,12 @@ export default function contribute(client: PluginClientContext) {
     icon: "Laptop",
     Component: ConnectedDevicesScreen,
   });
+  const removeDirectAcceleration = client.addSettingsScreen({
+    id: "direct-acceleration",
+    title: messages.message("screens.directAcceleration"),
+    icon: "Zap",
+    Component: DirectAccelerationSection,
+  });
   // L4 接好本机查询并启用镜像能力后，才向宿主注册面板。
   const removeMirrorWritebacks = MIRROR_V1_ENABLED
     ? client.addAgentPanel({
@@ -33,6 +40,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeRemoteMachines();
     removeConnectedDevices();
+    removeDirectAcceleration();
     removeMirrorWritebacks?.();
     removeConnectionPill();
   };

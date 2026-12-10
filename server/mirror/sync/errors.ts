@@ -1,5 +1,5 @@
-import { formatMirrorError, MIRROR_LIMITS, mirrorJsonBytes, parseMirrorError, SyncReportSchema, type MirrorErrorCode, type SyncReport } from "../../shared/mirror.ts";
-import { ProtocolError } from "../frames.ts";
+import { formatMirrorError, MIRROR_LIMITS, mirrorJsonBytes, parseMirrorError, SyncReportSchema, type MirrorErrorCode, type SyncReport } from "../../../shared/mirror.ts";
+import { ProtocolError } from "../../frames.ts";
 
 /**
  * 发给对端的镜像错误。ProtocolError 的说明会原样传给对端（见 protocol.ts 的 #respond），

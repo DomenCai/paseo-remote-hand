@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import fs, { chmod, copyFile, lstat, mkdir, mkdtemp, open, opendir, readdir, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
 import path from "node:path";
-import { isMirrorPath, MIRROR_LIMITS, sameEntryState, type ApplyOp, type ApplyResult, type EntryState, type ManifestEntry, type MirrorScan, type MirrorSkip, type MirrorSkipReason, type MirrorSummary } from "../../shared/mirror.ts";
+import { isMirrorPath, MIRROR_LIMITS, sameEntryState, type ApplyOp, type ApplyResult, type EntryState, type ManifestEntry, type MirrorScan, type MirrorSkip, type MirrorSkipReason, type MirrorSummary } from "../../../shared/mirror.ts";
 import { mirrorError, mirrorErrorOf } from "./errors.ts";
 import { MIRROR_CONFLICT_DIR } from "./layout.ts";
 import { isObservedDirectory, observedDirectoryDetail } from "./reconcile.ts";

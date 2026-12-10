@@ -13,7 +13,7 @@ import { mirrorStreams, type MirrorCreate, type MirrorLease } from "../../shared
 import { createBrainAgentService } from "../brain/index.ts";
 import { Peer, type ConnectionPort } from "../protocol.ts";
 import { remoteRequest } from "../remote-agent-stream.ts";
-import { mirrorError } from "../mirror/errors.ts";
+import { mirrorError } from "../mirror/sync/errors.ts";
 import { noopBrainSyncBarrier, noopHandSyncBarrier, type BrainSyncBarrier, type HandSyncBarrier } from "../mirror/barrier.ts";
 import { remoteAgentRequests, type MirrorPromptRejection, type RemoteAgentPort, type RemoteAgentStream, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
 import type { ViewCache } from "../brain/view-cache.ts";
@@ -179,8 +179,8 @@ const summary = {
   git: { branch: "main", head: "a".repeat(40), changedPaths: 0, at: "2026-12-09T00:00:00.000Z" },
 };
 
-test("hand 发布开关关闭时，协议 v2 的 brain 仍支持镜像，普通远程会话不触发同步", { timeout: 10_000 }, async (t) => {
-  assert.equal(MIRROR_V1_ENABLED, false);
+test("新版开放镜像入口后，普通远程会话仍不触发同步", { timeout: 10_000 }, async (t) => {
+  assert.equal(MIRROR_V1_ENABLED, true);
   // 通过真实 Peer 回环，使用与插件启动相同的默认 brain 服务。
   const ctx = await setup(t, { wire: () => true });
   assert.equal((await ctx.prompt("remote", "remote session")).type, "turn");
@@ -241,6 +241,7 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
     brainBarrier, handBarrier, mode: "mirror",
   });
   mirrorRoot = path.join(ctx.dir, "mirror-root");
+  await mkdir(mirrorRoot);
   assert.equal(ctx.registration.id, "remote-hand-mini-mirror");
   assert.equal((await ctx.prompt("m1", "hello")).type, "turn");
   const [record] = ctx.fake.records.values();
@@ -328,6 +329,7 @@ test("镜像会话：第二轮重拿锁后，同一个 MCP 使用新代次，迟
   };
   const ctx = await setup(t, { mode: "mirror", handBarrier, brainBarrier });
   mirrorRoot = path.join(ctx.dir, "mirror");
+  await mkdir(mirrorRoot);
   t.after(ctx.pair.hand.handle("mirror.sync", async function* (params) {
     const lease = mirrorStreams["mirror.sync"].input.parse(params);
     const current = held && lease.mirrorId === mirrorId && lease.generation === generation;

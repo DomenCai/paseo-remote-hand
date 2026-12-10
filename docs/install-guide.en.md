@@ -95,10 +95,11 @@ Paseo downloads the code from GitHub and then installs its dependencies. This us
 
 ### 4. Open the Remote hand settings
 
-Click the Remote hand row to open its details page. It has two tabs, and everything that follows happens there:
+Click the Remote hand row to open its details page. It has three tabs, in this order:
 
 - **Remote machines**: used on the hand, to add other machines and use their models.
-- **Connected devices**: used on the brain, to invite other machines to use this machine's models.
+- **Devices using this machine**: used on the brain, to invite other machines and manage local mirrors.
+- **Direct acceleration**: global EasyTier settings for either side.
 
 **Finish Step 1 on both machines before you continue.**
 
@@ -112,11 +113,11 @@ Do everything in this step on the **brain** (the machine that provides the model
 
 The brain can only offer models that **already work** in its Paseo. First test it on the brain itself: open any project in the brain's Paseo, start a new agent with Claude or Codex, send any message, and make sure you get a reply.
 
-### 2. Open Connected devices
+### 2. Open Devices using this machine
 
-Plugins page → Remote hand → **Connected devices** tab. Check that **Status** under **Local endpoint** says **Connected**. If it says "Connecting", wait a few seconds.
+Plugins page → Remote hand → **Devices using this machine** tab. Check that **Status** under **Local endpoint** says **Connected**. If it says "Connecting", wait a few seconds.
 
-![Connected devices tab with the local endpoint connected](images/install-en/07-connected-devices-tab.png)
+![Older tab layout showing a connected local endpoint](images/install-en/07-connected-devices-tab.png)
 
 ### 3. Invite a device
 
@@ -138,7 +139,7 @@ The dialog shows a code starting with `rh1.`, with the remaining time below it o
 
 ### 5. (Optional) Limit which models are offered
 
-On the **Connected devices** tab, scroll down to **Access control**. **Allow all providers** is on by default. To offer only some models, turn it off, check the providers you want to offer, and click **Save** next to **Save access control**.
+On the **Devices using this machine** tab, scroll down to **Access control**. **Allow all providers** is on by default. To offer only some models, turn it off, check the providers you want to offer, and click **Save** next to **Save access control**.
 
 The same section has two more settings. **Let devices choose permission modes** is off by default, so devices can only use this machine's default mode for each provider. **Max running sessions per device** defaults to 1 on Linux, with a maximum of 2, and to 2 on other systems; idle sessions don't count. The [Step 3 screenshot](#4-connected-means-it-worked) of the brain shows this section.
 
@@ -178,9 +179,9 @@ The machine appears in the list with the status **Connected**. The line below it
 
 ![Remote machine list showing Connected](images/install-en/13-remote-machine-connected.png)
 
-Back on the brain's **Connected devices** tab, the hand also appears under **Paired devices** as "Online", with the number of sessions it is running. **Access control** is below it.
+Back on the brain's **Devices using this machine** tab, the hand also appears under **Paired devices** as "Online", with the number of sessions it is running. **Access control** is below it.
 
-![The brain's Connected devices tab with a paired device and Access control](images/install-en/18-connected-devices-access.png)
+![Older brain tab layout showing a paired device and access controls](images/install-en/18-connected-devices-access.png)
 
 ---
 
@@ -225,9 +226,10 @@ Both sides support `hand_paseo` and `hand_view` when their protocol versions mat
 
 This page also shows:
 
-- **Mirror sessions** (available only in builds with the mirror release switch on; this build keeps it off): independent of the permission level—a Restricted brain can also enable **Allow mirror**, just without `hand_bash`. Turning it on registers an extra mirror provider so the agent uses native read/edit/search tools on synced text files on the brain while running git, builds, tests, and Paseo commands on the hand when permitted and writing changes back without touching the git staging area.
+- **Mirror sessions** (available by default; select the mirror provider for each session that needs it): independent of the permission level—a Restricted brain can also enable **Allow mirror**, just without `hand_bash`. The hand registers an extra mirror provider so the agent uses native read/edit/search tools on synced text files on the brain while running git, builds, tests, and Paseo commands on the hand when permitted and writing changes back without touching the git staging area.
   - Toggling **Allow mirror** reloads the plugin, disconnecting remote sessions on this computer and, if this computer is also a brain, interrupting hand tools other devices are using.
   - The default start is the current workspace, including uncommitted changes. Automatic new worktrees are not available yet. The session’s **Mirror writebacks** panel shows each turn’s model state, writeback state, and applied files.
+  - On the brain, open **Devices using this machine** → **Local mirrors** to view, open or remove copies stored there. Global EasyTier settings have their own **Direct acceleration** page; connection details still show per-device fallback status.
   - Notes: mirror sessions work only in git worktrees and store source files on the brain's disk (not a sandbox); default selection follows Git ignore rules, so non-ignored or already-tracked `.env` and secret files will be synced to the brain; an explicit `hand_sync` pull can include ignored text files; revocation stops future syncs without guaranteeing deletion of already copied files; keeping brain native Bash read-only is a convention the plugin cannot enforce.
   - You can send follow-up messages while a mirror turn is running. A message waits if writeback is already underway. Operate mirror sessions from the hand; mirror sessions are hidden from the brain’s default list, but remain accessible by ID.
 - **Authorized projects**: a project is added automatically the first time you use this machine in it. You can revoke a project here when you no longer want to authorize it.
@@ -254,7 +256,7 @@ Remember to allow port `11010` for both TCP and UDP in your cloud provider's sec
 
 Once it's deployed, **do the following on both machines:**
 
-1. Open Plugins page → Remote hand. Below the **Remote machines** or **Connected devices** tab, find **Direct acceleration (experimental)** (see the [Step 3 screenshot](#1-open-remote-machines) for where it is).
+1. Open Plugins page → Remote hand. Open the **Direct acceleration** tab.
 2. Turn on **Enable direct acceleration**.
 3. In the rendezvous peer field, enter `udp://your-server-address:11010` and `tcp://your-server-address:11010` one at a time, clicking **Add** after each.
 4. Click **Save** next to **Save direct acceleration settings**.
@@ -298,7 +300,7 @@ The pairing code has expired (more than 5 minutes) or was already used. Go back 
 - A machine you just added or renamed appears after the plugin finishes reloading; reopen the model list after a few seconds.
 - Make sure the remote machine shows "Connected".
 - On the hand, check **Available models** on the machine's page: the model must be checked, or **Allow all models** must be on.
-- On the brain, check **Connected devices** → **Access control** to see whether the provider you want is offered.
+- On the brain, check **Devices using this machine** → **Access control** to see whether the provider you want is offered.
 - Make sure the model works in the brain's own Paseo.
 
 ### Still stuck?

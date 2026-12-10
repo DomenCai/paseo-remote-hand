@@ -1,4 +1,4 @@
-import { isMirrorPath, sameEntryState, type EntryState, type MirrorScan, type MirrorSkip, type NotWrittenBackReason } from "../../shared/mirror.ts";
+import { isMirrorPath, sameEntryState, type EntryState, type MirrorScan, type MirrorSkip, type NotWrittenBackReason } from "../../../shared/mirror.ts";
 import { MIRROR_CONFLICT_DIR } from "./layout.ts";
 
 const absent = { type: "absent" } as const;

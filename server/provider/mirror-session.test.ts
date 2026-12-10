@@ -12,7 +12,8 @@ import { writebacks } from "../../shared/settings.ts";
 import type { RemoteAgentPort } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
-import { openBaselineStore } from "../mirror/baseline.ts";
+import { openBaselineStore } from "../mirror/sync/baseline.ts";
+import { createLocalMirrorRegistry, createMirrorRequestHandlers } from "../mirror/sync/index.ts";
 import { brainMirrorJournal, createBrainSyncBarrier } from "../mirror/brain-barrier.ts";
 import { createHandMirrorSessions } from "../mirror/session.ts";
 import { remoteRequest } from "../remote-agent-stream.ts";
@@ -28,7 +29,7 @@ function latch() {
   return { resolve, promise };
 }
 
-async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPort) => RemoteAgentPort } = {}) {
+async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPort) => RemoteAgentPort; deviceId?: string } = {}) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "mirror-session-")));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const cwd = path.join(dir, "project");
@@ -69,7 +70,7 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
   function pair(transform = options.handPort) {
     const pair = loopback();
     t.after(pair.disconnect);
-    brain.attach({ deviceId: "device-1", paseo: fake.api, port: pair.brain, access: {
+    brain.attach({ deviceId: options.deviceId ?? "device-1", paseo: fake.api, port: pair.brain, access: {
       allowDeviceModes: false, maxConcurrentPerDevice: 2, providers: ["claude-sub"],
     } });
     port = transform ? transform(pair.hand) : pair.hand;
@@ -127,6 +128,8 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
     return client;
   }
   return { initial, pair, dir, cwd, brainHome, handDir, git, buildHand, record, identity, brainPath, mcp, fake, projects,
+    assertMirrorIdle: (deviceId: string, lease: ReturnType<typeof identity> & { generation: number }, root: string) =>
+      brain.assertMirrorIdle(fake.api, deviceId, lease, root),
     revoke() { allow = false; change(); },
     reenable() { allow = true; change(); },
     async restartBrain() { await brain.close(); brain = buildBrain(); },
@@ -597,6 +600,110 @@ test("离线撤销后，只清理原代次的已写回镜像", { timeout: 12000 
   assert.equal((await h.mirrors.list(s.id)).turns[0].status, "written_back");
 });
 
+test("在 brain 按来源管理本机镜像：阻止活跃会话和租约，移除时不影响 hand 或其他副本", { timeout: 15000 }, async (t) => {
+  const deviceId = "1".repeat(64), otherDevice = "2".repeat(64);
+  const entered = latch(), resume = latch();
+  let holdDownload = false;
+  const c = await setup(t, { deviceId, handPort: (port) => ({ ...port, async request(method, params, signal, options) {
+    if (method === "mirror.download" && holdDownload) { entered.resolve(); await resume.promise; }
+    return port.request(method, params, signal, options);
+  } }) });
+  const h = c.buildHand();
+  const s = await h.open();
+  const first = turnId(await s.prompt("prepare"));
+  await s.started(first);
+  const registry = createLocalMirrorRegistry(c.brainHome);
+  const [target] = await registry.list();
+  const { mirrorId, generation } = target;
+  const key = { deviceId, mirrorId, generation };
+  const lease = { mirrorId, generation };
+  assert.equal(target.deviceId, deviceId);
+  assert.equal(await registry.folder(key), c.brainPath(""));
+  await assert.rejects(registry.remove({ ...key, generation: generation + 1 }, async () => {}), /since the list was loaded/);
+  const remove = () => registry.remove(key, (root) => c.assertMirrorIdle(deviceId, lease, root));
+
+  c.initial.disconnect();
+  await assert.rejects(remove(), /still running in this mirror/);
+  await s.status.waitFor("reconnecting");
+  const attached = c.pair();
+  await s.status.waitFor("connected");
+  await writeFile(c.brainPath("base"), "changed before writeback");
+  holdDownload = true;
+  await c.record().finish("completed");
+  await entered.promise;
+  try { await assert.rejects(remove(), /holds the mirror write lease/); }
+  finally { resume.resolve(); }
+  assert.equal((await s.ended(first)).state, "completed");
+  assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "changed before writeback");
+
+  // 本机点确认期间，不让同一镜像开始新的操作，其他设备的相同镜像 ID 无影响。
+  const guard = latch(), stopRemoval = latch();
+  const pending = registry.remove(key, async () => {
+    guard.resolve();
+    await stopRemoval.promise;
+    throw new Error("Cancel this removal in the test");
+  });
+  await guard.promise;
+  try { await assert.rejects(remoteRequest(c.port(), "mirror.manifest", lease), /being removed/); }
+  finally { stopRemoval.resolve(); }
+  await assert.rejects(pending, /Cancel this removal/);
+  const other = createMirrorRequestHandlers({ paseoHome: c.brainHome, deviceId: otherDevice });
+  await other["mirror.open"]({ ...lease, project: target.project }, never);
+  assert.equal((await registry.list()).length, 2);
+
+  attached.disconnect();
+  await remove();
+  await assert.rejects(realpath(target.path), { code: "ENOENT" });
+  assert.deepEqual((await registry.list()).map((row) => row.deviceId), [otherDevice]);
+  assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "changed before writeback");
+  c.pair();
+  await s.status.waitFor("connected");
+  const second = turnId(await s.prompt("rebuild"));
+  assert.equal(await readFile(c.brainPath("base"), "utf8"), "changed before writeback");
+  await c.record().finish("completed");
+  assert.equal((await s.ended(second)).state, "completed");
+});
+
+for (const replace of [false, true]) {
+  test(`登记中的 brain 镜像目录${replace ? "被替换成空目录" : "丢失"}时保护 hand 未提交文件`, { timeout: 12000 }, async (t) => {
+    const c = await setup(t);
+    const h = c.buildHand();
+    const s = await h.open();
+    const first = turnId(await s.prompt("prepare"));
+    await c.record().finish("completed");
+    await s.ended(first);
+    const root = c.brainPath("");
+    await rm(root, { recursive: true });
+    if (replace) await mkdir(root);
+    failed(await s.prompt("after-root-loss"), /mirror directory is missing or was replaced/);
+    assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "uncommitted");
+    if (!replace) await assert.rejects(realpath(root), { code: "ENOENT" });
+  });
+}
+
+test("旧版 v2 brain 不能参与新镜像同步，已有租约也不会发旧 open 或扫描", { timeout: 12000 }, async (t) => {
+  const c = await setup(t);
+  const h = c.buildHand();
+  const s = await h.open();
+  const first = turnId(await s.prompt("prepare"));
+  await s.started(first);
+  c.initial.disconnect();
+  const methods: string[] = [];
+  c.pair((port) => ({ ...port, async request(method, params, signal, options) {
+    methods.push(method);
+    if (method === "mirror.verify") throw new ProtocolError("invalid");
+    return port.request(method, params, signal, options);
+  } }));
+  await s.status.waitFor("connected");
+  await c.record().finish("completed");
+  assert.match((await s.ended(first)).error!.message, /Update Remote Hand on the brain/);
+  assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "uncommitted");
+  assert.ok(!methods.includes("mirror.open") && !methods.includes("mirror.manifest"));
+  const fresh = await h.open(undefined, "second", path.join(c.cwd, ".claude"));
+  failed(await fresh.prompt("new-mirror"), /Update Remote Hand on the brain/);
+  assert.ok(!methods.includes("mirror.open"));
+});
+
 for (const deletedOnBrain of [false, true]) {
   test(`撤销清理无回执（brain ${deletedOnBrain ? "已删除" : "未收到"}）：重启后只在确认新建时重置基线`, { timeout: 12000 }, async (t) => {
     const cleanup = latch();
@@ -615,6 +722,10 @@ for (const deletedOnBrain of [false, true]) {
     const old = c.buildHand();
     const s = await old.open();
     const id = turnId(await s.prompt("before-revoke"));
+    await writeFile(path.join(c.cwd, ".gitignore"), "local-only.txt\n");
+    await writeFile(path.join(c.cwd, "local-only.txt"), "approved only in the current mirror");
+    assert.equal((await handSync(await c.mcp(), "pull", ["local-only.txt"])).isError, false);
+    assert.equal(await readFile(c.brainPath("local-only.txt"), "utf8"), "approved only in the current mirror");
     await c.record().finish("completed");
     await s.ended(id);
     const { mirrorId } = c.identity();
@@ -644,8 +755,11 @@ for (const deletedOnBrain of [false, true]) {
     if (deletedOnBrain) {
       assert.equal(await awaitFile(path.join(c.cwd, "base")), "uncommitted");
       assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
+      await assert.rejects(readFile(c.brainPath("local-only.txt")), { code: "ENOENT" });
+      assert.equal((await baseline.load(mirrorId))!.included, undefined);
       assert.equal(row.release, false);
     } else {
+      assert.equal(await readFile(c.brainPath("local-only.txt"), "utf8"), "approved only in the current mirror");
       await assert.rejects(readFile(path.join(c.cwd, "base")), { code: "ENOENT" });
       await assert.rejects(readFile(c.brainPath("base")), { code: "ENOENT" });
       assert.equal(row.release, true);
@@ -654,12 +768,70 @@ for (const deletedOnBrain of [false, true]) {
   });
 }
 
-async function handSync(client: Client, op: "pull" | "push" | "status", paths?: string[]) {
-  const result = await client.callTool({ name: "hand_sync", arguments: { op, ...(paths && { paths }) } });
+async function handSync(client: Client, op: "pull" | "push" | "status" | "diff", paths?: string[], force?: true) {
+  const result = await client.callTool({ name: "hand_sync", arguments: { op, ...(paths && { paths }), ...(force && { force }) } });
   const [first] = result.content as { type: string; text: string }[];
   assert.equal(first.type, "text");
   return { text: first.text, isError: !!result.isError };
 }
+
+test("用 MCP 检查差异后只覆盖选中的 brain 文件，普通同步遇到冲突先停", { timeout: 15000 }, async (t) => {
+  const file = "base";
+  let race = false;
+  const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
+    if (method === "mirror.apply" && race) {
+      race = false;
+      await writeFile(c.brainPath(file), "brain changed during force pull\n");
+    }
+    return port.request(method, params, signal, options);
+  } }) });
+  const s = await c.buildHand().open();
+  const first = turnId(await s.prompt("compare"));
+  await s.started(first);
+  const handPath = path.join(c.cwd, file);
+  await writeFile(handPath, "alpha\nhand edit\nomega\n");
+  await writeFile(c.brainPath(file), "alpha\nbrain edit\nomega\n");
+  await writeFile(path.join(c.cwd, "new-hand"), "");
+  await writeFile(c.brainPath("new-brain"), "new brain text\n");
+  await writeFile(c.brainPath("bin"), Buffer.from([0]));
+  const client = await c.mcp();
+  const spec = (await client.listTools()).tools.find(({ name }) => name === "hand_sync")!;
+  assert.ok(JSON.stringify(spec.inputSchema).includes('"force"') && JSON.stringify(spec.inputSchema).includes('"diff"'));
+  const before = await openBaselineStore(c.handDir).load(c.identity().mirrorId);
+  const { text: status } = await handSync(client, "status");
+  assert.match(status, /"base" \[hand: modified, brain: modified\]/);
+  assert.match(status, /"new-brain" \[added\]/);
+  const diff = await handSync(client, "diff", [file]);
+  assert.equal(diff.isError, false, diff.text);
+  assert.match(diff.text, /--- "hand\/base"\n\+\+\+ "brain\/base"\n@@ -1,3 \+1,3 @@\n alpha\n-hand edit\n\+brain edit\n omega/);
+  assert.match((await handSync(client, "diff", ["new-brain"])).text, /--- \/dev\/null\n\+\+\+ "brain\/new-brain"[\s\S]+\+new brain text/);
+  assert.match((await handSync(client, "diff", ["new-hand"])).text, /--- "hand\/new-hand"\n\+\+\+ \/dev\/null/);
+  assert.equal((await handSync(client, "diff", ["bin"])).isError, true);
+  assert.equal((await handSync(client, "diff", [file, "new-hand"])).isError, true);
+  assert.deepEqual(await openBaselineStore(c.handDir).load(c.identity().mirrorId), before);
+  assert.equal((await handSync(client, "pull")).isError, true);
+  assert.equal((await handSync(client, "push")).isError, true);
+  await assert.rejects(readFile(c.brainPath("new-hand")), { code: "ENOENT" });
+  await assert.rejects(readFile(path.join(c.cwd, "new-brain")), { code: "ENOENT" });
+  assert.equal((await handSync(client, "push", [file], true)).isError, true);
+  assert.equal((await handSync(client, "pull", undefined, true)).isError, true);
+  assert.equal((await handSync(client, "pull", ["new-hand"], true)).isError, true);
+
+  race = true;
+  assert.equal((await handSync(client, "pull", [file], true)).isError, true);
+  assert.match(await readFile(c.brainPath(file), "utf8"), /changed during force pull/);
+  const forced = await handSync(client, "pull", [file], true);
+  assert.equal(forced.isError, false, forced.text);
+  assert.match(forced.text, /Applied on brain \(1\): "base"/);
+  assert.equal(await readFile(c.brainPath(file), "utf8"), await readFile(handPath, "utf8"));
+  await assert.rejects(readFile(c.brainPath("new-hand")), { code: "ENOENT" });
+  await rm(c.brainPath("bin"));
+  await writeFile(c.brainPath(file), "merged by agent\n");
+  assert.equal((await handSync(client, "push", [file])).isError, false);
+  assert.equal(await readFile(handPath, "utf8"), "merged by agent\n");
+  await c.record().finish("completed");
+  await s.ended(first);
+});
 
 test("hand_sync 保留旧工具快照；显式纳入在 hand 重启后继续双向对账和 CAS", { timeout: 15000 }, async (t) => {
   const c = await setup(t);
@@ -692,8 +864,8 @@ test("hand_sync 保留旧工具快照；显式纳入在 hand 重启后继续双�
   await writeFile(c.brainPath("base"), "brain scoped push");
   await writeFile(c.brainPath("other"), "brain pending");
   const status = await handSync(client, "status");
-  assert.match(status.text, /Brain changes pending writeback \(2\): "base", "other"/);
-  assert.match(status.text, /Hand changes pending pull \(1\): "generated\/schema.ts"/);
+  assert.match(status.text, /Brain changes pending writeback \(2\): "base" \[modified\], "other" \[added\]/);
+  assert.match(status.text, /Hand changes pending pull \(1\): "generated\/schema.ts" \[modified\]/);
   assert.match(status.text, /Additional included paths \(1\): "generated\/schema.ts"/);
   assert.equal((await handSync(client, "push", ["base"])).isError, false);
   assert.equal(await readFile(handPath("base"), "utf8"), "brain scoped push");
