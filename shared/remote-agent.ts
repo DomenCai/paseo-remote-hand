@@ -52,8 +52,17 @@ const usage = z.strictObject({
   totalCostUsd: z.number().optional(), contextWindowMaxTokens: z.number().optional(), contextWindowUsedTokens: z.number().optional(),
 });
 const error = z.strictObject({ message: z.string(), code: z.string().optional(), diagnostic: z.string().optional() });
+const subagent = z.strictObject({
+  id, parentSubagentId: id.nullable(), title: z.string().nullable(), description: z.string().nullable(),
+  status: z.enum(["running", "completed", "failed", "canceled"]),
+  toolCallId: id.nullable(), provider: providerId, updatedAt: id,
+});
+export type RemoteSubagent = z.infer<typeof subagent>;
 
 export const remoteAgentEvents = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("subagents"), children: z.array(subagent) }),
+  z.strictObject({ type: z.literal("subagent_timeline"), childId: id, epoch: id, revision: z.int().nonnegative(), item: remoteAgentObject, timestamp: id }),
+  z.strictObject({ type: z.literal("subagent_checkpoint"), childId: id, cursor: remoteAgentCursor }),
   z.strictObject({ type: z.literal("timeline"), revision: z.number().int().nonnegative(), item: remoteAgentObject, timestamp: id }),
   z.strictObject({ type: z.literal("checkpoint"), cursor: remoteAgentCursor }),
   z.strictObject({
@@ -151,7 +160,11 @@ export const remoteAgentRequests = {
 export const remoteAgentStreams = {
   ...mirrorStreams,
   "agent.events": {
-    input: agent.extend({ cursor: remoteAgentCursor.optional(), history: z.enum(["replay", "skip"]) }),
+    input: agent.extend({
+      cursor: remoteAgentCursor.optional(), history: z.enum(["replay", "skip"]),
+      // 只有 hand 宿主协商了 session.subsession 才传子时间线；镜像收尾仍然需要子任务状态。
+      childCursors: z.record(id, remoteAgentCursor).optional(),
+    }),
     event: remoteAgentEvents,
   },
   "tool.call": {

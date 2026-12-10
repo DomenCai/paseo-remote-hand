@@ -18,7 +18,7 @@ export default function contribute(server: PluginServerContext) {
   const paseoHome = resolvePaseoHome();
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
-  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent });
+  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent, subagents: local.subagents });
   const localRegistry = createLocalMirrorRegistry(paseoHome);
   const accessPolicy = {
     get providers() { return state.current.access.providers; },
@@ -42,7 +42,7 @@ export default function contribute(server: PluginServerContext) {
     subscribe: (listener) => hand.snapshots.subscribe(listener),
     readPolicy: async (brainId) => hand.readPolicy(brainId),
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
-  }, { mirrors });
+  }, { mirrors, paseo: local.api });
   const unregisterHook = agents.registerHook(server);
   const archiveLifetime = new AbortController();
   const unregisterArchive = server.addHook("agent.archive.after", async ({ agent, archivedAt }) => {

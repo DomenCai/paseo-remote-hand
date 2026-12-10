@@ -24,7 +24,8 @@ import { mirrorError } from "../mirror/sync/errors.ts";
 import { errorMessage, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { ToolResultAssembler } from "../tool-result.ts";
 import { createHandMcp, handMcpName, type HandMcpSession } from "./hand-mcp.ts";
-import { listOwnedSubagents } from "./subagents.ts";
+import { mirrorWorkFor } from "./mirror-work.ts";
+import { listOwnedSubagents, type BrainSubagentClient } from "./subagents.ts";
 import { agentEvents, fetchPage, findPrompt, promptPrefixKey } from "./timeline.ts";
 import { createViewCache, type ViewCache } from "./view-cache.ts";
 
@@ -197,9 +198,10 @@ async function runningSessions(paseo: BrainApi) {
   }
   return running;
 }
-export function createBrainAgentService({ paseoHome, cancelAgent, barrier = createBrainSyncBarrier(paseoHome), viewCache = createViewCache() }: {
+export function createBrainAgentService({ paseoHome, cancelAgent, subagents, barrier = createBrainSyncBarrier(paseoHome), viewCache = createViewCache() }: {
   paseoHome: string;
   cancelAgent: (agentId: string) => Promise<void>;
+  subagents?: () => Promise<BrainSubagentClient>;
   /** 镜像会话的放置和同步钩子，见 server/mirror/barrier.ts。默认使用生产实现；测试可以注入钩子。 */
   barrier?: BrainSyncBarrier;
   viewCache?: ViewCache;
@@ -588,7 +590,9 @@ export function createBrainAgentService({ paseoHome, cancelAgent, barrier = crea
         const input = remoteAgentStreams["agent.events"].input.parse(params);
         const callSignal = AbortSignal.any([signal, incoming]);
         const { agent, owner } = await owned(input.agentId, callSignal);
-        for await (const event of agentEvents(agent, input, callSignal, owner.delivery === "stdio-prompt")) {
+        const native = owner.mode === "mirror" && subagents ? await subagents() : undefined;
+        const mirrorWork = native && mirrorWorkFor(agent, deviceId, journal);
+        for await (const event of agentEvents(agent, input, callSignal, owner.delivery === "stdio-prompt", native, mirrorWork)) {
           yield toRemoteJson(remoteAgentStreams["agent.events"].event.parse(toRemoteJson(event)));
         }
       }));

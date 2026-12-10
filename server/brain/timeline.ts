@@ -1,7 +1,8 @@
 import type { PaseoAgentHandle, PaseoAgentTimelineEvent } from "@getpaseo/client";
 import { z } from "zod";
-import { remoteAgentObject, type RemoteAgentCursor, type RemoteAgentEvent } from "../../shared/remote-agent.ts";
+import { remoteAgentObject, type RemoteAgentCursor, type RemoteAgentEvent, type RemoteSubagent, type RemoteTurnEnd } from "../../shared/remote-agent.ts";
 import { RemoteEventQueue, toRemoteJson } from "../remote-agent-stream.ts";
+import { listOwnedSubagents, observeSubagentChanges, readSubagentTimeline, type BrainSubagentClient } from "./subagents.ts";
 
 type Page = Awaited<ReturnType<PaseoAgentHandle["timeline"]["refetch"]>>;
 export const promptPrefixKey = "remote-hand.prompt-prefix";
@@ -40,19 +41,41 @@ function project(page: Page, prefix: z.infer<typeof promptPrefixSchema> | undefi
   }));
 }
 
-type Change = "timeline" | "permissions" | "restored" | RemoteAgentEvent;
+type Change = "timeline" | "permissions" | "restored" | "subagents" | RemoteAgentEvent;
+
+export type MirrorWorkEvidence = (
+  children: readonly RemoteSubagent[] | undefined, ending: RemoteTurnEnd | undefined, activeTurnId: string | null, signal: AbortSignal,
+) => Promise<Extract<RemoteAgentEvent, { type: "ready" }>["mirrorWork"]>;
 
 export async function* agentEvents(
   agent: PaseoAgentHandle,
-  input: { cursor?: RemoteAgentCursor; history: "replay" | "skip" },
+  input: { cursor?: RemoteAgentCursor; history: "replay" | "skip"; childCursors?: Record<string, RemoteAgentCursor> },
   signal: AbortSignal,
   prefixesPrompts: boolean,
+  subagents?: BrainSubagentClient,
+  mirrorWork?: MirrorWorkEvidence,
 ): AsyncGenerator<RemoteAgentEvent> {
   const queue = new RemoteEventQueue<Change>(1024);
   let cursor = input.cursor;
   let dirty = false;
   let permissionDirty = false;
   let restored = false;
+  let children: RemoteSubagent[] | undefined;
+  let childrenDirty = false;
+  let childWorkQueued = false;
+  const dirtyChildren = new Set<string>();
+  const childCursors = input.childCursors && new Map(Object.entries(input.childCursors));
+  const childSubscription = subagents && observeSubagentChanges(subagents, agent.id, signal, (id, all) => {
+    if (id) {
+      if (!childCursors) return;
+      dirtyChildren.add(id);
+    } else {
+      childrenDirty = true;
+      if (all) for (const child of children ?? []) dirtyChildren.add(child.id);
+    }
+    if (!childWorkQueued) queue.push("subagents");
+    childWorkQueued = true;
+  }, (error) => queue.end(error instanceof Error ? error : new Error(String(error))));
   const subscription = agent.timeline.subscribe(({ event }: PaseoAgentTimelineEvent) => {
     switch (event.type) {
       case "error":
@@ -134,11 +157,39 @@ export async function* agentEvents(
       return remoteAgentObject.parse(toRemoteJson(rest));
     }) };
     if (ready) {
+      yield* syncChildren();
+      const activeTurnId = state.activeTurn?.turnId ?? null;
       yield {
-        type: "ready", activeTurnId: state.activeTurn?.turnId ?? null,
+        type: "ready", activeTurnId,
+        ...(mirrorWork && { mirrorWork: await mirrorWork(children, undefined, activeTurnId, signal) }),
         ...(state.status === "error" && state.lastError && { error: { message: state.lastError } }),
         ...(state.lastUsage && { usage: state.lastUsage }),
       };
+    }
+  }
+
+  async function* syncChildren(): AsyncGenerator<RemoteAgentEvent> {
+    if (!subagents) return;
+    signal.throwIfAborted();
+    childrenDirty = false;
+    const next = await listOwnedSubagents(subagents, agent.id);
+    signal.throwIfAborted();
+    const known = new Set(children?.map(({ id }) => id));
+    for (const { id } of next) if (!known.has(id)) dirtyChildren.add(id);
+    children = next;
+    yield { type: "subagents", children };
+  }
+
+  async function* syncChildHistory(): AsyncGenerator<RemoteAgentEvent> {
+    const selected = new Set(dirtyChildren);
+    dirtyChildren.clear();
+    if (!subagents || !childCursors) return;
+    for (const child of children ?? []) {
+      if (!selected.has(child.id)) continue;
+      for await (const event of readSubagentTimeline(subagents, agent.id, child, childCursors.get(child.id), signal)) {
+        if (event.type === "subagent_checkpoint") childCursors.set(event.childId, event.cursor);
+        yield event;
+      }
     }
   }
 
@@ -146,6 +197,7 @@ export async function* agentEvents(
   try {
     signal.throwIfAborted();
     await subscription.ready;
+    await childSubscription?.ready;
     signal.throwIfAborted();
     if (!cursor && input.history === "skip") {
       const page = await fetchPage(agent, { direction: "tail", limit: 1 });
@@ -155,6 +207,7 @@ export async function* agentEvents(
       yield* syncTimeline();
     }
     yield* snapshot(true);
+    yield* syncChildHistory();
     for await (const change of queue.read(signal)) {
       if (change === "timeline") {
         dirty = false;
@@ -166,15 +219,31 @@ export async function* agentEvents(
         restored = false;
         yield* syncTimeline();
         yield* snapshot(true);
+        for (const { id } of children ?? []) dirtyChildren.add(id);
+        yield* syncChildHistory();
+      } else if (change === "subagents") {
+        childWorkQueued = false;
+        if (childrenDirty) yield* syncChildren();
+        yield* syncChildHistory();
       } else {
         // 先补齐本轮输出，再宣布本轮结束；turn_started 保持在本轮输出之前。
-        if (change.type === "turn" && change.state !== "started") yield* syncTimeline();
+        if (change.type === "turn" && change.state !== "started") {
+          yield* syncTimeline();
+          yield* syncChildren();
+          if (mirrorWork) {
+            const current = await agent.refresh();
+            const evidence = await mirrorWork(children, { ...change, state: change.state }, current?.agent.activeTurn?.turnId ?? null, signal);
+            yield { ...change, mirrorWork: evidence };
+            continue;
+          }
+        }
         yield change;
       }
     }
   } finally {
     signal.removeEventListener("abort", subscription);
     subscription();
+    childSubscription?.close();
     queue.end();
   }
 }

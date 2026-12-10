@@ -1,5 +1,6 @@
 import { realpath, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
+import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import type { ProviderConnection, ProviderEvent, ProviderInput, ProviderModel, ProviderMode, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { ProviderEventSchema } from "@getpaseo/plugin/server/provider";
@@ -8,7 +9,7 @@ import { handToolSet } from "../../shared/hand-tools.ts";
 import { formatMirrorError, MIRROR_LIMITS, MirrorIdentitySchema, mirrorStreams, type SessionMode } from "../../shared/mirror.ts";
 import {
   remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
-  type MirrorPromptIntent, type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
+  type MirrorPromptIntent, type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort, type RemoteSubagent,
 } from "../../shared/remote-agent.ts";
 import type { SessionConnectionSnapshot, SessionConnectionStatus } from "../../shared/session-connection.ts";
 import { handProviderId, mirrorProviderId, type BrainStatus } from "../../shared/settings.ts";
@@ -22,6 +23,7 @@ import type { HandMirrorSessions } from "../mirror/session.ts";
 import { errorMessage, RemoteEventQueue, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { Snapshots } from "../snapshots.ts";
 import { toolResultEvents } from "../tool-result.ts";
+import { createSubsessionProjection, subagentProgressKey } from "./subsessions.ts";
 
 export interface HandBrain {
   id: string;
@@ -77,6 +79,10 @@ type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
   lastAcceptedTurn?: string;
   endedTurns: Set<string>;
   itemRevisions: Map<string, number>;
+  subagents?: RemoteSubagent[];
+  showSubsessions: boolean;
+  subsessions?: ReturnType<typeof createSubsessionProjection>;
+  subagentProgressOwner?: PaseoAgentHandle;
   pendingPermissions: Set<string>;
   promptGate?: Promise<void>;
   stopRequests: Set<string>;
@@ -164,10 +170,11 @@ async function requestMirrorPrompt(port: RemoteAgentPort, params: z.input<(typeo
   }
 }
 
-export function createHandProvider(directory: HandBrainDirectory, { mirrors, barrier = mirrors?.barrier ?? noopHandSyncBarrier }: {
+export function createHandProvider(directory: HandBrainDirectory, { mirrors, barrier = mirrors?.barrier ?? noopHandSyncBarrier, paseo }: {
   /** 镜像会话的同步钩子，见 server/mirror/barrier.ts。缺省时镜像会话在创建时报「不支持」。 */
   barrier?: HandSyncBarrier;
   mirrors?: HandMirrorSessions;
+  paseo?: () => Promise<Pick<PaseoApi, "agents">>;
 } = {}) {
   const sessions = new Set<Session>();
   const connections = new Set<ProviderConnection>();
@@ -295,6 +302,15 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
   function receive(session: Session, event: RemoteAgentEvent) {
     const sessionId = session.id;
     switch (event.type) {
+      case "subagents":
+        session.subagents = event.children;
+        if (session.source?.ready) session.subsessions?.publishChildren(event.children);
+        break;
+      case "subagent_timeline":
+        session.subsessions?.publishItem(event);
+        break;
+      case "subagent_checkpoint":
+        break;
       case "timeline": {
         const { id } = event.item;
         if (typeof id !== "string") throw new Error("Remote timeline item has no identity.");
@@ -337,6 +353,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
         if (session.source) session.source.ready = true;
         setConnectionStatus(session, "connected");
         ready(session);
+        if (session.subagents) session.subsessions?.publishChildren(session.subagents);
         void flushStops(session);
         break;
       }
@@ -371,13 +388,28 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     void (async () => {
       let handlingMirrorEvent = false;
       try {
+        if (session.showSubsessions && !session.subsessions) {
+          // 持久会话用宿主 agent 的 metadata 保存游标。子任务内容由 Paseo 的原生时间线持久化。
+          const owner = session.env.PASEO_AGENT_ID && paseo ? (await paseo()).agents.ref(session.handAgentId) : undefined;
+          const saved = owner && !initialAttach ? (await owner.refresh())?.agent.metadata?.[subagentProgressKey] : undefined;
+          signal.throwIfAborted();
+          session.subagentProgressOwner = owner;
+          session.subsessions = createSubsessionProjection({
+            brainId: session.brainId, agentId, sessionId: session.id, cwd: session.cwd, emit: session.emit, saved,
+            brainLabel: () => brains.get(session.brainId)?.name ?? session.brainLabel,
+          });
+        }
         for await (const message of port.open("agent.events", toRemoteJson({
-          agentId, cursor: session.cursor, history: session.history,
+          agentId, cursor: session.cursor, history: session.history, childCursors: session.subsessions?.cursors(),
         }), signal)) {
           if (session.promptGate) await session.promptGate;
           signal.throwIfAborted();
           if (session.source !== source) return;
           let event = remoteAgentStreams["agent.events"].event.parse(message);
+          if (event.type === "subagent_checkpoint" && session.subsessions?.checkpoint(event)) {
+            await session.subagentProgressOwner?.setMetadata({ [subagentProgressKey]: toRemoteJson(session.subsessions.saved()) });
+            continue;
+          }
           if (session.mode === "mirror" && session.mirror && (event.type === "ready" || (event.type === "turn" && event.state !== "started"))) {
             // 仅等待已经开始的写回（或恢复），不等活跃轮次结束。先交付终态再唤醒等待发送的消息。
             handlingMirrorEvent = true;
@@ -594,7 +626,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       lifetime.signal.throwIfAborted();
       const capabilities = request.capabilities.filter((id) =>
         ["prompt.message", "prompt.image", "permission", "session.persistence", "timeline.plugin"].includes(id) ||
-        (mode === "mirror" && id === "prompt.steer"));
+        (mode === "mirror" && ["prompt.steer", "session.subsession"].includes(id)));
       const listeners = new Set<(event: ProviderEvent) => void>();
       const owned = new Map<string, Session>();
       const opening = new Set<string>();
@@ -667,6 +699,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
                 ...data, mode, create, id: input.sessionId, handAgentId: input.config.env.PASEO_AGENT_ID || input.sessionId,
                 brainLabel: name, env: input.config.env, emit, lifetime: new AbortController(), opened: input.requestId,
                 history: input.history, endedTurns: new Set(), itemRevisions: new Map(), pendingPermissions: new Set(),
+                showSubsessions: capabilities.includes("session.subsession"),
                 stopRequests: new Set(), stopping: false, inFlightMutations: new Set(), mirrorToolCalls: new Set(),
               };
               owned.set(session.id, session);
