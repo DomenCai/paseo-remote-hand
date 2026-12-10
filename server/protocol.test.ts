@@ -195,7 +195,7 @@ test("先收到无 port 的旧 hello 也先交付本端 hello，再拒绝连接"
     assert.equal(sent.length, 1);
   }, { role: "hand" });
   peer.receive(JSON.stringify({ type: "hello", protocolVersion: 1, pluginVersion: "0.0.1" }));
-  await assert.rejects(peer.ready, { code: "version", message: /local hand plugin .*protocol v2.*brain plugin .*protocol v1.*on the brain/ });
+  await assert.rejects(peer.ready, { code: "version", message: /local hand plugin .*protocol v3.*brain plugin .*protocol v1.*on the brain/ });
 });
 
 test("批次应答丢失后复用持久化的 batchId 在新端口查询，不重复应用", { timeout: 2000 }, async (t) => {

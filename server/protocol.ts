@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ErrorCodeSchema, JsonSchema, MethodSchema, ProtocolError, RequestIdSchema, RequestNotSent, type Json, validate } from "./frames.ts";
 import { streamFrame, Streams } from "./streams.ts";
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 // Paseo 0.17.3 不允许插件模块导入根目录的 package.json；发布时同步 package.json。
 const PLUGIN_VERSION = "0.0.1";
 export const MAX_FRAME_BYTES = 128 * 1024;

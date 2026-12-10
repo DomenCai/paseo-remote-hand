@@ -7,7 +7,7 @@ import { mirrorError } from "./sync/errors.ts";
 // - hand：server/provider/index.ts 的 createRemoteAgent（beforeCreate）、sendPrompt（beforePrompt）、
 //   事件流里一轮结束的事件交给宿主之前（beforeTurnEnd）。
 // - brain：server/brain/index.ts 的 agent.create 与 openHook（placeMirror）。
-// `agent.turn.before/after` 只是通知，挡不住 agent 开跑，所以不用它们。
+// `agent.turn.before/after` 用于记录宿主轮次证据；它们不能阻止模型启动或代替同步。
 // brain 服务默认使用真实实现，空钩子供测试替换。hand 未接入镜像服务时使用空钩子，拒绝创建镜像。
 
 /** hand 端各钩子共有的上下文。 */

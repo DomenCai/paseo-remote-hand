@@ -148,7 +148,7 @@ test("有效的旧 challenge 签名不能跨连接重放", async (t) => {
 test("版本不兼容时不开放 RPC，并报告协议版本", async (t) => {
   const { connect } = setup(t);
   const peer = connect(PROTOCOL_VERSION - 1);
-  await assert.rejects(peer.request("describe"), { code: "version", message: /brain plugin .*protocol v2.*on the hand/ });
+  await assert.rejects(peer.request("describe"), { code: "version", message: /brain plugin .*protocol v3.*on the hand/ });
 });
 
 test("直连只接受协商 relay 的设备身份，不消费邀请", { timeout: 5_000 }, async (t) => {

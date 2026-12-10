@@ -17,8 +17,8 @@ for (const first of ["hand", "brain"] as const) {
     await once(server, "listening");
     const address = server.address();
     assert.ok(address && typeof address !== "string");
-    const handVersion = first === "hand" ? PROTOCOL_VERSION : 1;
-    const brainVersion = first === "brain" ? PROTOCOL_VERSION : 1;
+    const handVersion = first === "hand" ? PROTOCOL_VERSION : PROTOCOL_VERSION - 1;
+    const brainVersion = first === "brain" ? PROTOCOL_VERSION : PROTOCOL_VERSION - 1;
     const handPlugin = first === "hand" ? "2.0.0" : "1.0.0";
     const brainPlugin = first === "brain" ? "2.0.0" : "1.0.0";
     const accepted = once(server, "connection");

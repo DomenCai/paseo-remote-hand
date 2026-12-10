@@ -62,7 +62,7 @@ export function createMirrorSync<Context extends SyncContext>(dir: string, journ
       await remoteRequest(port, "mirror.verify", {}, signal, requestOptions);
       peers.add(port);
     } catch (error) {
-      // 旧 v2 不认识镜像探针；不要先发可能会重建空目录的旧 open。
+      // 确认对端能校验镜像根身份，再允许打开目录。
       if (error instanceof ProtocolError && error.code === "invalid")
         throw mirrorError("unsupported", "This brain does not verify mirror roots. Update Remote Hand on the brain before using mirrors.");
       throw error;

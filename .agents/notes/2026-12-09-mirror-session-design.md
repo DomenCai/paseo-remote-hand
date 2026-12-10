@@ -1,6 +1,6 @@
 # 镜像会话设计
 
-状态：2026-12-09 的设计记录。发布开关、冲突处理与手动同步以[镜像身份与冲突处理](2026-12-10-mirror-identity-and-conflicts.md)为准。其余设计由 Claude 主持，和 Gemini（antigravity · gemini-4-neon）、astra（pi · gpt-6.2-astra）讨论七轮后达成共识，没有请裁判。标「用户决定」的条目由用户直接拍板，没有拿去讨论。
+状态：2026-12-09 的设计记录。发布开关、冲突处理与手动同步以[镜像身份与冲突处理](2026-12-10-mirror-identity-and-conflicts.md)为准。独立主会话的镜像、命令同步时机和后台收尾以[镜像会话设计](../../docs/mirror-conversations.md)为准。本文其余设计由 Claude 主持，和 Gemini（antigravity · gemini-4-neon）、astra（pi · gpt-6.2-astra）讨论七轮后达成共识，没有请裁判。标「用户决定」的条目由用户直接拍板，没有拿去讨论。
 
 ## 为什么要做
 

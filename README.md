@@ -107,17 +107,19 @@ node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
 - **`hand_view`**：查看 hand 上的图片（两档均可用，逐路径核对授权）。发往 brain 和模型服务商的可能是处理后的预览图，也可能是原图；原图可能保留元数据。
 - **`hand_paseo`**：不经 shell 直接调用 hand 本机的 `paseo`，拦下 `--host`、`--home` 等跨 daemon 参数。受限档只允许 `provider ls` 和 `provider models`，拒绝 `run`、`send`、`ls`、`wait`、`logs`、`inspect` 以及 `--mode`、`--env`；完全档允许上述八个子命令。两档的 `hand_paseo` 均不开放 `stop`。
 
-hand 和 brain 必须使用相同的 Remote Hand 协议版本。本版使用 v2；与 v1 混用会拒连，包括普通远程会话。升级前先结束活跃会话并确认写回，再升级两端插件。
+hand 和 brain 必须使用相同的 Remote Hand 协议版本。本版使用 v3；与旧版混用会拒连，包括普通远程会话。升级前先结束活跃会话并确认写回，再升级两端插件。
 
 ### 镜像会话（可选）
 
-镜像入口默认提供，普通远程仍是未指定模式时的默认选择。新建会话时选择「机器名 · 镜像」，或者将上面的 `--provider` 换成 `remote-hand-<brainId 前 12 位>-mirror`。选取模式只影响这一个会话，首次发送消息才会同步项目。镜像只支持 Git 工作树，而且要求 hand 与 brain 均更新到支持镜像根校验的版本。受限档仍不开放 `hand_bash`。需要关闭某台 brain 的镜像入口，可在 hand 的「远端机器」中关闭「允许镜像」；插件会重载。
+镜像入口默认提供，普通远程仍是未指定模式时的默认选择。新建会话时选择「机器名 · 镜像」，或者将上面的 `--provider` 换成 `remote-hand-<brainId 前 12 位>-mirror`。选取模式只影响这一个会话，首次发送消息才会同步项目。每个主对话有独立镜像，可以同时针对同一工作树开发；Claude 原生子任务使用父对话的镜像。镜像只支持 Git 工作树，而且要求 hand 与 brain 均更新到支持镜像根校验的版本。受限档仍不开放 `hand_bash`。需要关闭某台 brain 的镜像入口，可在 hand 的「远端机器」中关闭「允许镜像」；插件会重载。
 
 - **默认起点**：目前支持「镜像当前 workspace」（含未提交的修改）；「新建 worktree」（从某个提交开始，不含未提交、未跟踪的文件和依赖）待 Paseo 侧能力验证后再开放。调用方显式传入 Paseo 原生 worktree 参数时以参数为准。
-- **同步与工具**：默认按 Git 忽略规则选材（含 `.git/info/exclude` 和全局排除规则），同步文本文件到 brain，让 agent 使用原生读写搜索工具；二进制文件留在 hand 上，`.claude/`、`.codex/` 中可执行命令的配置不进镜像。镜像会话移除 `hand_write`、`hand_edit`，保留只读工具、`hand_bash`、`hand_paseo`、`hand_view` 和 `hand_sync`。`hand_bash` 执行前推送改动到 hand，执行后从 hand 拉取；`hand_paseo` 的 `run`、`send` 执行前推送，等待结束时再拉取，`wait` 执行后拉取，查询类命令不同步。写回 hand 不触碰 git 暂存区。
+- **同步与工具**：默认按 Git 忽略规则选材（含 `.git/info/exclude` 和全局排除规则），同步文本文件到 brain，让 agent 使用原生读写搜索工具；二进制文件留在 hand 上，`.claude/`、`.codex/` 中可执行命令的配置不进镜像。镜像会话移除 `hand_write`、`hand_edit`，保留只读工具、`hand_bash`、`hand_paseo`、`hand_view` 和 `hand_sync`。开始工作时从 hand 拉取，工作结束时推回。工作中用 `hand_sync` 显式选择文件，`hand_bash` 和 `hand_paseo` 不隐式推拉。写回 hand 不触碰 git 暂存区。
 - **检查和解决冲突**：`hand_sync {"op":"status"}` 列出两侧待同步路径和变化类型；`hand_sync {"op":"diff","paths":["src/a.ts"]}` 显示一个文本文件当前的两侧行差异（`-hand`、`+brain`），不改文件或基线。普通 `pull`、`push` 在写入前发现选区有冲突，这次不会发起新写入。查看差异并保留所需的 brain 改动后，可以显式调用 `hand_sync {"op":"pull","paths":["src/a.ts"],"force":true}` 以 hand 的版本覆盖这一个冲突镜像文件，再由 agent 编辑并正常 `push`。覆盖仍校验两侧版本；没有强制写回 hand 的选项。先前未确认的批次仍按原记录恢复。
-- **其他手动同步**：普通 `pull` 可指定相对路径拉取被忽略的文本，并纳入此镜像之后的同步。用 `hand_paseo --no-wait` 启动的 agent 改完后可手动拉取；`hand_paseo wait` 会自动拉取。
+- **其他手动同步**：普通 `pull` 可指定相对路径拉取被忽略的文本，并纳入此镜像之后的同步。例如：显式推送生成器的输入，在 hand 上运行生成器，再按路径拉回生成文件。
 - **本机镜像管理**：在 brain 的「使用本机的设备」→「本机镜像」查看各 hand 的副本、在 brain 上请求打开文件夹，或确认移除选中的本机副本。在线 hand 有写入或待写回、brain 上有运行中的会话时，移除会被拒绝。离线设备的副本也可管理；只有副本中的未写回改动可能丢失。全局 EasyTier 设置在单独的「直连加速」页。
+- **后台子任务**：在 hand 主对话输入框上方的 Subagents 菜单查看 brain 的原生子任务和 hand 上的 Paseo 子对话；父轮暂时空闲并不代表最终写回完成。
+- **归档**：主对话归档后，两端在线确认镜像干净且无活跃工作才删除其工作目录。离线或不能确认时保留副本，其他对话和共享缓存不受影响。[目录布局和生命周期](docs/mirror-conversations.md)
 - **写回状态**：会话的「镜像写回」面板区分模型状态和写回状态，可按轮展开查看成功写回的路径和总数。
 - **安全与边界说明**：
   - 镜像意味着源码存放在 brain 的磁盘上，它不是沙箱。

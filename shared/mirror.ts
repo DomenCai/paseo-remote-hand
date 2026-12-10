@@ -1,13 +1,13 @@
 import { z } from "zod";
 
 // 镜像会话的共享约定：会话模式、镜像身份、清单、同步请求、写回状态和错误码。
-// 设计见 .agents/notes/2026-12-09-mirror-session-design.md，分工见 2026-12-09-mirror-impl-plan.md。
+// 会话边界及同步行为见 docs/mirror-conversations.md。
 // 本文件只依赖 zod：client 的 tsconfig 也会检查 shared/，这里不能用 Node 类型。
 //
-// 方向约定：hand 是同步的协调方，持有写锁、基线和代次。
+// 方向约定：hand 是同步的协调方，按会话保存基线和代次，协调对同一工作树的同步。
 // - 「拉」= hand → brain 镜像；「推」= brain 镜像 → hand（写回）。
-// - mirror.* 普通请求都由 hand 发给 brain；只有 mirror.sync 是 brain 发给 hand 的流，
-//   用于 brain MCP 在 hand_bash、hand_paseo 前后请 hand 执行一次推或拉。
+// - mirror.sync 是 brain 发给 hand 的流，
+//   用于 brain MCP 显式调用 hand_sync；命令本身不触发同步。
 
 // ---------- 会话模式与镜像身份 ----------
 
@@ -154,7 +154,7 @@ export const MIRROR_LIMITS = {
 export const MirrorErrorCodeSchema = z.enum([
   "limit", // 超过总量或单次限额
   "not_authorized", // 没有开「允许镜像」，或这个项目没有授权
-  "busy", // 写锁被别的会话占用
+  "busy", // 操作仍在进行或回执待确认
   "conflict", // 同步遇到冲突，需要模型或用户处理
   "unsupported", // 对端没有宣告 mirror-v1，或本版本尚未实现
   "not_git", // 不是 git 工作树
@@ -288,7 +288,7 @@ export const MirrorDirectoryBindingSchema = z.strictObject({
 export type MirrorDirectoryBinding = z.infer<typeof MirrorDirectoryBindingSchema>;
 
 export const mirrorRequests = {
-  /** 写回前确认 brain 实现了镜像根身份校验。旧 v2 仍可连接和使用普通远程模式。 */
+  /** 写回前确认 brain 实现了镜像根身份校验。 */
   "mirror.verify": {
     input: empty,
     output: z.strictObject({ rootIdentity: z.literal(true) }),
