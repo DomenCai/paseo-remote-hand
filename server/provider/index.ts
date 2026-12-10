@@ -18,7 +18,6 @@ import { ProtocolError, RequestNotSent } from "../frames.ts";
 import { executeHandTool } from "../hand-tools/index.ts";
 import { absolutePath, sameCanonicalPath } from "../hand-tools/paths.ts";
 import { noopHandSyncBarrier, type HandSessionContext, type HandSyncBarrier, type MirrorPromptReceipt } from "../mirror/barrier.ts";
-import { boundedSyncReport } from "../mirror/sync/errors.ts";
 import type { HandMirrorSessions } from "../mirror/session.ts";
 import { errorMessage, RemoteEventQueue, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { Snapshots } from "../snapshots.ts";
@@ -419,7 +418,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
               const context = { ...hookContext(session, port, signal), agentId, mirror: session.mirror };
               if (event.type === "ready" || (event.type === "turn" && await mirrors?.needsRecovery(context, event.turnId))) {
                 // 后一轮的结束抵达但上一轮的结束漏了：先补查已知提示和终态，不能把旧 pending 当成永久占锁。
-                const recovered = await barrier.recover({ ...context, activeTurnId: event.type === "ready" ? event.activeTurnId : null });
+                const recovered = await barrier.recover({ ...context, activeTurnId: event.type === "ready" ? event.activeTurnId : null, mirrorWork: event.mirrorWork });
                 signal.throwIfAborted();
                 for (const ended of recovered) turn(session, ended);
               }
@@ -520,17 +519,11 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       s.mode === "mirror" && s.mirror?.mirrorId === input.mirrorId);
     const context = session && bindings.get(brainId)?.port === port
       ? { ...hookContext(session, port, AbortSignal.any([incoming, port.signal, bound, session.lifetime.signal])),
-        agentId: input.agentId, turnId: ("turnId" in input && input.turnId) || session.lastAcceptedTurn || session.activeTurn }
+        agentId: input.agentId, turnId: input.turnId || session.lastAcceptedTurn || session.activeTurn }
       : undefined;
-    if (input.reason === "manual") {
-      const result = context && mirrors ? await mirrors.syncManual(context, input)
-        : { isError: true, text: "No matching hand mirror session." };
-      yield toRemoteJson(method.event.parse({ type: "manual_result", ...result }));
-    } else {
-      const report = context && mirrors ? await mirrors.syncCommand(context, input)
-        : { status: "failed" as const, conflicts: [], notWrittenBack: [], error: { code: "not_authorized" as const, detail: "No matching hand mirror session." } };
-      yield toRemoteJson(method.event.parse({ type: "result", report: boundedSyncReport(report) }));
-    }
+    const result = context && mirrors ? await mirrors.syncManual(context, input)
+      : { isError: true, text: "No matching hand mirror session." };
+    yield toRemoteJson(method.event.parse({ type: "manual_result", ...result }));
   }
 
   function reconcileDirectory() {
@@ -769,7 +762,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     if (!port) throw new Error("等待本机：请在连接恢复后再发送提示。");
     let request = create;
     if (session.mode === "mirror") {
-      // 钩子内核对授权、拿写锁、完成首次同步，之后才能创建 agent。
+      // 钩子内核对授权、登记会话并完成首次同步，之后才能创建 agent。
       const initial = new AbortController();
       session.initialSync = initial;
       const signal = AbortSignal.any([session.lifetime.signal, port.signal, initial.signal]);

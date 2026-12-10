@@ -19,7 +19,7 @@ export type SessionMode = z.infer<typeof SessionModeSchema>;
 export const MirrorIdentitySchema = z.strictObject({ mirrorId: z.uuid() });
 export type MirrorIdentity = z.infer<typeof MirrorIdentitySchema>;
 
-/** 每次重拿 hand 工作树的写锁递增代次。只有 mirror.open 能推进 brain 记录的代次，其余需精确匹配。 */
+/** 仅在确认清理后重建会话镜像时递增代次。只有 mirror.open 能推进 brain 记录的代次，其余需精确匹配。 */
 export const MirrorLeaseSchema = MirrorIdentitySchema.extend({ generation: z.int().positive() });
 export type MirrorLease = z.infer<typeof MirrorLeaseSchema>;
 
@@ -223,7 +223,6 @@ const syncReportFields = z.strictObject({
   conflictCount: size.optional(),
   notWrittenBackCount: size.optional(),
   message: z.string().max(2000).optional(),
-  /** mirror.sync 业务错误走 result 而不 reset；reset 不携带说明。 */
   error: MirrorBusinessErrorSchema.optional(),
 });
 function validReport(report: z.infer<typeof syncReportFields>): boolean {
@@ -383,7 +382,8 @@ export const mirrorRequests = {
 /** hand_sync 与 mirror.sync 共用校验，路径按绑定项目的相对路径解释。 */
 export const HandSyncInputSchema = z.strictObject({
   op: z.enum(["pull", "push", "status", "diff"]),
-  paths: z.array(MirrorPathSchema.refine((p) => !/^[A-Za-z]:/.test(p), "Expected a project-relative path."))
+  paths: z.array(z.string().transform((p) => p.replace(/\/$/, ""))
+    .pipe(MirrorPathSchema.refine((p) => !/^[A-Za-z]:/.test(p), "Expected a project-relative path.")))
     .min(1).max(MIRROR_LIMITS.requestedPaths).optional()
     .describe("Project-relative paths with forward slashes. diff and force pull each require exactly one file path."),
   force: z.literal(true).optional()
@@ -408,16 +408,9 @@ export type MirrorSyncEvent = z.infer<typeof MirrorSyncEventSchema>;
 const syncSession = mirror.extend({ agentId: z.string().min(1) });
 const syncTurn = { turnId: z.string().min(1).max(1024).optional() };
 export const mirrorStreams = {
-  /**
-   * brain MCP 在命令类工具前后请 hand 同步：before_command 推（写回 hand），after_command 拉（hand → 镜像）。
-   * 最后一个事件是 result；断线时结果未知，调用方按「不确定」处理，不自动重跑命令。
-   */
+  /** brain MCP 的 hand_sync 显式请求；业务错误同样通过 manual_result 返回。 */
   "mirror.sync": {
-    input: z.discriminatedUnion("reason", [
-      syncSession.extend({ reason: z.literal("before_command"), direction: z.literal("push"), ...syncTurn }),
-      syncSession.extend({ reason: z.literal("after_command"), direction: z.literal("pull") }),
-      syncSession.extend({ reason: z.literal("manual"), sync: HandSyncInputSchema, ...syncTurn }),
-    ]),
+    input: syncSession.extend({ reason: z.literal("manual"), sync: HandSyncInputSchema, ...syncTurn }),
     event: MirrorSyncEventSchema,
   },
 } as const;

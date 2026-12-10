@@ -95,6 +95,13 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       emit({ type: "timeline", provider, item });
       return entry.seqStart;
     }
+    function startAutonomous() {
+      assert.equal(active, null);
+      active = `autonomous-turn-${++turns}`;
+      void agentHook("agent.turn.before", { id, metadata }, active);
+      emit({ type: "turn_started", provider, turnId: active });
+      return active;
+    }
     function finish(state: "completed" | "canceled", { silent = false, notify = true } = {}) {
       if (!active) return;
       const turnId = active;
@@ -155,7 +162,7 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
     const agentHandle = handle as unknown as PaseoAgentHandle;
 
     return {
-      opts, handle: agentHandle, launch, row, finish, pendingTool, listeners, snapshot,
+      opts, handle: agentHandle, launch, row, startAutonomous, finish, pendingTool, listeners, snapshot,
       useStaleTimelineSnapshot(value: boolean) { staleTimelineSnapshot = value; },
       requestPermission() {
         const request = {

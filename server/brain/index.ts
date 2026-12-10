@@ -5,7 +5,7 @@ import type { PaseoApi, PaseoAgent, PaseoAgentHandle } from "@getpaseo/client";
 import type { PluginHookPayload, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  HAND_COMMAND_TOOLS, HAND_TOOL_NAMES, handTools, handToolSet, LEGACY_HAND_TOOLS,
+  HAND_TOOL_NAMES, handTools, handToolSet, LEGACY_HAND_TOOLS,
   type HandToolName, type HandToolResult,
 } from "../../shared/hand-tools.ts";
 import { MirrorIdentitySchema, SessionModeSchema, mirrorRequests, type MirrorLease, type MirrorSummary } from "../../shared/mirror.ts";
@@ -17,7 +17,7 @@ import {
 import { isHandProviderId } from "../../shared/settings.ts";
 import { ProtocolError } from "../frames.ts";
 import { absolutePath } from "../hand-tools/paths.ts";
-import type { BrainCommandContext, BrainSyncBarrier } from "../mirror/barrier.ts";
+import type { BrainSyncBarrier } from "../mirror/barrier.ts";
 import { brainMirrorJournal, createBrainSyncBarrier, mirrorOutcome, runHandSync } from "../mirror/brain-barrier.ts";
 import { createMirrorRequestHandlers } from "../mirror/sync/index.ts";
 import { mirrorError } from "../mirror/sync/errors.ts";
@@ -89,7 +89,7 @@ function toolInstructions(mode: HandMcpSession["mode"], tools: readonly HandTool
     `The ${handMcpName} MCP server provides: ${tools.join(", ")}. ` +
     (tools.includes("hand_sync") ? "Use project-relative paths for hand_sync, and hand absolute paths and shell syntax for the other tools. " :
       "Use the hand computer's absolute paths and shell syntax for those tools. ") + "Do not automatically retry commands with unknown results." +
-    (tools.includes("hand_sync") ? " Use hand_sync to pull ignored generated text or pull after a hand_paseo --no-wait agent has finished. hand_paseo wait already pulls." : "");
+    (tools.includes("hand_sync") ? " Commands do not synchronize files. Use hand_sync to push the paths a command needs and pull the files it produces, including ignored generated text." : "");
 }
 
 // 目录、思考档位和新建校验共用同一份读取结果；agent.catalog 不带档位，见 shared/remote-agent.ts。
@@ -263,7 +263,6 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
     calls.add(stop);
     activeTools.set(agentId, calls);
     const callSignal = AbortSignal.any([signal, link.signal, stop.signal]);
-    // 镜像会话里，命令类工具前推后拉。远程会话不经过钩子。
     const view = name === "hand_view" ? handTools.hand_view.input.safeParse(input).data : undefined;
     try {
       if (name === "hand_sync") {
@@ -275,21 +274,6 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
         return await runHandSync({ agentId, mirror, port: link.port, signal: callSignal, turnId }, sync.data);
       }
       const known = view ? viewCache.known(deviceId, view) : [];
-      let command: BrainCommandContext | undefined;
-      if (session.mode === "mirror" && session.mirror && HAND_COMMAND_TOOLS.has(name)) {
-        const identity = session.mirror;
-        try {
-          const mirror = await barrier.currentLease({ deviceId, mirror: identity, signal: callSignal });
-          callSignal.throwIfAborted();
-          command = { agentId, deviceId, mirror, turnId: await link.activeTurn(agentId), tool: name as BrainCommandContext["tool"], input, port: link.port, signal: callSignal };
-          const blocked = await barrier.beforeHandCommand(command);
-          callSignal.throwIfAborted();
-          if (blocked) return { text: blocked.error, isError: true };
-        } catch (error) {
-          if (signal.aborted || stop.signal.aborted) return cancelled;
-          return { isError: true, text: `The mirror could not sync before this command, so the command did not run. ${errorMessage(error)}` };
-        }
-      }
       const assembler = new ToolResultAssembler({
         inputCount: view?.images.length ?? 0,
         resolve: (etag) => viewCache.get(deviceId, etag),
@@ -305,11 +289,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
         if (result) break;
       }
       if (!result) throw new Error("The hand ended the tool stream without returning a result.");
-      if (!command || callSignal.aborted) return result;
-      const after = await barrier.afterHandCommand({ ...command, result }).catch((error: unknown) => ({
-        appendText: `The mirror could not sync after this command; check the mirror before relying on it. ${errorMessage(error)}`,
-      }));
-      return after?.appendText ? { ...result, text: `${result.text}\n\n${after.appendText}` } : result;
+      return result;
     } catch (error) {
       return signal.aborted || stop.signal.aborted ? cancelled : {
         text: `Tool result is unknown; do not automatically retry a write, edit or command. ${errorMessage(error)}`,
@@ -648,7 +628,11 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
       const removers = [
         server.addHook("agent.open.before", openHook),
         server.addHook("agent.close.after", async ({ agent }) => { mcp.revoke(agent.id); setShown(agent.id, undefined); }),
-        server.addHook("agent.turn.before", async ({ agent }) => { setShown(agent.id, deviceOf(agent.metadata)); }),
+        server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+          setShown(agent.id, deviceOf(agent.metadata));
+          const owner = ownerSchema.safeParse(agent.metadata?.[ownerKey]).data;
+          if (owner?.mode === "mirror" && turnId) await journal.start(owner.deviceId, agent.id, turnId);
+        }),
         server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
           setShown(agent.id, undefined);
           const owner = ownerSchema.safeParse(agent.metadata?.[ownerKey]).data;

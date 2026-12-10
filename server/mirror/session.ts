@@ -12,15 +12,13 @@ import { remoteAgentEvents, type RemoteAgentPort, type RemoteTurnEnd } from "../
 import { remoteRequest } from "../remote-agent-stream.ts";
 import type { HandSessionContext, HandSyncBarrier, MirrorPromptReceipt } from "./barrier.ts";
 import { readMirrorJson, writeMirrorJson } from "./sync/baseline.ts";
-import { boundedSyncReport, mirrorError, mirrorErrorOf } from "./sync/errors.ts";
+import { mirrorError, mirrorErrorOf } from "./sync/errors.ts";
 import { createMirrorSync, isGitWorktree, mirrorSyncStateSchema } from "./sync/index.ts";
 
 type Context = HandSessionContext & { agentId?: string; turnId?: string };
 type ReceiptContext = Parameters<HandSyncBarrier["afterPrompt"]>[0];
 type SyncInput = z.output<typeof mirrorStreams["mirror.sync"]["input"]>;
-type CommandSync = Exclude<SyncInput, { reason: "manual" }>;
 const id = z.string().min(1);
-const writerSchema = z.strictObject({ sessionId: id, agentId: id.optional() });
 const endingSchema = remoteAgentEvents.refine((e) => e.type === "turn" && e.state !== "started").transform((e) => e as RemoteTurnEnd);
 const receiptError = z.strictObject({ message: z.string().max(500) });
 const notSentSchema = z.strictObject({ type: z.literal("not_sent"), error: receiptError });
@@ -28,7 +26,10 @@ const receiptSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("turn"), turnId: id }), z.strictObject({ type: z.literal("completed") }),
   notSentSchema, z.strictObject({ type: z.literal("rejected"), error: receiptError }),
 ]);
-const recordSchema = mirrorSyncStateSchema.extend({ cwd: id, tree: id, writer: writerSchema.optional() });
+const recordSchema = mirrorSyncStateSchema.extend({
+  cwd: id, tree: id, sessionId: id, agentId: id.optional(),
+  waiting: z.boolean().optional(),
+});
 const logSchema = z.strictObject({
   mirrors: z.array(recordSchema),
   prompts: z.array(z.strictObject({
@@ -39,7 +40,7 @@ const logSchema = z.strictObject({
   turns: z.array(z.strictObject({
     agentId: id, lease: MirrorLeaseSchema, report: TurnWritebackSchema,
     // 宿主终态与向 hand 交付的终态分开；写回报告与最终事件在同一次原子更新中提交。
-    ending: endingSchema.optional(), delivered: endingSchema.optional(),
+    ending: endingSchema.optional(), delivered: endingSchema.optional(), deferred: z.boolean().optional(),
     // 未结束时保留完整集合去重；交付终态时只存有界清单和精确总数。
     applied: z.array(MirrorPathSchema).optional(),
   })),
@@ -49,7 +50,7 @@ type MirrorRecord = z.output<typeof recordSchema>;
 const empty = (status: SyncReport["status"] = "written_back"): SyncReport => ({ status, conflicts: [], notWrittenBack: [] });
 const leaseMatches = (a: MirrorLease, b: MirrorLease) => a.mirrorId === b.mirrorId && a.generation === b.generation;
 const requestOptions = { timeoutMs: MIRROR_LIMITS.requestTimeoutMs };
-const wrapMessage = "The model has finished. Do not rerun it; resolve the mirror writeback first.";
+const wrapMessage = "Work has ended, but mirror writeback is incomplete. Do not rerun the model; resolve the writeback first.";
 
 function failure(error: NonNullable<SyncReport["error"]>): SyncReport {
   return { ...empty("failed"), error, message: error.detail };
@@ -100,7 +101,7 @@ export function createHandMirrorSessions(dir: string, access: {
   read(brainId: string): { allowMirror: boolean; projects: readonly string[] } | undefined;
   authorizeProject(brainId: string, cwd: string): Promise<void>;
 }) {
-  const file = path.join(dir, "mirrors.json");
+  const file = path.join(dir, "mirrors-v3.json");
   const notSentFile = ({ brainId, sessionId, agentId, clientMessageId, mirror }: Omit<ReceiptContext, "receipt">) => {
     const key = createHash("sha256").update(JSON.stringify([brainId, sessionId, agentId, clientMessageId, mirror.mirrorId])).digest("hex");
     return path.join(dir, "mirror-not-sent", `${key}.json`);
@@ -118,9 +119,8 @@ export function createHandMirrorSessions(dir: string, access: {
     const policy = access.read(brainId);
     return policy?.allowMirror && policy.projects.includes(cwd);
   };
+  const initializing = new Set<string>();
   const active = new Set<{ brainId: string; cwd: string; stop: AbortController }>();
-  const creating = new Set<string>();
-  const reservation = ({ brainId, cwd, sessionId }: Pick<Context, "brainId" | "sessionId" | "cwd">) => JSON.stringify([brainId, cwd, sessionId]);
 
   async function authorized<T>(context: Context, task: (context: Context) => Promise<T>) {
     if (!allowed(context.brainId, context.cwd)) throw unauthorized();
@@ -139,47 +139,28 @@ export function createHandMirrorSessions(dir: string, access: {
 
   function current(log: Log, context: Pick<Context, "brainId" | "cwd" | "sessionId" | "agentId">, lease: MirrorLease) {
     const record = find(log, context, lease.mirrorId);
-    if (!leaseMatches(record.lease, lease) || record.writer?.sessionId !== context.sessionId ||
-        (record.writer.agentId && record.writer.agentId !== context.agentId)) {
-      throw mirrorError("stale_generation", "The mirror write lease or session is no longer current; the turn may have finished.");
+    if (!leaseMatches(record.lease, lease) || record.sessionId !== context.sessionId ||
+        (record.agentId && record.agentId !== context.agentId)) {
+      throw mirrorError("stale_generation", "The mirror binding or generation does not match this conversation.");
     }
     return record;
-  }
-
-  function releaseWriter(log: Log, record: MirrorRecord) {
-    const session = record.writer?.sessionId;
-    if (!session || record.dirty || record.upload || record.local ||
-        log.prompts.some((p) => p.sessionId === session && leaseMatches(p.lease, record.lease) && !p.receipt) ||
-        log.turns.some((t) => t.report.agentId === session && leaseMatches(t.lease, record.lease) && !t.delivered)) return;
-    delete record.writer;
   }
 
   async function take(context: Context, tree: string, mirrorId?: string) {
     return update((log) => {
       context.signal.throwIfAborted();
       if (!allowed(context.brainId, context.cwd)) throw unauthorized();
-      const busy = log.mirrors.find((r) => r.tree === tree && r.writer);
-      let record = mirrorId ? find(log, context, mirrorId) : log.mirrors.find((r) => r.brainId === context.brainId && r.cwd === context.cwd && r.tree === tree);
-      if (busy && (busy !== record || busy.writer?.sessionId !== context.sessionId)) {
-        throw mirrorError("busy", "This worktree already has a mirror writer or pending writeback.");
-      }
-      if (record && record.tree !== tree) throw mirrorError("invalid", "The hand worktree binding changed.");
+      let record = mirrorId ? find(log, context, mirrorId) : log.mirrors.find((r) => r.sessionId === context.sessionId);
       if (!record) {
-        record = { brainId: context.brainId, cwd: context.cwd, tree, project: (path.basename(tree) || "workspace").slice(0, 255),
-          lease: { mirrorId: randomUUID(), generation: 0 }, opened: false, dirty: false, release: false, released: false };
+        record = { brainId: context.brainId, cwd: context.cwd, tree, sessionId: context.sessionId,
+          project: (path.basename(tree) || "workspace").slice(0, 255),
+          lease: { mirrorId: randomUUID(), generation: 1 }, opened: false, dirty: false, released: false };
         log.mirrors.push(record);
       }
-      if (!record.writer) {
-        if (record.release) record.releaseGeneration ??= record.lease.generation;
-        record.lease.generation++;
-        record.opened = false;
-        record.writer = { sessionId: context.sessionId, agentId: context.agentId };
-      } else if (context.agentId) {
-        if (record.writer.agentId && record.writer.agentId !== context.agentId) throw mirrorError("invalid", "Mirror agent binding changed.");
-        record.writer.agentId = context.agentId;
-      }
-      // 重新授权不证明旧镜像已删除；保留待清理的原代次，迟到的清理不能换用新租约。
-      record.released = false;
+      current(log, context, record.lease);
+      if (record.tree !== tree) throw mirrorError("invalid", "The hand worktree binding changed.");
+      if (record.archivePending) throw mirrorError("busy", "Mirror archive was not confirmed. Restore the brain connection to check its result before continuing.");
+      if (context.agentId) record.agentId = context.agentId;
       return record;
     });
   }
@@ -196,9 +177,8 @@ export function createHandMirrorSessions(dir: string, access: {
   function noteApplied(log: Log, context: Context, lease: MirrorLease, turnId: string, paths: readonly string[]) {
     if (!context.agentId || !paths.length) return;
     let turn = resultOf(log, context.sessionId, turnId);
-    // 工具可能早于提示回执。只有当前会话已有待确认的提示，才接受 brain 观察到的新轮次。
-    if (!turn && log.prompts.some((p) => p.sessionId === context.sessionId && p.agentId === context.agentId &&
-        !p.receipt && leaseMatches(p.lease, lease))) {
+    // 显式推送可早于提示回执，也可来自后台回报唤醒的自主轮次；此处已核对绑定。
+    if (!turn) {
       turn = { agentId: context.agentId, lease, report: writeback(context.sessionId, turnId, "active", empty("pending")) };
       log.turns.push(turn);
     }
@@ -207,16 +187,14 @@ export function createHandMirrorSessions(dir: string, access: {
   }
 
   async function abandonCreate(context: Pick<Context, "brainId" | "sessionId" | "cwd">, port?: RemoteAgentPort) {
-    creating.delete(reservation(context));
+    if (!port || port.signal.aborted) return;
     const item = (await readLog()).mirrors.find((r) => r.brainId === context.brainId && r.cwd === context.cwd &&
-      r.writer?.sessionId === context.sessionId && !r.writer.agentId);
+      r.sessionId === context.sessionId && !r.agentId && r.upload);
     if (!item) return;
     await treeSerial(item.tree, async () => {
       const record = (await readLog()).mirrors.find((r) => leaseMatches(r.lease, item.lease));
-      if (record?.writer?.sessionId !== context.sessionId || record.writer.agentId) return;
-      const { lease } = record;
-      if (port) await engine.settleCanceledUpload({ ...context, port, env: {}, signal: port.signal }, lease);
-      await update((log) => releaseWriter(log, current(log, context, lease)));
+      if (!record || record.agentId || !record.upload) return;
+      await engine.settleCanceledUpload({ ...context, port, env: {}, signal: port.signal }, record.lease);
     });
   }
 
@@ -225,29 +203,34 @@ export function createHandMirrorSessions(dir: string, access: {
       p.clientMessageId === context.clientMessageId && p.lease.mirrorId === context.mirror.mirrorId);
     if (!prompt || prompt.receipt) return;
     prompt.receipt = context.receipt;
-    const record = log.mirrors.find((r) => r.brainId === context.brainId && leaseMatches(r.lease, prompt.lease));
     if (context.receipt.type === "turn") {
       const { turnId } = context.receipt;
       if (!resultOf(log, context.sessionId, turnId)) log.turns.push({ agentId: context.agentId, lease: prompt.lease,
         report: writeback(context.sessionId, turnId, "active", empty("pending")) });
     }
-    if (record?.writer?.sessionId === context.sessionId) releaseWriter(log, record);
   }
 
-  async function finish(context: Context & { agentId: string }, lease: MirrorLease, ending: RemoteTurnEnd) {
+  async function finish(context: Context & { agentId: string }, lease: MirrorLease, ending: RemoteTurnEnd, defer = false) {
     const { sessionId, agentId } = context;
     const saved = await update((log) => {
       let turn = resultOf(log, sessionId, ending.turnId);
       if (turn?.delivered) return turn;
-      current(log, context, lease);
+      const record = current(log, context, lease);
+      if (record.released || record.archivePending) return undefined;
       if (!turn) {
         turn = { agentId, lease, report: writeback(sessionId, ending.turnId, "ended", empty("pending")) };
         log.turns.push(turn);
       }
       turn.ending ??= ending;
       turn.report = { ...turn.report, modelState: "ended" };
+      if (defer) {
+        record.waiting = true;
+        turn.deferred = true;
+        turn.delivered = ending;
+      }
       return turn;
     });
+    if (!saved) return ending;
     if (saved.delivered) return saved.delivered;
     let report: SyncReport;
     try { ({ report } = await authorized(context, (live) => engine.sync({ ...live, turnId: ending.turnId }, lease, "push"))); }
@@ -263,11 +246,18 @@ export function createHandMirrorSessions(dir: string, access: {
     await update((log) => {
       const record = current(log, context, lease);
       const turn = resultOf(log, sessionId, ending.turnId)!;
-      turn.report = { ...writeback(sessionId, ending.turnId, "ended", report, turn.report.at), appliedFiles: summarizeApplied(turn.applied ?? []) };
+      const applied = new Set<string>();
+      for (const earlier of log.turns) {
+        if (!earlier.deferred || earlier.report.agentId !== sessionId || !leaseMatches(earlier.lease, lease)) continue;
+        for (const name of earlier.applied ?? []) applied.add(name);
+        delete earlier.applied;
+      }
+      for (const name of turn.applied ?? []) applied.add(name);
+      turn.report = { ...writeback(sessionId, ending.turnId, "ended", report, turn.report.at), appliedFiles: summarizeApplied([...applied]) };
       delete turn.applied;
       turn.delivered = delivered;
       if (report.status !== "written_back") record.dirty = true;
-      releaseWriter(log, record);
+      delete record.waiting;
     });
     return delivered;
   }
@@ -280,7 +270,7 @@ export function createHandMirrorSessions(dir: string, access: {
       const tree = await realpath(stdout.replace(/\r?\n$/, ""));
       await engine.requirePeer(context.port, context.signal);
       context.signal.throwIfAborted();
-      creating.add(reservation(context));
+      initializing.add(context.sessionId);
       try {
         await access.authorizeProject(context.brainId, context.cwd);
         return await treeSerial(tree, () => authorized(context, async (live) => {
@@ -292,40 +282,43 @@ export function createHandMirrorSessions(dir: string, access: {
       } catch (error) {
         await abandonCreate(context, context.port);
         throw error;
+      } finally {
+        initializing.delete(context.sessionId);
       }
     },
     async beforePrompt(context) {
       const old = find(await readLog(), context, context.mirror.mirrorId);
       return treeSerial(old.tree, () => authorized(context, async (live) => {
         const record = await take(live, old.tree, context.mirror.mirrorId);
-        creating.delete(reservation(context));
-        const { lease } = record;
-        try {
-          await engine.requirePeer(live.port, live.signal);
-          const log = await readLog();
-          const prompts = log.prompts.filter((p) => p.sessionId === context.sessionId && leaseMatches(p.lease, lease));
-          if (log.prompts.some((p) => p.sessionId === context.sessionId && p.clientMessageId === context.clientMessageId))
-            throw mirrorError("busy", "This message ID is already recorded. Check its result instead of resending.");
-          if (prompts.some((p) => !p.receipt)) throw mirrorError("busy", "A previous prompt has no confirmed result. Check the timeline before sending again.");
-          const pending = log.turns.filter((t) => t.report.agentId === context.sessionId && leaseMatches(t.lease, lease) && !t.delivered);
-          if (pending.some((t) => t.report.modelState !== "active")) throw mirrorError("busy", "A previous turn is still waiting for confirmed writeback.");
-          const previous = log.turns.filter((t) => t.report.agentId === context.sessionId && t.delivered).at(-1);
-          let prependText = previous && previous.report.status !== "written_back" ? previous.report.message ?? statusText(previous.report) : undefined;
-          // hand 仍看到活跃轮时直接提交；宿主在实际接收时决定归属。轮末同步与此操作串行。
-          if (!context.firstTurn && context.intent.type === "start" && !pending.length) {
-            const { report } = await engine.sync(live, lease, "pull");
-            if (report.status !== "written_back") prependText = statusText(report);
-          }
-          live.signal.throwIfAborted();
-          await update((fresh) => {
-            current(fresh, live, lease);
-            fresh.prompts.push({ sessionId: context.sessionId, agentId: context.agentId, clientMessageId: context.clientMessageId, intent: context.intent, lease });
+        let { lease } = record;
+        await engine.requirePeer(live.port, live.signal);
+        const log = await readLog();
+        const prompts = log.prompts.filter((p) => p.sessionId === context.sessionId && leaseMatches(p.lease, lease));
+        if (log.prompts.some((p) => p.sessionId === context.sessionId && p.clientMessageId === context.clientMessageId))
+          throw mirrorError("busy", "This message ID is already recorded. Check its result instead of resending.");
+        if (prompts.some((p) => !p.receipt)) throw mirrorError("busy", "A previous prompt has no confirmed result. Check the timeline before sending again.");
+        const pending = log.turns.filter((t) => t.report.agentId === context.sessionId && leaseMatches(t.lease, lease) && !t.delivered);
+        if (pending.some((t) => t.report.modelState !== "active")) throw mirrorError("busy", "A previous turn is still waiting for confirmed writeback.");
+        const previous = log.turns.filter((t) => t.report.agentId === context.sessionId && t.delivered && !t.deferred).at(-1);
+        let prependText = previous && previous.report.status !== "written_back" ? previous.report.message ?? statusText(previous.report) : undefined;
+        // hand 仍看到活跃轮时直接提交；宿主在实际接收时决定归属。轮末同步与此操作串行。
+        if (record.released || (!context.firstTurn && context.intent.type === "start" && !pending.length && !record.waiting)) {
+          const { report } = await engine.sync(live, lease, "pull").catch(async (error: unknown) => {
+            const code = mirrorErrorOf(error)?.code;
+            // 只有 brain 登记确认过安全清理，才重建被手动移除的镜像。
+            if (code !== "not_found" && code !== "stale_generation") throw error;
+            if (!await settleArchive({ ...live, agentId: context.agentId }, lease, { probe: true }).catch(() => false)) throw error;
+            lease = current(await readLog(), live, { ...lease, generation: lease.generation + 1 }).lease;
+            return engine.sync(live, lease, "pull");
           });
-          return { lease, prependText };
-        } catch (error) {
-          await update((log) => releaseWriter(log, current(log, live, lease)));
-          throw error;
+          if (report.status !== "written_back") prependText = statusText(report);
         }
+        live.signal.throwIfAborted();
+        await update((fresh) => {
+          current(fresh, live, lease);
+          fresh.prompts.push({ sessionId: context.sessionId, agentId: context.agentId, clientMessageId: context.clientMessageId, intent: context.intent, lease });
+        });
+        return { lease, prependText };
       }));
     },
     async afterPrompt(context) {
@@ -338,8 +331,8 @@ export function createHandMirrorSessions(dir: string, access: {
     async beforeTurnEnd(context) {
       const old = find(await readLog(), context, context.mirror.mirrorId);
       const known = resultOf(await readLog(), context.sessionId, context.ending.turnId);
-      if (!known && old.writer?.sessionId !== context.sessionId) return;
-      const event = await treeSerial(old.tree, () => finish(context, known?.lease ?? old.lease, context.ending));
+      current(await readLog(), context, old.lease);
+      const event = await treeSerial(old.tree, () => finish(context, known?.lease ?? old.lease, context.ending, context.ending.mirrorWork?.waiting));
       return event.state === "failed" && event.error ? { error: event.error } : undefined;
     },
     async recover(context) {
@@ -347,7 +340,10 @@ export function createHandMirrorSessions(dir: string, access: {
       return treeSerial(old.tree, async () => {
         const log = await readLog();
         const owned = find(log, context, context.mirror.mirrorId);
-        if (owned.writer?.sessionId === context.sessionId && allowed(context.brainId, context.cwd)) {
+        current(log, context, owned.lease);
+        if (owned.archivePending) await settleArchive(context, owned.lease, { probe: true });
+        const afterArchive = find(await readLog(), context, context.mirror.mirrorId);
+        if (!afterArchive.released && !afterArchive.archivePending && allowed(context.brainId, context.cwd)) {
           if (owned.upload || owned.local) await authorized(context, (live) => engine.recover(live, owned.lease)).catch((error: unknown) => { if (!mirrorErrorOf(error)) throw error; });
           const statuses = new Map<string, { state: "active" | "ended"; outcome?: "completed" | "failed" | "canceled" }>();
           for (const p of log.prompts.filter((p) => p.sessionId === context.sessionId && p.agentId === context.agentId && leaseMatches(p.lease, owned.lease))) {
@@ -375,19 +371,52 @@ export function createHandMirrorSessions(dir: string, access: {
               turn.report.modelState = status?.outcome ? "ended" :
                 status?.state === "active" || (!status && context.activeTurnId === turn.report.turnId) ? "active" : "unknown";
             }
-            releaseWriter(fresh, find(fresh, context, context.mirror.mirrorId));
           });
         }
-        const turns = (await readLog()).turns.filter((t) => t.report.agentId === context.sessionId && t.agentId === context.agentId && t.lease.mirrorId === context.mirror.mirrorId);
+        const { mirrorWork } = context;
+        const latest = mirrorWork?.latest;
+        const fresh = await readLog();
+        if (latest) {
+          const remembered = resultOf(fresh, context.sessionId, latest.turnId);
+          if (remembered && !remembered.ending) remembered.ending = { type: "turn", ...latest };
+        }
+        const turns = fresh.turns.filter((t) => t.report.agentId === context.sessionId && t.agentId === context.agentId && t.lease.mirrorId === context.mirror.mirrorId);
         const completed: RemoteTurnEnd[] = [];
         for (const turn of turns) {
           if (turn.delivered) completed.push(turn.delivered);
-          else if (turn.ending) completed.push(await finish(context, turn.lease, turn.ending));
+          else if (turn.ending) completed.push(await finish(context, turn.lease, turn.ending,
+            !!(mirrorWork?.waiting || (latest && turn.ending.turnId !== latest.turnId))));
+        }
+        // 后台唤醒轮不带用户 prompt。掉线期间结束时，用 brain 持久化的真实轮次终态落账。
+        if (!afterArchive.released && latest && !mirrorWork?.waiting && !turns.some((t) => t.report.turnId === latest.turnId) &&
+            (turns.some((t) => leaseMatches(t.lease, afterArchive.lease)) || afterArchive.waiting)) {
+          completed.push(await finish(context, afterArchive.lease, { type: "turn", ...latest }));
         }
         return completed;
       });
     },
   };
+
+  function canArchive(log: Log, record: MirrorRecord, lease: MirrorLease) {
+    return leaseMatches(record.lease, lease) && !record.waiting && !record.dirty && !record.upload && !record.local &&
+      !log.prompts.some((p) => p.sessionId === record.sessionId && leaseMatches(p.lease, lease) && !p.receipt) &&
+      !log.turns.some((t) => t.report.agentId === record.sessionId && leaseMatches(t.lease, lease) && !t.delivered);
+  }
+
+  async function settleArchive(context: Context & { agentId: string }, lease: MirrorLease, options?: { probe?: true }) {
+    if (!options?.probe) await update((log) => { current(log, context, lease).archivePending = true; });
+    const released = await engine.archive(context, lease, context.agentId, options);
+    await update((log) => {
+      const row = current(log, context, lease);
+      delete row.archivePending;
+      if (released) {
+        row.released = true;
+        row.opened = false;
+        row.lease.generation++;
+      }
+    });
+    return released;
+  }
 
   return {
     barrier, abandonCreate,
@@ -400,24 +429,15 @@ export function createHandMirrorSessions(dir: string, access: {
       return log.prompts.some((p) => p.sessionId === context.sessionId && p.agentId === context.agentId && !p.receipt) ||
         log.turns.some((t) => t.report.agentId === context.sessionId && t.agentId === context.agentId && !t.delivered && t.report.turnId !== activeTurnId);
     },
-    async syncCommand(context: HandSessionContext & { agentId: string }, input: CommandSync): Promise<SyncReport> {
+    async syncManual(context: HandSessionContext & { agentId: string }, input: SyncInput) {
       const lease = { mirrorId: input.mirrorId, generation: input.generation };
       try {
         const record = current(await readLog(), context, lease);
-        const { report, dirty } = await treeSerial(record.tree, () => authorized(context, (live) => engine.sync(live, lease, input.direction)));
-        return boundedSyncReport(input.direction === "push" && dirty && report.status === "written_back"
-          ? { ...report, status: "failed", message: "Brain changes remain pending." } : report);
-      } catch (error) {
-        const known = mirrorErrorOf(error);
-        if (known) return failure(known);
-        throw error;
-      }
-    },
-    async syncManual(context: HandSessionContext & { agentId: string }, input: Extract<SyncInput, { reason: "manual" }>) {
-      const lease = { mirrorId: input.mirrorId, generation: input.generation };
-      try {
-        const record = current(await readLog(), context, lease);
-        return await treeSerial(record.tree, () => authorized(context, (live) => engine.manualSync(live, lease, input.sync)));
+        return await treeSerial(record.tree, () => authorized(context, async (live) => {
+          const fresh = current(await readLog(), live, lease);
+          if (fresh.released || fresh.archivePending) throw mirrorError("stale_generation", "The conversation mirror was archived or is being archived.");
+          return engine.manualSync(live, lease, input.sync);
+        }));
       } catch (error) {
         const known = mirrorErrorOf(error);
         if (!known) throw error;
@@ -426,64 +446,55 @@ export function createHandMirrorSessions(dir: string, access: {
     },
     allowed,
     async assertCanRemove(brainId: string, lease: MirrorLease) {
-      const record = (await readLog()).mirrors.find((row) => row.brainId === brainId && row.lease.mirrorId === lease.mirrorId);
-      if (record && (!leaseMatches(record.lease, lease) || record.writer || record.dirty || record.upload || record.local))
-        throw mirrorError("busy", "The hand still holds the mirror write lease or has pending writeback.");
+      const log = await readLog();
+      const record = log.mirrors.find((row) => row.brainId === brainId && row.lease.mirrorId === lease.mirrorId);
+      if (record && (record.archivePending || !canArchive(log, record, lease)))
+        throw mirrorError("busy", "The hand still has active mirror work or pending writeback.");
     },
-    /** 先记录清理原代次。无授权时取消同步，但不删除未写回或仍活跃的镜像。 */
+    async archive(sessionId: string, portFor: (brainId: string) => RemoteAgentPort | undefined, signal: AbortSignal, isArchived: () => Promise<boolean>) {
+      const old = (await readLog()).mirrors.find((r) => r.sessionId === sessionId);
+      if (!old) return;
+      await treeSerial(old.tree, async () => {
+        const log = await readLog();
+        const row = log.mirrors.find((r) => r.sessionId === sessionId);
+        if (!row?.agentId || row.released || !canArchive(log, row, row.lease)) return;
+        const port = portFor(row.brainId);
+        if (!port || port.signal.aborted || !await isArchived()) return;
+        const { lease } = row;
+        signal.throwIfAborted();
+        const context = { brainId: row.brainId, cwd: row.cwd, sessionId, agentId: row.agentId,
+          port, signal: AbortSignal.any([signal, port.signal]), env: {} };
+        await settleArchive(context, lease);
+      });
+    },
+    /** 撤销授权立即取消在途同步；只有已经确认干净且闲置的镜像可清理。 */
     async reconcile(ports: ReadonlyMap<string, RemoteAgentPort>, lifetime: AbortSignal) {
       lifetime.throwIfAborted();
       for (const operation of active) if (!allowed(operation.brainId, operation.cwd)) operation.stop.abort(unauthorized());
       for (const old of (await readLog()).mirrors) {
-        lifetime.throwIfAborted();
-        if (old.released) continue;
         const port = ports.get(old.brainId);
+        if (!port || port.signal.aborted || old.released) continue;
+        const signal = AbortSignal.any([port.signal, lifetime]);
+        const context = { brainId: old.brainId, cwd: old.cwd, sessionId: old.sessionId, port, signal, env: {} };
         if (allowed(old.brainId, old.cwd)) {
-          // 重载或取消后，尚未关联 agent 的初始写者不可能已有模型改动。续接原批次再释放，不耗着锁。
-          const { writer } = old;
-          if (writer && !writer.agentId && port && !port.signal.aborted) {
-            const signal = AbortSignal.any([port.signal, lifetime]);
-            const context = { brainId: old.brainId, cwd: old.cwd, sessionId: writer.sessionId, env: {}, port, signal };
-            if (!creating.has(reservation(context))) await treeSerial(old.tree, async () => {
-              const found = (await readLog()).mirrors.find((r) => leaseMatches(r.lease, old.lease));
-              if (!found || found.writer?.sessionId !== writer.sessionId || found.writer.agentId || creating.has(reservation(context))) return;
-              if (found.upload) await authorized(context, (live) => engine.recover(live, old.lease));
-              await update((log) => releaseWriter(log, current(log, context, old.lease)));
-            });
-          }
+          if (old.upload && !old.agentId && !initializing.has(old.sessionId)) await abandonCreate(context, port);
           continue;
         }
+        if (!old.agentId) continue;
+        const agentId = old.agentId;
         await treeSerial(old.tree, async () => {
-          const row = await update((log) => {
-            const record = log.mirrors.find((r) => leaseMatches(r.lease, old.lease));
-            if (!record || record.released || allowed(record.brainId, record.cwd)) return;
-            record.release = true;
-            if (record.opened || record.releaseGeneration === undefined) record.releaseGeneration = record.lease.generation;
-            releaseWriter(log, record);
-            return record;
-          });
-          if (!row || row.writer || !port || port.signal.aborted) return;
-          // 成功回执（含已不存在）才是删除证据。旧代请求被拒、掉线或没有回执，都保留基线和原租约。
-          const lease = { ...row.lease, generation: row.releaseGeneration! };
-          lifetime.throwIfAborted();
-          try { await remoteRequest(port, "mirror.release", lease, AbortSignal.any([port.signal, lifetime]), requestOptions); }
-          catch { return; }
-          await engine.forget(row.lease.mirrorId);
-          await update((log) => {
-            const record = log.mirrors.find((r) => leaseMatches(r.lease, row.lease));
-            if (record) {
-              record.release = false;
-              record.released = true;
-              record.opened = false;
-              delete record.releaseGeneration;
-              delete record.reopening;
-            }
-          });
+          signal.throwIfAborted();
+          if (allowed(old.brainId, old.cwd)) return;
+          const log = await readLog();
+          const row = current(log, { ...context, agentId }, old.lease);
+          if (!row.released && canArchive(log, row, old.lease)) await settleArchive({ ...context, agentId }, old.lease);
         });
       }
     },
     async list(agentId: string, cursor?: string) {
-      const all = (await readLog()).turns.filter((t) => t.report.agentId === agentId);
+      const log = await readLog();
+      const waiting = log.mirrors.some((row) => row.sessionId === agentId && row.waiting);
+      const all = log.turns.filter((t) => t.report.agentId === agentId && (!t.deferred || waiting && (!t.delivered || !!t.applied)));
       const offset = cursor === undefined ? all.length : all.findIndex((t) => t.report.turnId === cursor);
       if (offset < 0) return { turns: [] };
       const turns = all.slice(Math.max(0, offset - 50), offset).reverse().map(({ applied, report }) => {

@@ -181,7 +181,4 @@ test("空钩子：不处理镜像同步", async () => {
   assert.deepEqual(await noopHandSyncBarrier.recover({ ...session, activeTurnId: null }), []);
   assert.equal(await noopHandSyncBarrier.beforeTurnEnd({ ...session, ending: { type: "turn", turnId: "t", state: "completed" } }), undefined);
   assert.equal(await noopBrainSyncBarrier.placeMirror({ deviceId: "d", handCwd: "/repo", handPlatform: "darwin", mirror }), undefined);
-  const command = { agentId: "a", deviceId: "d", mirror, tool: "hand_bash" as const, input: {}, port, signal };
-  assert.equal(await noopBrainSyncBarrier.beforeHandCommand(command), undefined);
-  assert.equal(await noopBrainSyncBarrier.afterHandCommand({ ...command, result: { text: "", isError: false } }), undefined);
 });

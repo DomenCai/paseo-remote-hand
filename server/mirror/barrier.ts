@@ -1,13 +1,12 @@
-import type { HandToolName, HandToolResult } from "../../shared/hand-tools.ts";
 import type { MirrorCreate, MirrorIdentity, MirrorLease, MirrorSummary } from "../../shared/mirror.ts";
 import type { z } from "zod";
-import type { MirrorPromptIntent, MirrorPromptRejection, RemoteAgentPlatform, RemoteAgentPort, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
+import type { MirrorPromptIntent, MirrorPromptRejection, RemoteAgentPlatform, RemoteAgentPort, RemoteMirrorWork, RemoteTurnEnd, remoteAgentRequests } from "../../shared/remote-agent.ts";
 import { mirrorError } from "./sync/errors.ts";
 
 // 镜像会话的同步时机。调用点已经插在真实位置上，只对镜像会话调用，远程会话完全不经过这里：
 // - hand：server/provider/index.ts 的 createRemoteAgent（beforeCreate）、sendPrompt（beforePrompt）、
 //   事件流里一轮结束的事件交给宿主之前（beforeTurnEnd）。
-// - brain：server/brain/index.ts 的 agent.create 与 openHook（placeMirror）、MCP 工具调用外层（beforeHandCommand、afterHandCommand）。
+// - brain：server/brain/index.ts 的 agent.create 与 openHook（placeMirror）。
 // `agent.turn.before/after` 只是通知，挡不住 agent 开跑，所以不用它们。
 // brain 服务默认使用真实实现，空钩子供测试替换。hand 未接入镜像服务时使用空钩子，拒绝创建镜像。
 
@@ -34,13 +33,13 @@ export interface MirrorPromptKey { deviceId: string; agentId: string; clientMess
 export interface HandSyncBarrier {
   /**
    * createRemoteAgent 里、agent.create 之前。brain 已通过同版协议认证。
-   * 依次：核对授权（允许镜像 + 项目授权）→ 拿写锁 → 首次同步完成，返回要放进 agent.create 的镜像字段。
+   * 依次：核对授权（允许镜像 + 项目授权）→ 建立会话身份 → 首次同步完成，返回要放进 agent.create 的镜像字段。
    * 返回 undefined 表示这个版本不支持镜像；失败时抛 formatMirrorError 格式的错误，不降级成远程模式。
    */
   beforeCreate(context: HandSessionContext): Promise<MirrorCreate | undefined>;
   /**
    * mirror.prompt 之前，含第一轮（firstTurn 为 true，此时刚做完首次同步）。
-   * start 拿锁/续用并按需拉取；append 沿用租约，turnId 只是 hand 当时观察到的活跃轮次。
+   * start 在开始新工作时拉取；append 或等待后台任务时沿用租约。turnId 只是 hand 当时观察到的活跃轮次。
    * hand 等已经在做的轮末写回，不等模型轮次结束；宿主按实际受理时刻 steer 或开新轮。
    * 返回前按 clientMessageId 持久化待确认提示。prependText 可附上上一轮冲突说明。
    * 未准备好则抛错或返回 undefined，不能留下待确认意图。
@@ -56,9 +55,9 @@ export interface HandSyncBarrier {
    * 返回已处理的结束事件（含写回失败需改报 failed 的事件）；尚活跃的轮次只保留记录。
    * activeTurnId 只是查询线索，若没有该轮终态证据则保留 pending、不返回结束事件。
    * 只把可重试的错误抛给调用方；不能依赖事件流重放 turn_completed。 */
-  recover(context: MirrorSession & { activeTurnId: string | null }): Promise<readonly RemoteTurnEnd[]>;
+  recover(context: MirrorSession & { activeTurnId: string | null; mirrorWork?: RemoteMirrorWork }): Promise<readonly RemoteTurnEnd[]>;
   /**
-   * brain 报告一轮结束（completed、failed、canceled）后、交给 hand 的界面之前：先写回，再报告结束。
+   * brain 报告一轮结束后：后台任务或交回仍未结束时直接报告父轮终态；最后一轮先写回。
    * 返回 error 时这一轮以 failed 报告，文案应写明「模型已经完成，不要重跑，先处理写回」。
    * 写回前先持久化终态。抛出可重试错误时不交付事件；下次由 recover 按记录续接。
    */
@@ -82,33 +81,12 @@ export interface BrainSyncBarrier {
    * 返回 undefined 表示这个版本不支持镜像，agent.create 报 mirror.unsupported。
    */
   placeMirror(owner: BrainMirrorOwner): Promise<{ cwd: string; project: string; context: string } | undefined>;
-  /** 创建、开新轮和命令前读当前租约；由 mirror.open 更新，不缓存进 owner/MCP lease。 */
+  /** 创建、开新轮和显式同步前读当前租约；由 mirror.open 更新，不缓存进 owner/MCP lease。 */
   currentLease(context: { deviceId: string; mirror: MirrorIdentity; signal: AbortSignal }): Promise<MirrorLease>;
   /** 只读已确认的拒绝；同一提示重查时返回原错误，不再次受理。 */
   readPromptRejection(key: MirrorPromptKey): Promise<MirrorPromptRejection | undefined>;
   /** 确定未调用宿主发送时，在回执前持久保存。与链路的取消无关；不保存提示内容。 */
   recordPromptRejection(key: MirrorPromptKey, error: MirrorPromptRejection): Promise<void>;
-  /**
-   * 镜像会话里 hand_bash、hand_paseo 执行之前（brain MCP 的工具调用外层）。按工具和参数决定是否先推：
-   * hand_bash 总是推；hand_paseo 用 classifyPaseoArgs 判断。返回 error 时不执行工具，把它作为工具错误交给模型。
-   */
-  beforeHandCommand(context: BrainCommandContext): Promise<{ error: string } | undefined>;
-  /** 工具返回之后（包括失败），按需拉。返回 appendText 时附在工具结果正文后面。不会在取消时调用。 */
-  afterHandCommand(context: BrainCommandContext & { result: HandToolResult }): Promise<{ appendText?: string } | undefined>;
-}
-
-export interface BrainCommandContext {
-  agentId: string;
-  deviceId: string;
-  /** brain 调用工具时观察到的轮次，用于归集前推文件。 */
-  turnId?: string;
-  /** 同一次工具执行的前后钩子复用同一份租约；过期时 hand 必须拒绝。 */
-  mirror: MirrorLease;
-  tool: Extract<HandToolName, "hand_bash" | "hand_paseo">;
-  /** 模型给的原始参数，尚未校验。 */
-  input: unknown;
-  port: RemoteAgentPort;
-  signal: AbortSignal;
 }
 
 export const noopHandSyncBarrier: HandSyncBarrier = {
@@ -124,6 +102,4 @@ export const noopBrainSyncBarrier: BrainSyncBarrier = {
   async currentLease() { throw mirrorError("unsupported", "This brain does not support mirror sessions yet."); },
   async readPromptRejection() { return undefined; },
   async recordPromptRejection() { throw mirrorError("unsupported", "Mirror prompt rejection storage is not installed."); },
-  async beforeHandCommand() { return undefined; },
-  async afterHandCommand() { return undefined; },
 };

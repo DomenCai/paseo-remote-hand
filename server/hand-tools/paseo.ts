@@ -10,7 +10,6 @@ import { runCommands } from "./shell.ts";
 export interface PaseoCommand {
   /** 规范化后的子命令，例如 "run"、"wait"、"provider ls"。 */
   subcommand: string;
-  sync: { pushBefore: boolean; pullAfter: boolean };
   /** CLI 会读的文件或目录；受限档下逐项授权。 */
   paths: string[];
 }
@@ -40,7 +39,6 @@ const providerOptions = new Map<string, { flags?: string[] }>([
 ]);
 
 const daemonSelectors = new Set(["--host", "--home"]);
-const printOnly = new Set(["-h", "--help", "-v", "--version"]);
 const displayArg = (value: string) => JSON.stringify(value.slice(0, 60));
 
 function parsePaseoArgs(args: readonly string[]) {
@@ -82,15 +80,10 @@ function parsePaseoArgs(args: readonly string[]) {
     if (args[i].startsWith("-") && args[i] !== "-") readOption(options);
     else i++;
   }
-  const onlyPrints = [...flags].some((flag) => printOnly.has(flag));
-  const pushBefore = !onlyPrints && (subcommand === "run" || subcommand === "send");
-  const pullAfter = !onlyPrints && (subcommand === "wait"
-    || (subcommand === "run" && !runNoWait.some((flag) => flags.has(flag)))
-    || (subcommand === "send" && !flags.has("--no-wait")));
-  return { command: { subcommand, sync: { pushBefore, pullAfter }, paths }, flags };
+  return { command: { subcommand, paths }, flags };
 }
 
-/** 同一份纯解析规则供 hand 执行和 brain 的同步钩子使用。 */
+/** 返回通过 hand Paseo 参数校验的子命令和路径。 */
 export function classifyPaseoArgs(args: readonly string[]): PaseoCommand {
   return parsePaseoArgs(args).command;
 }

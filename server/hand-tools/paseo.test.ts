@@ -8,28 +8,28 @@ import { classifyPaseoArgs } from "./paseo.ts";
 
 const windows = process.platform === "win32";
 
-test("classifies allowed Paseo commands and their sync requirements", () => {
-  const cases: [string[], string, boolean, boolean][] = [
-    [["run", "task"], "run", true, true],
-    [["run", "--no-wait", "task"], "run", true, false],
-    [["run", "-d", "task"], "run", true, false],
-    [["run", "--background", "task"], "run", true, false],
-    [["run", "--detach", "task"], "run", true, false],
-    [["run", "--title", "--no-wait", "task"], "run", true, true],
-    [["run", "--", "--no-wait"], "run", true, true],
-    [["run", "--help"], "run", false, false],
-    [["send", "id", "task"], "send", true, true],
-    [["send", "id", "task", "--no-wait"], "send", true, false],
-    [["send", "id", "--prompt=--no-wait"], "send", true, true],
-    [["wait", "id", "--timeout=2"], "wait", false, true],
-    [["logs", "id", "-f"], "logs", false, false],
-    [["inspect", "id", "--json"], "inspect", false, false],
-    [["-o", "json", "ls", "--label", "job=lint"], "ls", false, false],
-    [["provider", "ls", "--json"], "provider ls", false, false],
-    [["provider", "models", "codex", "--thinking"], "provider models", false, false],
+test("classifies allowed Paseo commands", () => {
+  const cases: [string[], string][] = [
+    [["run", "task"], "run"],
+    [["run", "--no-wait", "task"], "run"],
+    [["run", "-d", "task"], "run"],
+    [["run", "--background", "task"], "run"],
+    [["run", "--detach", "task"], "run"],
+    [["run", "--title", "--no-wait", "task"], "run"],
+    [["run", "--", "--no-wait"], "run"],
+    [["run", "--help"], "run"],
+    [["send", "id", "task"], "send"],
+    [["send", "id", "task", "--no-wait"], "send"],
+    [["send", "id", "--prompt=--no-wait"], "send"],
+    [["wait", "id", "--timeout=2"], "wait"],
+    [["logs", "id", "-f"], "logs"],
+    [["inspect", "id", "--json"], "inspect"],
+    [["-o", "json", "ls", "--label", "job=lint"], "ls"],
+    [["provider", "ls", "--json"], "provider ls"],
+    [["provider", "models", "codex", "--thinking"], "provider models"],
   ];
-  for (const [args, subcommand, pushBefore, pullAfter] of cases) {
-    assert.deepEqual(classifyPaseoArgs(args), { subcommand, sync: { pushBefore, pullAfter }, paths: [] }, JSON.stringify(args));
+  for (const [args, subcommand] of cases) {
+    assert.deepEqual(classifyPaseoArgs(args), { subcommand, paths: [] }, JSON.stringify(args));
   }
 });
 

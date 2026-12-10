@@ -9,7 +9,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { MIRROR_LIMITS } from "../../shared/mirror.ts";
 import { writebacks } from "../../shared/settings.ts";
-import type { RemoteAgentPort } from "../../shared/remote-agent.ts";
+import type { RemoteAgentPort, RemoteMirrorWork } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
 import { openBaselineStore } from "../mirror/sync/baseline.ts";
@@ -35,6 +35,9 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
   const cwd = path.join(dir, "project");
   const brainHome = path.join(dir, "brain");
   const handDir = path.join(dir, "hand");
+  const cli = path.join(dir, "bin");
+  await mkdir(cli);
+  await writeFile(path.join(cli, "paseo"), "#!/bin/sh\nprintf 'fixture Paseo CLI: %s\\n' \"$*\"\n", { mode: 0o755 });
   await mkdir(cwd);
   function git(...args: string[]) { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
   git("init", "-b", "main");
@@ -94,7 +97,7 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
       const events: ProviderEvent[] = [];
       connection.onEvent((e) => events.push(e));
       const find = <K extends ProviderEvent["type"]>(type: K) => events.filter((e): e is Extract<ProviderEvent, { type: K }> => e.type === type);
-      await connection.send({ type: "session.open", requestId: "open", sessionId: id, history: "skip", config: { cwd: root, model: "claude-sub/claude/sonnet", env: { PASEO_AGENT_ID: agentId } }, persistence });
+      await connection.send({ type: "session.open", requestId: "open", sessionId: id, history: "skip", config: { cwd: root, model: "claude-sub/claude/sonnet", env: { PASEO_AGENT_ID: agentId, PATH: [cli, process.env.PATH].join(path.delimiter) } }, persistence });
       await eventually(() => find("session.ready")[0] ?? find("request.failed")[0], "Open ready").then((e) => assert.equal(e.type, "session.ready"));
       const status = watchSessionConnection(hand, fake.api, agentId);
       t.after(status.close);
@@ -147,7 +150,7 @@ function failed(result: { type: string; error?: { message: string } }, pattern: 
   assert.match(result.error!.message, pattern);
 }
 
-test("真实镜像回环：首次拉取、命令前写回/后拉取、轮末写回、释放后拒绝旧代次", { timeout: 12000 }, async (t) => {
+test("首次拉取、显式按路径同步与正常轮末写回；命令不推拉别的文件", { timeout: 12000 }, async (t) => {
   const c = await setup(t);
   const hand = c.buildHand();
   const session = await hand.open();
@@ -161,18 +164,26 @@ test("真实镜像回环：首次拉取、命令前写回/后拉取、轮末写�
   assert.equal(await awaitFile(c.brainPath("AGENTS.md")), "fixture context");
   for (const p of [".git", ".claude/settings.json", ".codex/config.toml", ".mcp.json"]) await assert.rejects(readFile(c.brainPath(p)), { code: "ENOENT" });
   assert.match(c.record().opts.config.systemPrompt!, /exec_config.*3/);
-  const busy = await hand.open(undefined, "rival", path.join(c.cwd, ".claude"));
-  failed(await busy.prompt("cannot-start"), /mirror\.busy/);
-  await writeFile(c.brainPath("base"), "brain edited");
+  await mkdir(c.brainPath("frontend"));
+  await mkdir(c.brainPath("backend"));
+  await writeFile(c.brainPath("frontend/input"), "frontend source");
+  await writeFile(c.brainPath("backend/private"), "backend draft");
   const client = await c.mcp();
-  const bash = await client.callTool({ name: "hand_bash", arguments: { command: "test \"$(cat base)\" = 'brain edited' && printf from-command > hand-generated" } });
+  assert.equal((await handSync(client, "push", ["frontend/"])).isError, false);
+  const opened = c.initial.opened.filter((method) => method === "mirror.sync").length;
+  const bash = await client.callTool({ name: "hand_bash", arguments: { command: "test -f frontend/input && test ! -e backend/private && printf from-command > frontend/generated" } });
   assert.ok(!bash.isError, JSON.stringify(bash));
-  assert.equal(await awaitFile(c.brainPath("hand-generated")), "from-command");
+  assert.equal((await client.callTool({ name: "hand_paseo", arguments: { args: ["wait", "fixture-child"] } })).isError, false);
+  assert.equal(c.initial.opened.filter((method) => method === "mirror.sync").length, opened);
+  await assert.rejects(readFile(c.brainPath("frontend/generated")), { code: "ENOENT" });
+  await assert.rejects(readFile(path.join(c.cwd, "backend/private")), { code: "ENOENT" });
+  assert.equal((await handSync(client, "pull", ["frontend/generated"])).isError, false);
+  assert.equal(await readFile(c.brainPath("frontend/generated"), "utf8"), "from-command");
   await writeFile(c.brainPath("base"), "brain changed twice");
   await writeFile(c.brainPath("manual"), "manual push");
   assert.equal((await handSync(client, "push")).isError, false);
   assert.deepEqual((await hand.mirrors.list(session.id)).turns[0].appliedFiles,
-    { paths: ["base", "manual"], total: 2 });
+    { paths: ["frontend/input", "backend/private", "base", "manual"], total: 4 });
   await writeFile(c.brainPath("tail"), "brain final");
   await c.record().finish("completed");
   assert.equal((await session.ended(first)).state, "completed");
@@ -180,17 +191,107 @@ test("真实镜像回环：首次拉取、命令前写回/后拉取、轮末写�
   assert.equal(c.git("diff", "--cached"), "");
   assert.deepEqual((await hand.mirrors.list(session.id)).turns.map(({ status, modelState }) => [status, modelState]), [["written_back", "ended"]]);
   const page = writebacks.list.output.parse(await hand.mirrors.list(session.id));
-  assert.deepEqual(page.turns[0].appliedFiles, { paths: ["base", "manual", "tail"], total: 3 });
+  assert.deepEqual(page.turns[0].appliedFiles, { paths: ["frontend/input", "backend/private", "base", "manual", "tail"], total: 5 });
   const second = turnId(await session.prompt("two"));
   const results = [];
-  for await (const event of c.initial.brain.open("mirror.sync", { agentId: c.record().handle.id, ...c.identity(), generation: 1, reason: "before_command", direction: "push" })) results.push(event);
-  assert.match(JSON.stringify(results), /stale_generation/);
-  await assert.rejects(remoteRequest(c.port(), "mirror.release", { ...c.identity(), generation: 1 }, never), /stale_generation/);
+  for await (const event of c.initial.brain.open("mirror.sync", { agentId: c.record().handle.id, ...c.identity(), generation: 1, reason: "manual", sync: { op: "status" } })) results.push(event);
+  assert.equal((results[0] as { isError?: boolean }).isError, false);
   await c.record().finish("completed");
   await session.ended(second);
 });
 
-test("命令前冲突不执行；轮末冲突保留 hand，下一轮注入差异说明", { timeout: 10000 }, async (t) => {
+test("同工作树并行会话各有基线：批次冲突不覆盖另一会话，也不写入同批其他路径", { timeout: 15000 }, async (t) => {
+  const c = await setup(t);
+  const h = c.buildHand();
+  const a = await h.open(undefined, "frontend", c.cwd, "owner-a");
+  const first = turnId(await a.prompt("a-start"));
+  await a.started(first);
+  const aRecord = c.record();
+  await writeFile(c.brainPath("base"), "A edits the shared path");
+  await writeFile(c.brainPath("a-only"), "A draft");
+
+  const b = await h.open(undefined, "backend", c.cwd, "owner-b");
+  const second = turnId(await b.prompt("b-start"));
+  await b.started(second);
+  const bRecord = [...c.fake.records.values()].find((record) => record !== aRecord)!;
+  const bPath = (relative: string) => path.join(bRecord.snapshot().cwd, relative);
+  assert.notEqual(aRecord.snapshot().cwd, bRecord.snapshot().cwd);
+  assert.equal(await readFile(bPath("base"), "utf8"), "uncommitted");
+  await assert.rejects(readFile(bPath("a-only")), { code: "ENOENT" });
+  await writeFile(bPath("base"), "B edits the shared path");
+  await writeFile(bPath("b-only"), "B output");
+
+  const [aTools, bTools] = await Promise.all([c.mcp(aRecord.launch), c.mcp(bRecord.launch)]);
+  const forged = [];
+  for await (const event of c.initial.brain.open("mirror.sync", { agentId: bRecord.handle.id, ...c.identity(), generation: 1, reason: "manual", sync: { op: "push" } })) forged.push(event);
+  assert.match(JSON.stringify(forged), /No matching hand mirror session/);
+  assert.equal((await handSync(aTools, "push", ["base"])).isError, false);
+  assert.match((await handSync(bTools, "push", ["base", "b-only"])).text, /Conflicts.*base/);
+  assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "A edits the shared path");
+  assert.equal(await readFile(bPath("base"), "utf8"), "B edits the shared path");
+  await assert.rejects(readFile(path.join(c.cwd, "b-only")), { code: "ENOENT" });
+  const [pushA, pushB] = await Promise.all([handSync(aTools, "push", ["a-only"]), handSync(bTools, "push", ["b-only"])]);
+  assert.equal(pushA.isError, false);
+  assert.equal(pushB.isError, false);
+  assert.equal(await readFile(path.join(c.cwd, "a-only"), "utf8"), "A draft");
+  assert.equal(await readFile(path.join(c.cwd, "b-only"), "utf8"), "B output");
+  await writeFile(c.brainPath("still-private"), "A remembers");
+  await a.connection.send({ type: "session.close", requestId: "close-a-handle", sessionId: a.id });
+  const reopened = await h.open(a.persistence(), "frontend-reopened", c.cwd, "owner-a");
+  assert.equal(c.fake.records.size, 2);
+  assert.equal(await readFile(c.brainPath("still-private"), "utf8"), "A remembers");
+  assert.equal((await handSync(await c.mcp(aRecord.launch), "status")).isError, false);
+  await aRecord.finish("completed");
+  await bRecord.finish("completed");
+  assert.equal((await reopened.ended(first)).state, "completed");
+  assert.equal((await b.ended(second)).state, "failed");
+});
+
+test("后台等待和断线错过末次自主轮：只在最终主轮结束后写回", { timeout: 15000 }, async (t) => {
+  let waiting = true;
+  let latest: RemoteMirrorWork["latest"];
+  const c = await setup(t, { handPort: (port) => ({ ...port, async *open(method, params, signal) {
+    for await (const raw of port.open(method, params, signal)) {
+      const event = raw as { type: string; state?: string };
+      if (method === "agent.events" && (event.type === "ready" || (event.type === "turn" && event.state !== "started"))) {
+        yield { ...raw as object, mirrorWork: { waiting, ...(latest && { latest }) } } as typeof raw;
+      } else yield raw;
+    }
+  } }) });
+  const h = c.buildHand();
+  const s = await h.open();
+  const parent = turnId(await s.prompt("delegate"));
+  await s.started(parent);
+  await writeFile(c.brainPath("base"), "parent draft");
+  await c.record().finish("completed");
+  assert.equal((await s.ended(parent)).state, "completed");
+  const client = await c.mcp();
+  assert.equal((await handSync(client, "status")).isError, false);
+  assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "uncommitted");
+  const intermediate = c.record().startAutonomous();
+  await s.started(intermediate);
+  await writeFile(c.brainPath("base"), "intermediate handback");
+  await c.record().finish("completed");
+  await s.ended(intermediate);
+  c.initial.disconnect();
+  c.pair();
+  await s.status.waitFor("connected"); // 末个子任务已结束、父 Claude 尚未完成，ready 仍不写回。
+  assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "uncommitted");
+  c.port().signal.throwIfAborted();
+  const final = c.record().startAutonomous();
+  await s.started(final);
+  await writeFile(c.brainPath("base"), "final handback");
+  latest = { turnId: final, state: "completed" };
+  waiting = false;
+  await c.record().finish("completed", { silent: true });
+  // 错过真实事件也能从重连快照中的持久父轮结果收尾，不需要补发用户提示。
+  const reopened = await h.open(s.persistence(), "recovered", c.cwd, s.id);
+  assert.equal((await reopened.ended(final)).state, "completed");
+  assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "final handback");
+  assert.equal((await h.mirrors.list(s.id)).turns[0].turnId, final);
+});
+
+test("命令可在同步冲突时运行；轮末冲突保留 hand，下一轮注入差异说明", { timeout: 10000 }, async (t) => {
   const c = await setup(t);
   const hand = c.buildHand();
   const s = await hand.open();
@@ -198,10 +299,10 @@ test("命令前冲突不执行；轮末冲突保留 hand，下一轮注入差异
   await writeFile(c.brainPath("base"), "brain differs");
   await writeFile(path.join(c.cwd, "base"), "user differs");
   const client = await c.mcp();
-  const bash = await client.callTool({ name: "hand_bash", arguments: { command: "touch should-not-run" } });
-  assert.ok(bash.isError);
-  assert.match(JSON.stringify(bash), /Conflicting paths/);
-  await assert.rejects(readFile(path.join(c.cwd, "should-not-run")), { code: "ENOENT" });
+  assert.equal((await handSync(client, "push", ["base"])).isError, true);
+  const bash = await client.callTool({ name: "hand_bash", arguments: { command: "printf ran > hand-command" } });
+  assert.equal(bash.isError, false);
+  assert.equal(await readFile(path.join(c.cwd, "hand-command"), "utf8"), "ran");
   await c.record().finish("completed");
   const ended = await s.ended(first);
   assert.equal(ended.state, "failed");
@@ -361,7 +462,7 @@ test("not_sent 收尾落盘失败，断线仍重试，不查远端或重发该�
   const s = await hand.open();
   failed(await s.prompt("oversized"), /未发送/);
   await settled.promise;
-  const state = JSON.parse(await readFile(path.join(c.handDir, "mirrors.json"), "utf8"));
+  const state = JSON.parse(await readFile(path.join(c.handDir, "mirrors-v3.json"), "utf8"));
   assert.equal(state.prompts[0].receipt.type, "not_sent");
   assert.equal(state.mirrors[0].writer, undefined);
   assert.equal(attempts, 1);
@@ -388,7 +489,7 @@ test("主日志收尾失败后重载，独立 not_sent 证据关闭意图而不�
     barrier.afterPrompt = async (ctx) => {
       if (!first) { await stopped.promise; throw new Error("old plugin stopped"); }
       first = false;
-      const file = path.join(c.handDir, "mirrors.json");
+      const file = path.join(c.handDir, "mirrors-v3.json");
       const saved = await readFile(file);
       await writeFile(file, "broken during finalization");
       try { await after(ctx); }
@@ -402,13 +503,13 @@ test("主日志收尾失败后重载，独立 not_sent 证据关闭意图而不�
   c.pair();
   const fresh = c.buildHand();
   await fresh.open(s.persistence());
-  const stored = JSON.parse(await readFile(path.join(c.handDir, "mirrors.json"), "utf8"));
+  const stored = JSON.parse(await readFile(path.join(c.handDir, "mirrors-v3.json"), "utf8"));
   assert.equal(stored.prompts[0].receipt.type, "not_sent");
   assert.equal(stored.mirrors[0].writer, undefined);
   assert.equal(statusQueries, 0);
 });
 
-test("首次同步可以在 brain agent 建立前停止；后续会话仍可拿锁", { timeout: 10000 }, async (t) => {
+test("首次同步可以在 brain agent 建立前停止；其他会话可以独立创建", { timeout: 10000 }, async (t) => {
   const entered = latch();
   let cancel = true;
   const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
@@ -431,7 +532,7 @@ test("首次同步可以在 brain agent 建立前停止；后续会话仍可拿�
 });
 
 for (const methodToCancel of ["mirror.batch", "mirror.apply"] as const) {
-  test(`首次同步在 ${methodToCancel} 发出前取消：关闭未发送的批次并在原连接释放锁`, { timeout: 10000 }, async (t) => {
+  test(`首次同步在 ${methodToCancel} 发出前取消：关闭未发送的批次`, { timeout: 10000 }, async (t) => {
     const entered = latch();
     let stopBeforeSend = true, sent = 0;
     const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
@@ -448,13 +549,13 @@ for (const methodToCancel of ["mirror.batch", "mirror.apply"] as const) {
     const s = await h.open();
     const prompt = s.prompt("cancel-with-batch");
     await entered.promise;
-    const logPath = path.join(c.handDir, "mirrors.json");
+    const logPath = path.join(c.handDir, "mirrors-v3.json");
     assert.ok(JSON.parse(await readFile(logPath, "utf8")).mirrors[0].upload);
     await s.connection.send({ type: "session.interrupt", sessionId: s.id, requestId: "interrupt" });
     failed(await prompt, /取消|cancel/i);
     const [row] = JSON.parse(await readFile(logPath, "utf8")).mirrors;
     assert.equal(row.upload, undefined);
-    assert.equal(row.writer, undefined);
+    assert.equal(row.agentId, undefined);
     assert.equal(sent, 0);
     assert.equal(c.fake.records.size, 0);
     stopBeforeSend = false;
@@ -463,7 +564,7 @@ for (const methodToCancel of ["mirror.batch", "mirror.apply"] as const) {
   });
 }
 
-test("首次同步取消时若 apply 已完成，在线查询原批次并释放锁", { timeout: 10000 }, async (t) => {
+test("首次同步取消时若 apply 已完成，在线查询原批次", { timeout: 10000 }, async (t) => {
   const applied = latch();
   let holdReceipt = true, sent = 0, confirmations = 0;
   const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
@@ -488,8 +589,8 @@ test("首次同步取消时若 apply 已完成，在线查询原批次并释放�
   assert.equal(confirmations, 1);
   assert.equal(c.fake.records.size, 0);
   holdReceipt = false;
-  turnId(await (await h.open(undefined, "replacement")).prompt("no-reconnect"));
-  assert.equal(sent, 1, "已应用批次不应重交");
+  turnId(await s.prompt("no-reconnect"));
+  assert.equal(sent, 1, "同一会话的已应用批次不应重交");
   assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
 });
 
@@ -589,13 +690,15 @@ test("离线撤销后，只清理原代次的已写回镜像", { timeout: 12000 
   c.initial.disconnect();
   c.revoke();
   assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
-  let release: unknown;
+  let release: { mirrorId?: string; generation?: number } | undefined;
   c.pair((port) => ({ ...port, async request(method, params, signal, options) {
     const result = await port.request(method, params, signal, options);
-    if (method === "mirror.release") release = params;
+    if (method === "mirror.archive") release = params as typeof release;
     return result;
   } }));
-  assert.deepEqual(await eventually(() => release, "released saved generation on reconnect"), { ...c.identity(), generation: 1 });
+  const request = await eventually(() => release, "released saved generation on reconnect");
+  assert.equal(request.mirrorId, c.identity().mirrorId);
+  assert.equal(request.generation, 1);
   await assert.rejects(readFile(c.brainPath("base")), { code: "ENOENT" });
   assert.equal((await h.mirrors.list(s.id)).turns[0].status, "written_back");
 });
@@ -631,7 +734,7 @@ test("在 brain 按来源管理本机镜像：阻止活跃会话和租约，移�
   holdDownload = true;
   await c.record().finish("completed");
   await entered.promise;
-  try { await assert.rejects(remove(), /holds the mirror write lease/); }
+  try { await assert.rejects(remove(), /active mirror work or pending writeback/); }
   finally { resume.resolve(); }
   assert.equal((await s.ended(first)).state, "completed");
   assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "changed before writeback");
@@ -709,7 +812,7 @@ for (const deletedOnBrain of [false, true]) {
     const cleanup = latch();
     let releases = 0, created: boolean | undefined;
     const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
-      if (method === "mirror.release") {
+      if (method === "mirror.archive" && !(params as { probe?: boolean }).probe) {
         releases++;
         if (deletedOnBrain) await port.request(method, params, signal, options);
         cleanup.resolve();
@@ -747,23 +850,24 @@ for (const deletedOnBrain of [false, true]) {
     const h = c.buildHand();
     const reopened = await h.open(persistence);
     const turn = turnId(await reopened.prompt("after-revoke"));
-    assert.equal(created, deletedOnBrain);
+    assert.equal(created, true); // fixture 仅重新 open 已确认删除的镜像；未删除时保留首次 open 的回执。
     assert.equal(releases, 1, "重新授权不能补删旧镜像");
     await c.record().finish("completed");
     assert.equal((await reopened.ended(turn)).state, "completed");
-    const [row] = JSON.parse(await readFile(path.join(c.handDir, "mirrors.json"), "utf8")).mirrors;
+    const [row] = JSON.parse(await readFile(path.join(c.handDir, "mirrors-v3.json"), "utf8")).mirrors;
     if (deletedOnBrain) {
       assert.equal(await awaitFile(path.join(c.cwd, "base")), "uncommitted");
       assert.equal(await awaitFile(c.brainPath("base")), "uncommitted");
       await assert.rejects(readFile(c.brainPath("local-only.txt")), { code: "ENOENT" });
       assert.equal((await baseline.load(mirrorId))!.included, undefined);
-      assert.equal(row.release, false);
+      assert.equal(row.archivePending, undefined);
+      assert.equal(row.lease.generation, 2);
     } else {
       assert.equal(await readFile(c.brainPath("local-only.txt"), "utf8"), "approved only in the current mirror");
       await assert.rejects(readFile(path.join(c.cwd, "base")), { code: "ENOENT" });
       await assert.rejects(readFile(c.brainPath("base")), { code: "ENOENT" });
-      assert.equal(row.release, true);
-      assert.equal(row.releaseGeneration, 1);
+      assert.equal(row.archivePending, undefined);
+      assert.equal(row.lease.generation, 1);
     }
   });
 }
@@ -941,7 +1045,7 @@ test("hand_sync 显式目录只纳入有界的安全文本，报告未拉取项"
   await s.ended(turn);
 });
 
-test("hand_sync 等待正在进行的轮末写回，然后拒绝已释放的租约", { timeout: 15000 }, async (t) => {
+test("hand_sync 串行等候轮末写回，父轮结束不会使同一会话失去权限", { timeout: 15000 }, async (t) => {
   const downloading = latch(), resume = latch();
   t.after(resume.resolve);
   const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
@@ -960,7 +1064,7 @@ test("hand_sync 等待正在进行的轮末写回，然后拒绝已释放的租�
   assert.equal(answered, false);
   resume.resolve();
   assert.equal((await s.ended(turn)).state, "completed");
-  assert.match((await status).text, /stale_generation.*turn may have finished/);
+  assert.equal((await status).isError, false);
   assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "last edit");
 });
 

@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { HAND_COMMAND_TOOLS, handTools, handToolSet, LEGACY_HAND_TOOLS } from "../shared/hand-tools.ts";
+import { handTools, handToolSet, LEGACY_HAND_TOOLS } from "../shared/hand-tools.ts";
 import { remoteAgentRequests, remoteAgentStreams, remoteToolEvents } from "../shared/remote-agent.ts";
 import { BrainSchema, brains, handProviderId, isHandProviderId, mirrorProviderId } from "../shared/settings.ts";
 import { HandService } from "./hand.ts";
@@ -16,7 +16,6 @@ test("工具集按模式固定，旧会话缺快照仍使用原来的六个工�
   assert.deepEqual(LEGACY_HAND_TOOLS, ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash"]);
   assert.deepEqual(handToolSet("remote"), [...LEGACY_HAND_TOOLS, "hand_paseo", "hand_view"]);
   assert.deepEqual(handToolSet("mirror"), ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view", "hand_sync"]);
-  assert.deepEqual([...HAND_COMMAND_TOOLS].sort(), ["hand_bash", "hand_paseo"]);
 });
 
 test("hand_paseo、hand_view 的输入是严格的", () => {

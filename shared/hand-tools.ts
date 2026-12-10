@@ -112,7 +112,7 @@ export const handTools = {
   },
   hand_sync: {
     name: "hand_sync",
-    description: "Inspect or synchronize the current mirror. status lists changes; diff with one project-relative file shows current -hand/+brain lines. Neither changes files. Pull (hand to brain) or push (brain to hand) stops for conflicts. To resolve a conflict, inspect diff first. Only pull with force:true and one conflicted file explicitly discards the brain version; then edit and push normally. Scoped pull can include ignored generated text. Pull after a hand_paseo --no-wait agent changes files; hand_paseo wait already pulls.",
+    description: "Inspect or synchronize the current mirror. status lists changes; diff with one project-relative file shows current -hand/+brain lines. Neither changes files. Pull (hand to brain) or push (brain to hand) stops for conflicts. To resolve a conflict, inspect diff first. Only pull with force:true and one conflicted file explicitly discards the brain version; then edit and push normally. Scoped pull can include ignored generated text. Run an explicit push before a command that needs mirror edits and an explicit pull for command or hand_paseo outputs.",
     input: HandSyncInputSchema,
   },
 } as const;
@@ -207,4 +207,3 @@ export function handToolSet(mode: SessionMode): HandToolName[] {
 }
 
 /** 会在 hand 上执行命令的工具。镜像会话里，brain 在它们前后请 hand 同步。 */
-export const HAND_COMMAND_TOOLS: ReadonlySet<HandToolName> = new Set(["hand_bash", "hand_paseo"]);

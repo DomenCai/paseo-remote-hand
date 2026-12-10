@@ -59,6 +59,13 @@ const subagent = z.strictObject({
 });
 export type RemoteSubagent = z.infer<typeof subagent>;
 
+const mirrorWorkEndSchema = z.strictObject({ turnId: id, state: z.enum(["completed", "failed", "canceled"]) });
+export const remoteMirrorWorkSchema = z.strictObject({
+  waiting: z.boolean(),
+  latest: mirrorWorkEndSchema.optional(),
+});
+export type RemoteMirrorWork = z.infer<typeof remoteMirrorWorkSchema>;
+
 export const remoteAgentEvents = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("subagents"), children: z.array(subagent) }),
   z.strictObject({ type: z.literal("subagent_timeline"), childId: id, epoch: id, revision: z.int().nonnegative(), item: remoteAgentObject, timestamp: id }),
@@ -67,12 +74,12 @@ export const remoteAgentEvents = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("checkpoint"), cursor: remoteAgentCursor }),
   z.strictObject({
     type: z.literal("turn"), turnId: id, state: z.enum(["started", "completed", "failed", "canceled"]),
-    error: error.optional(), usage: usage.optional(),
+    error: error.optional(), usage: usage.optional(), mirrorWork: remoteMirrorWorkSchema.optional(),
     metrics: z.array(z.strictObject({ label: z.string(), value: z.string(), tone: z.enum(["default", "ok", "warning", "danger"]).optional() })).optional(),
   }),
   z.strictObject({ type: z.literal("permissions"), requests: z.array(remoteAgentObject) }),
   z.strictObject({
-    type: z.literal("ready"), activeTurnId: id.nullable(), error: error.optional(), usage: usage.optional(),
+    type: z.literal("ready"), activeTurnId: id.nullable(), error: error.optional(), usage: usage.optional(), mirrorWork: remoteMirrorWorkSchema.optional(),
   }),
   z.strictObject({ type: z.literal("history_gap") }),
 ]);
