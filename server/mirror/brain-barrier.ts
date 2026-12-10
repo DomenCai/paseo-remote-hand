@@ -11,7 +11,7 @@ import { mirrorError } from "./sync/errors.ts";
 import { pluginStateDir } from "../state.ts";
 
 export const mirrorOutcome = z.enum(["completed", "failed", "canceled"]);
-const turnEvidence = z.strictObject({ turnId: z.string(), state: mirrorOutcome, startedAt: z.number().optional(), endedAt: z.number() });
+const turnEvidence = z.strictObject({ turnId: z.string(), state: mirrorOutcome, startedAt: z.number().optional(), endedAt: z.number(), observed: z.literal(true).optional() });
 const rejection = z.strictObject({ message: z.string().max(500) });
 
 /** 这些文件只保存身份和证据，不保存提示正文；查询不依赖原来的端口。 */
@@ -45,14 +45,20 @@ export function brainMirrorJournal(paseoHome: string) {
       await work.get(latest);
       return readMirrorJson(turnId ? file("evidence", deviceId, agentId, turnId) : latest, turnEvidence);
     },
-    finish(deviceId: string, agentId: string, turnId: string, state: z.infer<typeof mirrorOutcome>, endedAt = Date.now()) {
+    finish(deviceId: string, agentId: string, turnId: string, state: z.infer<typeof mirrorOutcome>, endedAt = Date.now(),
+      observed?: { startedAt?: number }) {
       const latest = workKey(deviceId, agentId);
       return ordered(latest, async () => {
-        const startedAt = await readMirrorJson(file("start", deviceId, agentId, turnId), z.number());
-        const record = { turnId, state, startedAt, endedAt };
-        await writeMirrorJson(file("turn", deviceId, agentId, turnId), state);
-        await writeMirrorJson(file("evidence", deviceId, agentId, turnId), record);
-        await writeMirrorJson(latest, record);
+        const turnFile = file("evidence", deviceId, agentId, turnId);
+        const prior = await readMirrorJson(turnFile, turnEvidence);
+        if (prior?.observed) return prior;
+        const startedAt = observed?.startedAt ?? await readMirrorJson(file("start", deviceId, agentId, turnId), z.number());
+        const record = turnEvidence.parse({ turnId, state, startedAt, endedAt, ...(observed && { observed: true }) });
+        if (!prior) await writeMirrorJson(file("turn", deviceId, agentId, turnId), state);
+        await writeMirrorJson(turnFile, record);
+        const previous = await readMirrorJson(latest, turnEvidence);
+        if (!previous || previous.turnId === turnId || endedAt >= previous.endedAt) await writeMirrorJson(latest, record);
+        return record;
       });
     },
   };

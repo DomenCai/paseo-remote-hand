@@ -270,7 +270,7 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   })) rejected.push(event);
   assert.deepEqual(rejected, [{ type: "result", text: "hand_write is not available in this hand session.", isError: true }]);
 
-  record.finish("completed");
+  await record.finish("completed");
   const ended = await eventually(() => ctx.get("session.turn", ({ state }) => state !== "started"), JSON.stringify(ctx.events));
   assert.equal(ended.state, "failed");
   assert.match(ended.error?.message ?? "", /不要重跑/);
@@ -322,7 +322,7 @@ test("镜像会话：在线写回失败后重订阅，从待写回记录补推�
   assert.equal((await ctx.prompt("m1", "hi")).type, "turn");
   const [record] = ctx.fake.records.values();
   await status.waitFor("connected");
-  record.finish("completed");
+  await record.finish("completed");
   await status.waitFor("reconnecting");
   await eventually(() => recovering, "ready received, writeback recovery still in progress");
   assert.equal(status.latest()?.status, "reconnecting");
@@ -362,7 +362,7 @@ test("镜像会话：重启时离线保留待写回；重新连接后从磁盘�
   const [record] = ctx.fake.records.values();
   await eventually(() => ctx.get("session.turn", (event) => event.state === "started"), "turn started");
   const persistence = ctx.get("session.persistence")!.persistence;
-  record.finish("completed");
+  await record.finish("completed");
   await eventually(() => wrotePending, "pending ending persisted");
   await ctx.hand.dispose(); // 丢掉 activeTurn、游标和内存中的结束记录。
   ctx.pair.disconnect();
@@ -465,7 +465,7 @@ test("ready 没有轮次终态证据时不启动写回，也不报告已完成",
   const [record] = ctx.fake.records.values();
   await eventually(() => ctx.get("session.turn", ({ state }) => state === "started"), "turn started");
   ctx.pair.disconnect();
-  record.finish("completed", { silent: true });
+  await record.finish("completed", { silent: true });
   const resume = await ctx.connectPair();
   const status = watchSessionConnection(ctx.hand, ctx.fake.api, handAgentId);
   t.after(status.close);
@@ -495,7 +495,7 @@ test("并发上限拒绝送达日志；真正调用宿主后没拿到回执才�
   });
   assert.equal((await ctx.prompt("m1", "normal")).type, "turn");
   const [record] = ctx.fake.records.values();
-  record.finish("completed");
+  await record.finish("completed");
   await eventually(() => ctx.get("session.turn", ({ state }) => state === "completed"), "first turn ended");
   const other = await ctx.pair.hand.request("agent.create", { provider: "claude-sub", model: "claude/sonnet", handCwd: ctx.cwd, handPlatform: process.platform });
   assert.ok(other && typeof other === "object" && !Array.isArray(other) && typeof other.agentId === "string");
@@ -506,7 +506,7 @@ test("并发上限拒绝送达日志；真正调用宿主后没拿到回执才�
   assert.equal(receipts.get("m2"), "rejected");
   assert.equal(journal.has("m2"), false);
   assert.equal(ctx.pair.opened.filter((method) => method === "agent.events").length, 1);
-  ctx.fake.records.get(other.agentId)!.finish("completed");
+  await ctx.fake.records.get(other.agentId)!.finish("completed");
   const send = record.handle.send;
   record.handle.send = async (...args) => { await send(...args); throw new Error("lost SDK receipt"); };
   const uncertain = await ctx.prompt("m3", "accepted but no receipt");
@@ -536,7 +536,7 @@ test("开新轮核对会话绑定和当前租约：串镜像、过期或释放�
   assert.equal((await ctx.prompt("m1", "normal")).type, "turn");
   const [record] = ctx.fake.records.values();
   const identity = ownerOf(record).mirror as { mirrorId: string };
-  record.finish("completed");
+  await record.finish("completed");
   await eventually(() => ctx.get("session.turn", ({ state }) => state === "completed"), "first turn ended");
   prepared = { mirrorId: randomUUID(), generation: 1 };
   const wrong = await ctx.prompt("m2", "foreign mirror");
@@ -635,7 +635,7 @@ test("真实协议：拒绝回执丢失后按 clientMessageId 查回原错误，
   });
   assert.equal((await ctx.prompt("first", "ok")).type, "turn");
   const [record] = ctx.fake.records.values();
-  record.finish("completed");
+  await record.finish("completed");
   await eventually(() => ctx.get("session.turn", ({ state }) => state === "completed"), "first turn ended");
   dropNext = true;
   const lost = await ctx.prompt("lost", "stale lease");

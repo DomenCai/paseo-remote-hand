@@ -363,6 +363,16 @@ export function createHandMirrorSessions(dir: string, access: {
             await update((fresh) => noteReceipt(fresh, { ...context, clientMessageId: p.clientMessageId, receipt }));
             if (status.state === "active" || status.state === "ended") statuses.set(status.turnId, status);
           }
+          // 自主轮没有 clientMessageId；显式推送留下的轮次只能按真实 turnId 补查。
+          const promptTurns = new Set(log.prompts.flatMap((p) => p.sessionId === context.sessionId &&
+            p.receipt?.type === "turn" ? [p.receipt.turnId] : []));
+          for (const turn of log.turns) {
+            const { turnId } = turn.report;
+            if (turn.report.agentId !== context.sessionId || turn.agentId !== context.agentId || !leaseMatches(turn.lease, owned.lease) ||
+                turn.ending || promptTurns.has(turnId) || statuses.has(turnId)) continue;
+            const status = await remoteRequest(context.port, "mirror.turn-status", { agentId: context.agentId, turnId }, context.signal, requestOptions);
+            if (status.state === "active" || status.state === "ended") statuses.set(turnId, status);
+          }
           await update((fresh) => {
             for (const turn of fresh.turns) {
               if (turn.report.agentId !== context.sessionId || !leaseMatches(turn.lease, owned.lease) || turn.ending) continue;
@@ -384,8 +394,12 @@ export function createHandMirrorSessions(dir: string, access: {
         const completed: RemoteTurnEnd[] = [];
         for (const turn of turns) {
           if (turn.delivered) completed.push(turn.delivered);
-          else if (turn.ending) completed.push(await finish(context, turn.lease, turn.ending,
-            !!(mirrorWork?.waiting || (latest && turn.ending.turnId !== latest.turnId))));
+          else if (turn.ending) {
+            // ready 快照里的活动轮可能在补查时刚结束。它的实时终态还在队列，不能用旧快照决定延期。
+            if (mirrorWork?.waiting && turn.ending.turnId === context.activeTurnId) continue;
+            completed.push(await finish(context, turn.lease, turn.ending,
+              !!(mirrorWork?.waiting || (latest && turn.ending.turnId !== latest.turnId))));
+          }
         }
         // 后台唤醒轮不带用户 prompt。掉线期间结束时，用 brain 持久化的真实轮次终态落账。
         if (!afterArchive.released && latest && !mirrorWork?.waiting && !turns.some((t) => t.report.turnId === latest.turnId) &&

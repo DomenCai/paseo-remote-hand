@@ -7,11 +7,13 @@ interface NativeTask { id: string; status: string; toolCallId: string | null; up
 
 export function mirrorWorkFor(agent: PaseoAgentHandle, deviceId: string, journal: ReturnType<typeof brainMirrorJournal>) {
   return async (children: readonly NativeTask[] | undefined, ending: RemoteTurnEnd | undefined,
-    activeTurnId: string | null, signal: AbortSignal): Promise<RemoteMirrorWork> => {
+    activeTurnId: string | null, signal: AbortSignal, timing?: { startedAt?: number; endedAt: number }): Promise<RemoteMirrorWork> => {
+    // 使用 daemon 本身的轮次时间；它异步投递的 hook 可能比流里的终态晚到。
+    const evidence = ending && timing ? await journal.finish(deviceId, agent.id, ending.turnId, ending.state, timing.endedAt, timing)
+      : await journal.ended(deviceId, agent.id, ending?.turnId);
     // 另一个父轮还在写镜像，或子任务未结束时，任何旧轮的终态均不可触发自动推送。
     if (activeTurnId && activeTurnId !== ending?.turnId || !children || children.some((c) => c.status === "running"))
       return { waiting: true };
-    const evidence = await journal.ended(deviceId, agent.id, ending?.turnId);
     const latest = ending ? { turnId: ending.turnId, state: ending.state } : evidence && { turnId: evidence.turnId, state: evidence.state };
     if (!children.length) return { waiting: false, latest };
     if (!evidence || !latest) return { waiting: true };
@@ -30,7 +32,7 @@ export function mirrorWorkFor(agent: PaseoAgentHandle, deviceId: string, journal
     let cursor: RemoteAgentCursor | undefined;
     for (;;) {
       signal.throwIfAborted();
-      const page = await fetchPage(agent, { direction: "after", cursor, limit: 100 });
+      const page = await fetchPage(agent, { direction: "after", cursor, limit: 100, projection: "canonical" });
       through ??= page.window.maxSeq;
       for (const row of page.entries) {
         if (row.turnId !== latest.turnId) continue;

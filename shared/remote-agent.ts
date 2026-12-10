@@ -152,7 +152,7 @@ export const remoteAgentRequests = {
   },
   // 仅属于该设备的镜像会话可查。明确拒绝从 brain 的持久记录恢复，其余由 L4 补查轮次。
   "mirror.turn-status": {
-    input: agent.extend({ clientMessageId: id }),
+    input: z.union([agent.extend({ clientMessageId: id }), agent.extend({ turnId: id })]),
     output: z.discriminatedUnion("state", [
       z.strictObject({ state: z.literal("unobserved") }),
       z.strictObject({ state: z.literal("rejected"), error: promptRejection }),

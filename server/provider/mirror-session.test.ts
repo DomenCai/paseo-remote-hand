@@ -11,6 +11,7 @@ import { MIRROR_LIMITS } from "../../shared/mirror.ts";
 import { writebacks } from "../../shared/settings.ts";
 import type { RemoteAgentPort, RemoteMirrorWork } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
+import type { BrainSubagentClient } from "../brain/subagents.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
 import { openBaselineStore } from "../mirror/sync/baseline.ts";
 import { createLocalMirrorRegistry, createMirrorRequestHandlers } from "../mirror/sync/index.ts";
@@ -29,7 +30,7 @@ function latch() {
   return { resolve, promise };
 }
 
-async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPort) => RemoteAgentPort; deviceId?: string } = {}) {
+async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPort) => RemoteAgentPort; deviceId?: string; archiveInventory?: boolean } = {}) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), "mirror-session-")));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const cwd = path.join(dir, "project");
@@ -61,7 +62,14 @@ async function setup(t: TestContext, options: { handPort?: (port: RemoteAgentPor
     async authorizeProject(_brainId: string, root: string) { projects.add(root); change(); },
   };
   function buildBrain() {
-    const service = createBrainAgentService({ paseoHome: brainHome, barrier: createBrainSyncBarrier(brainHome), cancelAgent: async (id) => {
+    const native = {
+      observeEvents() {
+        return { ready: Promise.resolve(), subscribe: () => () => {}, release: async () => {} } as ReturnType<BrainSubagentClient["observeEvents"]>;
+      },
+      async listProviderSubagents(parentAgentId) { return { parentAgentId, subagents: [], requestId: "fixture", error: null }; },
+    } satisfies Partial<BrainSubagentClient>;
+    const service = createBrainAgentService({ paseoHome: brainHome, barrier: createBrainSyncBarrier(brainHome),
+      subagents: options.archiveInventory ? async () => native as BrainSubagentClient : undefined, cancelAgent: async (id) => {
       await fake.records.get(id)?.finish("canceled");
     } });
     t.after(service.registerHook(fake.hook));
@@ -268,17 +276,19 @@ test("后台等待和断线错过末次自主轮：只在最终主轮结束后�
   const client = await c.mcp();
   assert.equal((await handSync(client, "status")).isError, false);
   assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "uncommitted");
-  const intermediate = c.record().startAutonomous();
+  const intermediate = await c.record().startAutonomous();
   await s.started(intermediate);
+  await writeFile(c.brainPath("explicit"), "written while handling the first child");
+  assert.equal((await handSync(client, "push", ["explicit"])).isError, false);
   await writeFile(c.brainPath("base"), "intermediate handback");
-  await c.record().finish("completed");
-  await s.ended(intermediate);
+  // 故意让 hand 错过一次已记录有推送的自主轮；重连只能按 turnId 补查。
+  await c.record().finish("completed", { silent: true });
   c.initial.disconnect();
   c.pair();
   await s.status.waitFor("connected"); // 末个子任务已结束、父 Claude 尚未完成，ready 仍不写回。
   assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "uncommitted");
   c.port().signal.throwIfAborted();
-  const final = c.record().startAutonomous();
+  const final = await c.record().startAutonomous();
   await s.started(final);
   await writeFile(c.brainPath("base"), "final handback");
   latest = { turnId: final, state: "completed" };
@@ -288,7 +298,10 @@ test("后台等待和断线错过末次自主轮：只在最终主轮结束后�
   const reopened = await h.open(s.persistence(), "recovered", c.cwd, s.id);
   assert.equal((await reopened.ended(final)).state, "completed");
   assert.equal(await readFile(path.join(c.cwd, "base"), "utf8"), "final handback");
-  assert.equal((await h.mirrors.list(s.id)).turns[0].turnId, final);
+  const reports = (await h.mirrors.list(s.id)).turns;
+  assert.equal(reports[0].turnId, final);
+  assert.deepEqual(reports[0].appliedFiles, { paths: ["explicit", "base"], total: 2 });
+  assert.equal(reports.length, 1);
 });
 
 test("命令可在同步冲突时运行；轮末冲突保留 hand，下一轮注入差异说明", { timeout: 10000 }, async (t) => {
@@ -681,7 +694,7 @@ test("宿主未提供轮次终态时保留 pending，不覆盖 hand 或重发提
 });
 
 test("离线撤销后，只清理原代次的已写回镜像", { timeout: 12000 }, async (t) => {
-  const c = await setup(t);
+  const c = await setup(t, { archiveInventory: true });
   const h = c.buildHand();
   const s = await h.open();
   const id = turnId(await s.prompt("completed"));
@@ -751,7 +764,7 @@ test("在 brain 按来源管理本机镜像：阻止活跃会话和租约，移�
   finally { stopRemoval.resolve(); }
   await assert.rejects(pending, /Cancel this removal/);
   const other = createMirrorRequestHandlers({ paseoHome: c.brainHome, deviceId: otherDevice });
-  await other["mirror.open"]({ ...lease, project: target.project }, never);
+  await other["mirror.open"]({ ...lease, project: target.project, worktree: c.cwd, sessionId: "another-device-session" }, never);
   assert.equal((await registry.list()).length, 2);
 
   attached.disconnect();
@@ -810,8 +823,8 @@ test("旧版 v2 brain 不能参与新镜像同步，已有租约也不会发旧 
 for (const deletedOnBrain of [false, true]) {
   test(`撤销清理无回执（brain ${deletedOnBrain ? "已删除" : "未收到"}）：重启后只在确认新建时重置基线`, { timeout: 12000 }, async (t) => {
     const cleanup = latch();
-    let releases = 0, created: boolean | undefined;
-    const c = await setup(t, { handPort: (port) => ({ ...port, async request(method, params, signal, options) {
+    let releases = 0, opens = 0;
+    const c = await setup(t, { archiveInventory: true, handPort: (port) => ({ ...port, async request(method, params, signal, options) {
       if (method === "mirror.archive" && !(params as { probe?: boolean }).probe) {
         releases++;
         if (deletedOnBrain) await port.request(method, params, signal, options);
@@ -819,7 +832,7 @@ for (const deletedOnBrain of [false, true]) {
         throw new ProtocolError("failure", "cleanup response not delivered");
       }
       const reply = await port.request(method, params, signal, options);
-      if (method === "mirror.open") created = (reply as { created: boolean }).created;
+      if (method === "mirror.open" && (reply as { created: boolean }).created) opens++;
       return reply;
     } }) });
     const old = c.buildHand();
@@ -850,7 +863,7 @@ for (const deletedOnBrain of [false, true]) {
     const h = c.buildHand();
     const reopened = await h.open(persistence);
     const turn = turnId(await reopened.prompt("after-revoke"));
-    assert.equal(created, true); // fixture 仅重新 open 已确认删除的镜像；未删除时保留首次 open 的回执。
+    assert.equal(opens, deletedOnBrain ? 2 : 1);
     assert.equal(releases, 1, "重新授权不能补删旧镜像");
     await c.record().finish("completed");
     assert.equal((await reopened.ended(turn)).state, "completed");
@@ -950,7 +963,7 @@ test("hand_sync 保留旧工具快照；显式纳入在 hand 重启后继续双�
   const first = turnId(await s.prompt("one"));
   const client = await c.mcp();
   assert.ok((await client.listTools()).tools.some((tool) => tool.name === "hand_sync"));
-  assert.match(c.record().opts.config.systemPrompt!, /--no-wait.*wait already pulls/);
+  assert.match(c.record().opts.config.systemPrompt!, /Commands do not synchronize files/);
   assert.equal((await handSync(client, "pull")).isError, false);
   await assert.rejects(readFile(c.brainPath(generated)), { code: "ENOENT" });
   assert.equal((await handSync(client, "pull", [generated])).isError, false);

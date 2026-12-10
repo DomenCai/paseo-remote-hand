@@ -95,10 +95,10 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       emit({ type: "timeline", provider, item });
       return entry.seqStart;
     }
-    function startAutonomous() {
+    async function startAutonomous() {
       assert.equal(active, null);
       active = `autonomous-turn-${++turns}`;
-      void agentHook("agent.turn.before", { id, metadata }, active);
+      await agentHook("agent.turn.before", { id, metadata }, active);
       emit({ type: "turn_started", provider, turnId: active });
       return active;
     }
@@ -128,7 +128,7 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       async send(text: string, options: { messageId: string; activeTurnBehavior?: string }) {
         if (!active || options.activeTurnBehavior !== "steer") {
           active = `turn-${++turns}`;
-          void agentHook("agent.turn.before", { id, metadata }, active);
+          await agentHook("agent.turn.before", { id, metadata }, active);
           emit({ type: "turn_started", provider, turnId: active });
         }
         row({ type: "user_message", text, messageId: options.messageId, clientMessageId: options.messageId });

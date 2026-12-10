@@ -41,10 +41,12 @@ function project(page: Page, prefix: z.infer<typeof promptPrefixSchema> | undefi
   }));
 }
 
-type Change = "timeline" | "permissions" | "restored" | "subagents" | RemoteAgentEvent;
+type ObservedTurn = Extract<RemoteAgentEvent, { type: "turn" }> & { at?: number };
+type Change = "timeline" | "permissions" | "restored" | "subagents" | ObservedTurn;
 
 export type MirrorWorkEvidence = (
   children: readonly RemoteSubagent[] | undefined, ending: RemoteTurnEnd | undefined, activeTurnId: string | null, signal: AbortSignal,
+  timing?: { startedAt?: number; endedAt: number },
 ) => Promise<Extract<RemoteAgentEvent, { type: "ready" }>["mirrorWork"]>;
 
 export async function* agentEvents(
@@ -76,7 +78,9 @@ export async function* agentEvents(
     if (!childWorkQueued) queue.push("subagents");
     childWorkQueued = true;
   }, (error) => queue.end(error instanceof Error ? error : new Error(String(error))));
-  const subscription = agent.timeline.subscribe(({ event }: PaseoAgentTimelineEvent) => {
+  const seenStarts = new Map<string, number>();
+  const subscription = agent.timeline.subscribe((message: PaseoAgentTimelineEvent) => {
+    const { event } = message;
     switch (event.type) {
       case "error":
         queue.end(new Error(event.error));
@@ -100,8 +104,9 @@ export async function* agentEvents(
       case "turn_failed":
       case "turn_canceled":
         if (!event.turnId) break;
+        const at = "timestamp" in message ? Date.parse(message.timestamp) : NaN;
         queue.push({
-          type: "turn", turnId: event.turnId,
+          type: "turn", turnId: event.turnId, ...(Number.isFinite(at) && { at }),
           state: event.type === "turn_started" ? "started" : event.type === "turn_completed" ? "completed" :
             event.type === "turn_failed" ? "failed" : "canceled",
           ...(event.type === "turn_failed" && { error: { message: event.error, code: event.code, diagnostic: event.diagnostic } }),
@@ -227,17 +232,26 @@ export async function* agentEvents(
         yield* syncChildHistory();
       } else {
         // 先补齐本轮输出，再宣布本轮结束；turn_started 保持在本轮输出之前。
-        if (change.type === "turn" && change.state !== "started") {
+        const { at, ...event } = change;
+        if (event.state === "started") {
+          if (at !== undefined) {
+            seenStarts.clear();
+            seenStarts.set(event.turnId, at);
+          }
+        } else {
           yield* syncTimeline();
           yield* syncChildren();
           if (mirrorWork) {
             const current = await agent.refresh();
-            const evidence = await mirrorWork(children, { ...change, state: change.state }, current?.agent.activeTurn?.turnId ?? null, signal);
-            yield { ...change, mirrorWork: evidence };
+            const startedAt = seenStarts.get(event.turnId);
+            seenStarts.delete(event.turnId);
+            const evidence = await mirrorWork(children, { ...event, state: event.state }, current?.agent.activeTurn?.turnId ?? null, signal,
+              at === undefined ? undefined : { startedAt, endedAt: at });
+            yield { ...event, mirrorWork: evidence };
             continue;
           }
         }
-        yield change;
+        yield event;
       }
     }
   } finally {

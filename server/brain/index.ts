@@ -533,21 +533,28 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
           return { type: "rejected", error: rejection } as const;
         }
       }));
-      handle("mirror.turn-status", async ({ agentId, clientMessageId }, callSignal) => {
+      handle("mirror.turn-status", async (input, callSignal) => {
+        const { agentId } = input;
         const { owner, agent } = await owned(agentId, callSignal);
         if (owner.mode !== "mirror") throw mirrorError("invalid", "This is not a mirror session.");
-        const row = await findPrompt(agent, clientMessageId, callSignal);
-        if (!row) {
-          const rejection = await barrier.readPromptRejection({ deviceId, agentId, clientMessageId });
-          return rejection ? { state: "rejected", error: rejection } : { state: "unobserved" };
+        let turnId;
+        if ("turnId" in input) {
+          turnId = input.turnId;
+        } else {
+          const { clientMessageId } = input;
+          const row = await findPrompt(agent, clientMessageId, callSignal);
+          if (!row) {
+            const rejection = await barrier.readPromptRejection({ deviceId, agentId, clientMessageId });
+            return rejection ? { state: "rejected", error: rejection } : { state: "unobserved" };
+          }
+          turnId = row.turnId;
+          if (!turnId) return { state: "no_turn" };
         }
-        const { turnId } = row;
-        if (!turnId) return { state: "no_turn" };
         const { state } = await owned(agentId, callSignal);
         const outcome = await journal.outcome(deviceId, agentId, turnId);
         if (outcome) return { state: "ended", turnId, outcome };
         if (state.activeTurn?.turnId === turnId) return { state: "active", turnId };
-        return { state: "ended", turnId };
+        return "turnId" in input ? { state: "unobserved" } : { state: "ended", turnId };
       });
       handle("agent.cancel", async ({ agentId }, callSignal) => {
         await owned(agentId, callSignal);
