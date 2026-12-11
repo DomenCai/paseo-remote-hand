@@ -10,6 +10,7 @@ import { MIRROR_V1_ENABLED } from "../shared/mirror-release";
 import { brains, type Brain } from "../shared/settings";
 import { AddBrainModal } from "./add-brain-modal";
 import { BrainDetailView, brainStatusTone, DirectFallback, isDirectFallback } from "./brain-detail";
+import { HandCapabilitiesSections } from "./hand-capabilities-screen";
 import {
   brainStatusKey,
   messages,
@@ -229,6 +230,8 @@ export function RemoteMachinesScreen({ theme, layout }: PluginSurfaceProps) {
         )}
       </SettingsSection>
 
+      {/* skill 和 MCP 都是交给远端 brain 用的，放在机器列表下面。 */}
+      <HandCapabilitiesSections theme={theme} layout={layout} />
 
       <AddBrainModal
         open={addModalOpen}

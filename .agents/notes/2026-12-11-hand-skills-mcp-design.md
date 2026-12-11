@@ -4,7 +4,7 @@
 
 ## 0. 结论
 
-- **Skill**：用户在 hand 设置的首个 tab 手动勾选，默认全不选，对所有 brain 生效。会话创建时，把选中 skill 的索引（id、名称、描述）写进 brain 会话的系统说明；正文和附件由新工具 `hand_skill` 按需从 hand 读取。脚本通过 `hand_bash` 在 hand 上运行。不往 brain 拷贝任何 skill 文件。
+- **Skill**：用户在 hand 设置的「远端机器」tab 里手动勾选，默认全不选，对所有 brain 生效。会话创建时，把选中 skill 的索引（id、名称、描述）写进 brain 会话的系统说明；正文和附件由新工具 `hand_skill` 按需从 hand 读取。脚本通过 `hand_bash` 在 hand 上运行。不往 brain 拷贝任何 skill 文件。
 - **MCP**：Remote Hand 自己维护一份 MCP 服务配置，可以从 hand 上 Codex、Claude、Pi、Antigravity 的配置**导入**，也可以手动添加。hand 作为 MCP 客户端连接服务，把勾选服务的工具并入现有 `remote-hand` MCP 交给 brain；凭据始终留在 hand。第一期只支持 Streamable HTTP，并且只对完全档 brain 开放。
 - **Paseo**：hand 上的 Paseo 只通过 `hand_paseo` 使用，永不作为 MCP 代理；Paseo 自带的 skill 标为「brain 自带」，默认不交付。
 - **不做**：Jev 自动路由（见 §6）、stdio 与 SSE 类 MCP、OAuth、受限档使用 MCP、每台 brain 单独的配置。
@@ -16,9 +16,11 @@
 - 不采用只提供 `hand_search` 的方案：模型不知道 hand 上有什么，很难想到要去搜。
 - 现有通道已经满足需要：brain 在 `agent.open.before` 给本插件的会话注入 `remote-hand` MCP（`server/brain/index.ts` 的 `openHook`），Claude 走回环 HTTP，其他 provider 走 stdio 桥。工具调用经已配对连接回到 hand，由 hand 复核会话和权限（`server/provider/index.ts` 的 `callTool`）。
 
-## 2. 设置首个 tab：「本机 Skills 与 MCP」
+## 2. 设置位置：「远端机器」tab
 
-注册在「远端机器」之前（`index.client.tsx`）。页首说明：「这里的设置对这台 hand 的所有 brain 生效；实际能用什么，仍受每台 brain 的权限档限制。」中英文文案都加到 `client/messages.ts`。
+skill 和 MCP 都是交给远端 brain 用的，所以不单独开 tab，放在「远端机器」页的机器列表下面（`client/remote-machines-screen.tsx` 嵌入 `HandCapabilitiesSections`）。顺序是 MCP 服务在前、Skills 在后（skill 列表长，放最后，用户才看得到 MCP）。两个分区都可折叠，默认都展开；标题带摘要（「MCP 服务 · 已启用 1/3」「Skills · 已选 5/35」）。skill 每行只占一行：名称和关键标记（同名冲突、需要 shell、brain 自带）；描述、来源、冲突说明和路径都放进「详情」。
+
+（2026-12-11 修订：最初写的是「注册在『远端机器』之前的首个 tab」，用户本意是放进「远端机器」tab。）
 
 ### 2.1 Skill 发现与去重
 

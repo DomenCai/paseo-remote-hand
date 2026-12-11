@@ -111,10 +111,13 @@ export function createCapabilities(
     if (!s) throw new Error("MCP server no longer exists.");
     return s;
   };
+  // 失败原因进快照，界面才能区分「扫描失败」和「没有 skill」；已有的上次结果继续展示。
+  let scanError: string | null = null;
   const snapshots = new Snapshots(() => ({
     skills: skills.rows,
     skillIssues: skills.issues,
     scannedAt: skills.scannedAt,
+    skillScanError: scanError,
     mcpServers: servers().map(row),
     restrictedBrains: Object.values(store.current.brains).filter((b) => !b.revoked && b.policy === "restricted").length,
   }));
@@ -311,8 +314,15 @@ export function createCapabilities(
     },
   };
   async function scan() {
-    await skills.scan(lifetime.signal);
-    snapshots.changed();
+    try {
+      await skills.scan(lifetime.signal);
+      scanError = null;
+    } catch (error) {
+      scanError = error instanceof Error ? error.message : String(error);
+      throw error;
+    } finally {
+      snapshots.changed();
+    }
   }
   async function capture(full: boolean): Promise<Grants> {
     if (store.current.capabilities.selected.length && !skills.rows.length) await scan();
@@ -392,9 +402,10 @@ export function createCapabilities(
     scan,
     closeSession: (ticket: string) => clients.close(undefined, ticket),
     register(server: PluginServerContext) {
-      server.handle(handCapabilities.watch, async (_, ctx) => {
-        await scan();
-        snapshots.watch(ctx);
+      // 宿主在订阅 handler 返回的 Promise 完成时就会关闭订阅，所以这里同步返回，
+      // 扫描放在后台；扫描结束（成功或失败）后才开始推送，避免首帧是空列表。
+      server.handle(handCapabilities.watch, (_, ctx) => {
+        void scan().catch(() => {}).finally(() => snapshots.watch(ctx));
       });
       server.handle(handCapabilities.rescan, async () => {
         await scan();

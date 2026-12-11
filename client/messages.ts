@@ -12,12 +12,9 @@ export const messages = defineTranslations({
         remoteMachines: "Remote machines",
         connectedDevices: "Devices using this machine",
         directAcceleration: "Direct acceleration",
-        handCapabilities: "Skills & MCP",
       },
       handCaps: {
         title: "Skills & MCP on this machine",
-        intro:
-          "Settings here apply to every brain paired with this hand. What each brain can actually use is still limited by its permission level.",
         scannedAt: "Last scanned {{time}}",
         rescan: "Rescan",
         rescanning: "Scanning…",
@@ -28,6 +25,14 @@ export const messages = defineTranslations({
       },
       skills: {
         sectionTitle: "Skills",
+        sectionTitleCount: "Skills · {{selected}}/{{total}} selected",
+        intro:
+          "Selected skills are offered to every brain paired with this hand. Restricted brains can read them but can't run their scripts.",
+        expand: "Expand skills",
+        collapse: "Collapse skills",
+        scanFailed: "Could not scan the skill directories: {{message}}. Use Rescan to try again.",
+        scanFailedStale: "The latest rescan failed: {{message}}. Showing the results of the previous scan.",
+        flags: "Status",
         searchLabel: "Search skills",
         searchPlaceholder: "Search by name or description",
         count: "{{selected}} of {{total}} selected",
@@ -65,6 +70,9 @@ export const messages = defineTranslations({
       },
       mcp: {
         sectionTitle: "MCP servers",
+        sectionTitleCount: "MCP servers · {{enabled}}/{{total}} enabled",
+        expand: "Expand MCP servers",
+        collapse: "Collapse MCP servers",
         intro:
           "Remote Hand connects to these HTTP servers from this machine and offers their tools to full-permission brains. Credentials stay on this machine.",
         restrictedNotice: "Restricted brains don't use the MCP servers here ({{count}} restricted now).",
@@ -545,11 +553,9 @@ export const messages = defineTranslations({
         remoteMachines: "远端机器",
         connectedDevices: "使用本机的设备",
         directAcceleration: "直连加速",
-        handCapabilities: "本机 Skills 与 MCP",
       },
       handCaps: {
         title: "本机 Skills 与 MCP",
-        intro: "这里的设置对这台 hand 的所有 brain 生效；实际能用什么，仍受每台 brain 的权限档限制。",
         scannedAt: "上次扫描：{{time}}",
         rescan: "重新扫描",
         rescanning: "扫描中…",
@@ -560,6 +566,13 @@ export const messages = defineTranslations({
       },
       skills: {
         sectionTitle: "Skills",
+        sectionTitleCount: "Skills · 已选 {{selected}}/{{total}}",
+        intro: "勾选的 skill 提供给这台 hand 的所有 brain；受限档 brain 只能读说明，不能运行脚本。",
+        expand: "展开 Skills",
+        collapse: "收起 Skills",
+        scanFailed: "无法扫描 skill 目录：{{message}}。可以点「重新扫描」再试。",
+        scanFailedStale: "最近一次重新扫描失败：{{message}}。下面是上一次扫描的结果。",
+        flags: "状态",
         searchLabel: "搜索 skill",
         searchPlaceholder: "按名称或描述搜索",
         count: "已选 {{selected}} / {{total}}",
@@ -596,6 +609,9 @@ export const messages = defineTranslations({
       },
       mcp: {
         sectionTitle: "MCP 服务",
+        sectionTitleCount: "MCP 服务 · 已启用 {{enabled}}/{{total}}",
+        expand: "展开 MCP 服务",
+        collapse: "收起 MCP 服务",
         intro: "Remote Hand 在这台机器上连接这些 HTTP 服务，把工具提供给完全档 brain；凭据始终留在本机。",
         restrictedNotice: "受限档 brain 不使用这里的 MCP（当前有 {{count}} 台受限档 brain）。",
         importButton: "从 agent 导入",

@@ -25,6 +25,7 @@ import { McpSection } from "./hand-mcp-section";
 import { errorMessage, formatTimestamp, messages } from "./messages";
 import {
   ActionButton,
+  CollapseToggle,
   EmptyStateCard,
   InlineSwitch,
   NoticeBox,
@@ -35,83 +36,55 @@ import {
 
 const EMPTY_INPUT = {};
 
-/** 设置首个 tab：本机 skill 勾选与 MCP 服务。界面只反映服务端快照，默认值由服务端决定。 */
-export function HandCapabilitiesScreen({ theme, layout }: PluginSurfaceProps) {
-  const { t, locale } = useTranslation(messages);
-  const toast = useToast();
-  const rescan = useRpc(handCapabilities.rescan);
+/**
+ * 「远端机器」页下半部分：MCP 服务和本机 skill 勾选，对这台 hand 的所有 brain 生效。
+ * MCP 放在前面，skill 列表较长放在最后；两个分区都可以折叠。界面只反映服务端快照，默认值由服务端决定。
+ */
+export function HandCapabilitiesSections({ theme, layout }: Pick<PluginSurfaceProps, "theme" | "layout">) {
+  const { t } = useTranslation(messages);
   const [snapshot, setSnapshot] = useState<HandCapabilitiesSnapshot | null>(null);
-  const [rescanning, setRescanning] = useState(false);
   const subscription = useSubscription(handCapabilities.watch, EMPTY_INPUT, setSnapshot);
 
-  const handleRescan = useCallback(async () => {
-    setRescanning(true);
-    try {
-      await rescan({});
-      toast.show(t("handCaps.rescanned"), { variant: "success" });
-    } catch (err) {
-      toast.error(errorMessage(err));
-    } finally {
-      setRescanning(false);
-    }
-  }, [rescan, t, toast]);
-
-  const introItems = snapshot
-    ? [t("handCaps.intro"), t("handCaps.scannedAt", { time: formatTimestamp(snapshot.scannedAt, locale) })]
-    : [t("handCaps.intro")];
-
   return (
-    <View style={styles.root}>
-      <SettingsSection
-        title={t("handCaps.title")}
-        trailing={
-          <ActionButton
-            label={rescanning ? t("handCaps.rescanning") : t("handCaps.rescan")}
-            icon="RefreshCw"
-            theme={theme}
-            compact
-            disabled={rescanning || !snapshot}
-            onPress={() => void handleRescan()}
-          />
-        }
-      >
-        <NoticeBox tone="muted" icon="Info" items={introItems} theme={theme} />
-
-        {subscription.status === "error" ? (
-          <NoticeBox
-            tone="danger"
-            icon="AlertTriangle"
-            items={[t("handCaps.watchError", { message: subscription.error.message })]}
-            theme={theme}
-          />
-        ) : null}
-        {subscription.status === "closed" ? (
-          <NoticeBox tone="warning" icon="Info" items={[t("handCaps.watchClosed")]} theme={theme} />
-        ) : null}
-        {!snapshot && subscription.status === "connecting" ? (
+    <>
+      {subscription.status === "error" ? (
+        <NoticeBox
+          tone="danger"
+          icon="AlertTriangle"
+          items={[t("handCaps.watchError", { message: subscription.error.message })]}
+          theme={theme}
+        />
+      ) : null}
+      {subscription.status === "closed" ? (
+        <NoticeBox tone="warning" icon="Info" items={[t("handCaps.watchClosed")]} theme={theme} />
+      ) : null}
+      {!snapshot && subscription.status === "connecting" ? (
+        <SettingsSection title={t("handCaps.title")}>
           <SettingsCard>
             <SettingsRow label={t("handCaps.connecting")} />
           </SettingsCard>
-        ) : null}
-      </SettingsSection>
+        </SettingsSection>
+      ) : null}
 
       {snapshot ? (
         <>
-          <SkillsSection
-            skills={snapshot.skills}
-            issues={snapshot.skillIssues}
-            theme={theme}
-            layout={layout}
-          />
           <McpSection
             servers={snapshot.mcpServers}
             restrictedBrains={snapshot.restrictedBrains}
             theme={theme}
             layout={layout}
           />
+          <SkillsSection
+            skills={snapshot.skills}
+            issues={snapshot.skillIssues}
+            scannedAt={snapshot.scannedAt}
+            scanError={snapshot.skillScanError}
+            theme={theme}
+            layout={layout}
+          />
         </>
       ) : null}
-    </View>
+    </>
   );
 }
 
@@ -129,17 +102,24 @@ function uniqueSources(skill: SkillEntry): string[] {
 function SkillsSection({
   skills,
   issues,
+  scannedAt,
+  scanError,
   theme,
   layout,
 }: {
   skills: SkillEntry[];
   issues: SkillIssue[];
+  scannedAt: string;
+  scanError: string | null;
   theme: PluginTheme;
   layout: PluginLayout;
 }) {
-  const { t } = useTranslation(messages);
+  const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const setSelected = useRpc(handSkills.set);
+  const rescan = useRpc(handCapabilities.rescan);
+  const [rescanning, setRescanning] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
   const [query, setQuery] = useState("");
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -259,13 +239,71 @@ function SkillsSection({
     });
   }, []);
 
+  const handleRescan = useCallback(async () => {
+    setRescanning(true);
+    try {
+      await rescan({});
+      toast.show(t("handCaps.rescanned"), { variant: "success" });
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setRescanning(false);
+    }
+  }, [rescan, t, toast]);
+
   const filtering = normalizedQuery.length > 0;
+  // 服务端从未扫描成功时 scannedAt 是 1970 年，不显示这个时间。
+  const neverScanned = Date.parse(scannedAt) <= 0;
   const padH = layout.compact ? 14 : 16;
   const padV = layout.compact ? 10 : 12;
 
   return (
-    <SettingsSection title={t("skills.sectionTitle")}>
-      {skills.length === 0 ? (
+    <SettingsSection
+      title={
+        skills.length > 0
+          ? t("skills.sectionTitleCount", { selected: selected.size, total: skills.length })
+          : t("skills.sectionTitle")
+      }
+      trailing={
+        <View style={styles.headerActions}>
+          {collapsed ? null : (
+            <ActionButton
+              label={rescanning ? t("handCaps.rescanning") : t("handCaps.rescan")}
+              icon="RefreshCw"
+              theme={theme}
+              compact
+              disabled={rescanning}
+              onPress={() => void handleRescan()}
+            />
+          )}
+          <CollapseToggle
+            collapsed={collapsed}
+            onToggle={() => setCollapsed((value) => !value)}
+            label={collapsed ? t("skills.expand") : t("skills.collapse")}
+            theme={theme}
+          />
+        </View>
+      }
+    >
+      {collapsed ? null : (
+      <>
+      <Text style={[styles.intro, { color: theme.colors.foregroundMuted }]}>
+        {t("skills.intro")}
+        {neverScanned ? "" : ` ${t("handCaps.scannedAt", { time: formatTimestamp(scannedAt, locale) })}`}
+      </Text>
+      {scanError ? (
+        <NoticeBox
+          tone="danger"
+          icon="AlertTriangle"
+          items={[
+            neverScanned
+              ? t("skills.scanFailed", { message: scanError })
+              : t("skills.scanFailedStale", { message: scanError }),
+          ]}
+          theme={theme}
+        />
+      ) : null}
+      {skills.length === 0 && neverScanned && scanError ? null : skills.length === 0 ? (
         <EmptyStateCard
           icon="BookOpen"
           title={t("skills.empty")}
@@ -329,6 +367,7 @@ function SkillsSection({
                 onToggle={(on) => handleToggle(skill, on)}
                 onToggleExpanded={() => toggleExpanded(skill.id)}
                 theme={theme}
+                compact={layout.compact}
                 padH={padH}
                 padV={padV}
               />
@@ -338,6 +377,8 @@ function SkillsSection({
       )}
 
       {issues.length > 0 ? <SkillIssuesBox issues={issues} theme={theme} /> : null}
+      </>
+      )}
     </SettingsSection>
   );
 }
@@ -350,6 +391,7 @@ function SkillRow({
   onToggle,
   onToggleExpanded,
   theme,
+  compact,
   padH,
   padV,
 }: {
@@ -360,11 +402,21 @@ function SkillRow({
   onToggle(on: boolean): void;
   onToggleExpanded(): void;
   theme: PluginTheme;
+  /** 窄屏时行内只显示优先级最高的一个标记，其余在详情里看。 */
+  compact: boolean;
   padH: number;
   padV: number;
 }) {
   const { t, locale } = useTranslation(messages);
   const muted = theme.colors.foregroundMuted;
+  // 按重要程度排列：冲突会影响勾选，shell 决定受限档能否运行，brain 自带只是提示。
+  const flags = [
+    skill.conflict ? { key: "conflict", label: t("skills.conflict"), icon: "AlertTriangle", tone: "danger" as const } : null,
+    skill.hasScripts ? { key: "shell", label: t("skills.needsShell"), icon: "Terminal", tone: "warning" as const } : null,
+    skill.paseoManaged ? { key: "managed", label: t("skills.paseoManaged"), icon: "Package", tone: undefined } : null,
+  ].filter((flag) => flag !== null);
+  const inlineFlags = compact ? flags.slice(0, 1) : flags;
+  const hiddenFlags = flags.length - inlineFlags.length;
 
   return (
     <View
@@ -373,35 +425,16 @@ function SkillRow({
         { paddingHorizontal: padH, paddingVertical: padV, borderTopColor: theme.colors.border },
       ]}
     >
+      {/* 行内只保留一行：名称和关键标记；描述、来源和冲突说明都放进详情。 */}
       <View style={styles.skillTop}>
-        <View style={styles.skillMain}>
-          <View style={styles.skillTitleLine}>
-            <Text numberOfLines={1} style={[styles.skillName, { color: theme.colors.foreground }]}>
-              {skill.name}
-            </Text>
-            {uniqueSources(skill).map((source) => (
-              <TagBadge key={source} label={source} theme={theme} />
-            ))}
-            {skill.hasScripts ? (
-              <TagBadge label={t("skills.needsShell")} icon="Terminal" tone="warning" theme={theme} />
-            ) : null}
-            {skill.paseoManaged ? (
-              <TagBadge label={t("skills.paseoManaged")} icon="Package" theme={theme} />
-            ) : null}
-            {skill.conflict ? (
-              <TagBadge label={t("skills.conflict")} icon="AlertTriangle" tone="danger" theme={theme} />
-            ) : null}
-          </View>
-          {skill.description ? (
-            <Text numberOfLines={1} style={[styles.skillDescription, { color: muted }]}>
-              {skill.description}
-            </Text>
-          ) : null}
-          {skill.conflict ? (
-            <Text style={[styles.skillConflict, { color: theme.colors.statusDanger }]}>
-              {t("skills.conflictHint", { name: skill.name })}
-            </Text>
-          ) : null}
+        <View style={styles.skillTitleLine}>
+          <Text numberOfLines={1} style={[styles.skillName, { color: theme.colors.foreground }]}>
+            {skill.name}
+          </Text>
+          {inlineFlags.map((flag) => (
+            <TagBadge key={flag.key} label={flag.label} icon={flag.icon} tone={flag.tone} theme={theme} />
+          ))}
+          {hiddenFlags > 0 ? <Text style={[styles.moreFlags, { color: muted }]}>+{hiddenFlags}</Text> : null}
         </View>
         <View style={styles.skillControls}>
           <Pressable
@@ -427,7 +460,29 @@ function SkillRow({
 
       {expanded ? (
         <View style={[styles.details, { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border }]}>
-          <Text selectable style={[styles.detailText, { color: theme.colors.foreground }]}>
+          {skill.description ? (
+            <Text selectable style={[styles.detailDescription, { color: theme.colors.foreground }]}>
+              {skill.description}
+            </Text>
+          ) : null}
+          {skill.conflict ? (
+            <Text style={[styles.detailText, { color: theme.colors.statusDanger }]}>
+              {t("skills.conflictHint", { name: skill.name })}
+            </Text>
+          ) : null}
+          {flags.length > 0 ? (
+            <View style={styles.detailBadges}>
+              {flags.map((flag) => (
+                <TagBadge key={flag.key} label={flag.label} icon={flag.icon} tone={flag.tone} theme={theme} />
+              ))}
+            </View>
+          ) : null}
+          <View style={styles.detailBadges}>
+            {uniqueSources(skill).map((source) => (
+              <TagBadge key={source} label={source} theme={theme} />
+            ))}
+          </View>
+          <Text selectable style={[styles.detailText, { color: muted }]}>
             {t("skills.realPath", { path: skill.realPath })}
           </Text>
           <Text style={[styles.detailText, { color: muted }]}>
@@ -474,8 +529,14 @@ function SkillIssuesBox({ issues, theme }: { issues: SkillIssue[]; theme: Plugin
 }
 
 const styles = StyleSheet.create({
-  root: {
-    gap: 4,
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  intro: {
+    fontSize: 12,
+    lineHeight: 17,
   },
   toolbar: {
     gap: 10,
@@ -511,29 +572,24 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 12,
   },
-  skillMain: {
+  skillTitleLine: {
     flex: 1,
     minWidth: 0,
-    gap: 3,
-  },
-  skillTitleLine: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
     gap: 6,
+    overflow: "hidden",
   },
   skillName: {
     fontSize: 14,
     fontWeight: "500",
     flexShrink: 1,
+    minWidth: 48,
   },
-  skillDescription: {
+  moreFlags: {
     fontSize: 12,
-    lineHeight: 17,
-  },
-  skillConflict: {
-    fontSize: 12,
-    lineHeight: 17,
+    fontWeight: "500",
+    flexShrink: 0,
   },
   skillControls: {
     flexDirection: "row",
@@ -549,6 +605,17 @@ const styles = StyleSheet.create({
   detailsToggleText: {
     fontSize: 12,
     fontWeight: "500",
+  },
+  detailDescription: {
+    fontSize: 13,
+    lineHeight: 19,
+    marginBottom: 4,
+  },
+  detailBadges: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginBottom: 2,
   },
   details: {
     borderWidth: 1,

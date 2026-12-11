@@ -8,6 +8,7 @@ import { McpServerFormModal } from "./hand-mcp-form-modal";
 import { errorMessage, formatTimestamp, messages } from "./messages";
 import {
   ActionButton,
+  CollapseToggle,
   ConfirmModal,
   EmptyStateCard,
   InlineSwitch,
@@ -38,6 +39,7 @@ export function McpSection({
   const [removeTarget, setRemoveTarget] = useState<McpServerRow | null>(null);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
 
   const editing =
     formTarget?.mode === "edit" ? servers.find((server) => server.id === formTarget.id) ?? null : null;
@@ -62,8 +64,11 @@ export function McpSection({
     }
   }, [removeServer, removeTarget, t, toast]);
 
+  const enabledCount = servers.filter((server) => server.enabled).length;
   const actions = (
     <View style={styles.headerActions}>
+      {collapsed ? null : (
+      <>
       <ActionButton
         label={t("mcp.importButton")}
         icon="Download"
@@ -79,12 +84,29 @@ export function McpSection({
         compact
         onPress={() => setFormTarget({ mode: "add" })}
       />
+      </>
+      )}
+      <CollapseToggle
+        collapsed={collapsed}
+        onToggle={() => setCollapsed((value) => !value)}
+        label={collapsed ? t("mcp.expand") : t("mcp.collapse")}
+        theme={theme}
+      />
     </View>
   );
 
   return (
     <>
-      <SettingsSection title={t("mcp.sectionTitle")} trailing={actions}>
+      <SettingsSection
+        title={
+          servers.length > 0
+            ? t("mcp.sectionTitleCount", { enabled: enabledCount, total: servers.length })
+            : t("mcp.sectionTitle")
+        }
+        trailing={actions}
+      >
+        {collapsed ? null : (
+        <>
         <Text style={[styles.intro, { color: theme.colors.foregroundMuted }]}>{t("mcp.intro")}</Text>
 
         {restrictedBrains > 0 ? (
@@ -121,6 +143,8 @@ export function McpSection({
               />
             ))}
           </SettingsCard>
+        )}
+        </>
         )}
       </SettingsSection>
 
@@ -397,6 +421,7 @@ const styles = StyleSheet.create({
   headerActions: {
     flexDirection: "row",
     flexWrap: "wrap",
+    alignItems: "center",
     gap: 8,
   },
   intro: {

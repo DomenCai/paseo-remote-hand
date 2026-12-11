@@ -85,6 +85,36 @@ export function ActionButton({
   );
 }
 
+// 分区标题右侧的折叠按钮。SettingsSection 的标题只接受字符串，所以折叠入口放在 trailing。
+export function CollapseToggle({
+  collapsed,
+  onToggle,
+  label,
+  theme,
+}: {
+  collapsed: boolean;
+  onToggle(): void;
+  /** 无障碍名称，例如「展开 MCP 服务」。 */
+  label: string;
+  theme: PluginTheme;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ expanded: !collapsed }}
+      hitSlop={6}
+      onPress={onToggle}
+      style={({ pressed }) => [
+        styles.collapseToggle,
+        { borderColor: theme.colors.border, backgroundColor: theme.colors.surface2, opacity: pressed ? 0.8 : 1 },
+      ]}
+    >
+      <Icon name={collapsed ? "ChevronDown" : "ChevronUp"} size={14} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+}
+
 // 可勾选的胶囊标签，用于 brain 的允许 provider 和 hand 的允许模型。
 export function CheckChip({
   label,
@@ -501,6 +531,14 @@ const styles = StyleSheet.create({
   buttonCompact: {
     paddingHorizontal: 10,
     paddingVertical: 5,
+  },
+  collapseToggle: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
   buttonText: {
     fontSize: 13,

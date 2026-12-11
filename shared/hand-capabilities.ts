@@ -122,6 +122,8 @@ export const HandCapabilitiesSnapshotSchema = z.object({
   /** 当前受限档 brain 的数量；大于 0 时提示「受限档 brain 不使用这里的 MCP」。 */
   restrictedBrains: z.int().nonnegative(),
   scannedAt: timestamp,
+  /** 最近一次 skill 扫描失败的原因；成功后清空。从未成功时 skills 为空、scannedAt 是 1970 年，界面据此区分「扫描失败」和「没有 skill」。 */
+  skillScanError: z.string().nullable(),
 });
 export type HandCapabilitiesSnapshot = z.infer<typeof HandCapabilitiesSnapshotSchema>;
 
