@@ -105,9 +105,11 @@ The full level lets the brain use the hand tools to access any file, shell (`han
 The protocol and session mode determine the tools. The set is fixed at session creation; upgrading does not add new tools to existing sessions.
 
 - **`hand_view`**: inspects images on the hand (available at both permission levels, with per-path authorization). The brain and its model provider receive either a processed preview or the original image; originals may retain metadata.
-- **`hand_paseo`**: invokes the hand’s local `paseo` without a shell and blocks cross-daemon flags such as `--host` and `--home`. Restricted allows only `provider ls` and `provider models`, rejecting `run`, `send`, `ls`, `wait`, `logs`, `inspect`, `--mode`, and `--env`. Full allows all eight listed subcommands. Neither level exposes `stop` through `hand_paseo`.
+- **`hand_paseo`**: invokes the hand’s local `paseo` without a shell and blocks cross-daemon flags such as `--host` and `--home`. Restricted allows only `provider ls` and `provider models`, rejecting `run`, `send`, `ls`, `wait`, `logs`, `inspect`, `--mode`, and `--env`. Full also allows the listed agent operations, `archive <id> [--force]`, and `permit ls`, `permit allow`, and `permit deny` for a subagent's pending permission requests. On Full, `run` without `--mode` uses `auto` for claude and antigravity and `auto-review` for codex; other providers use their own default. Neither level exposes `stop` through `hand_paseo`.
 
-The hand and brain must use the same Remote Hand protocol version. This build uses v3 and refuses connections from older versions, including regular remote sessions. Finish active turns and confirm writeback before upgrading both plugins.
+Both levels can read selected personal skills with `hand_skill`. Only full access can call enabled Streamable HTTP MCP tools. Credentials stay on the hand; additions apply to new sessions and revocation blocks subsequent calls.
+
+The hand and brain must use the same Remote Hand protocol version. This build uses v4 and refuses connections from older versions, including regular remote sessions. Finish active turns and confirm writeback before upgrading both plugins.
 
 ### Mirror sessions (optional)
 

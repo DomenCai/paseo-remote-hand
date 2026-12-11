@@ -23,10 +23,15 @@ test("classifies allowed Paseo commands", () => {
     [["send", "id", "--prompt=--no-wait"], "send"],
     [["wait", "id", "--timeout=2"], "wait"],
     [["logs", "id", "-f"], "logs"],
+    [["--json", "archive", "id", "--force"], "archive"],
     [["inspect", "id", "--json"], "inspect"],
     [["-o", "json", "ls", "--label", "job=lint"], "ls"],
     [["provider", "ls", "--json"], "provider ls"],
     [["provider", "models", "codex", "--thinking"], "provider models"],
+    [["permit", "ls", "--json"], "permit ls"],
+    [["permit", "allow", "id", "--all"], "permit allow"],
+    [["permit", "allow", "id", "req", "--input", "{}"], "permit allow"],
+    [["permit", "deny", "id", "req", "--message", "no", "--interrupt"], "permit deny"],
   ];
   for (const [args, subcommand] of cases) {
     assert.deepEqual(classifyPaseoArgs(args), { subcommand, paths: [] }, JSON.stringify(args));
@@ -34,12 +39,12 @@ test("classifies allowed Paseo commands", () => {
 });
 
 test("refuses other commands, local-daemon selectors and unknown options", () => {
-  for (const command of ["daemon", "plugin", "config", "permit", "start", "restart", "reload", "delete", "archive", "stop", "host", "hub",
+  for (const command of ["daemon", "plugin", "config", "start", "restart", "reload", "delete", "stop", "host", "hub",
     "pair", "onboard", "agent", "terminal", "script", "schedule", "heartbeat", "import", "clone", "attach", "hooks", "status", "constructor"]) {
     assert.throws(() => classifyPaseoArgs([command, "ls"]), /subcommand .* is not allowed/);
   }
   for (const args of [["provider"], ["provider ls"], ["provider models", "claude"], ["--json", "provider ls"],
-    ["provider", "ls models"], ["provider", "diagnostic", "claude"], ["--", "daemon", "stop"]]) {
+    ["provider", "ls models"], ["provider", "diagnostic", "claude"], ["--", "daemon", "stop"], ["permit"], ["permit", "help"]]) {
     assert.throws(() => classifyPaseoArgs(args), /not allowed/);
   }
   for (const name of ["--host", "--home"]) {
@@ -123,6 +128,23 @@ test("executes argv literally with the session PATH, parent agent ID and default
   assert.ok(path.isAbsolute(output.home));
 });
 
+test("run without --mode gets the default mode for claude, codex and antigravity only", { skip: windows }, async (t) => {
+  const { options } = await fixture(t);
+  const cases: [string[], string[]][] = [
+    [["run", "--provider", "codex/gpt-6.2-astra", "task"], ["run", "--mode", "auto-review", "--provider", "codex/gpt-6.2-astra", "task"]],
+    [["--json", "run", "--provider=claude", "--", "task"], ["--json", "run", "--mode", "auto", "--provider=claude", "--", "task"]],
+    [["run", "--provider", "antigravity", "task"], ["run", "--mode", "auto", "--provider", "antigravity", "task"]],
+    [["run", "--provider", "codex", "--mode", "full-access", "task"], ["run", "--provider", "codex", "--mode", "full-access", "task"]],
+    [["run", "--provider", "pi", "task"], ["run", "--provider", "pi", "task"]],
+  ];
+  for (const [args, expected] of cases) {
+    const result = await executeHandTool("hand_paseo", { args }, options);
+    assert.equal(result.isError, false, result.text);
+    assert.deepEqual(JSON.parse(result.structured!.output).args, expected, JSON.stringify(args));
+    assert.equal(result.text.startsWith("No --mode given"), expected.length !== args.length, JSON.stringify(args));
+  }
+});
+
 test("restricted access rejects unauthorized options and paths before any CLI launch", async (t) => {
   const { root, dir, options } = await fixture(t);
   const outside = path.join(dir, "other.png");
@@ -140,7 +162,7 @@ test("restricted access rejects unauthorized options and paths before any CLI la
     [["send", "id", "--prompt-file", outside], /outside the authorized roots/],
     [["run", "--workspace=another-workspace", "task"], /approvals are not guaranteed/],
     [["send", "id", "task"], /approvals are not guaranteed/],
-    ...[["ls"], ["wait", "id"], ["logs", "id"], ["inspect", "id"]].map((args): [string[], RegExp] => [args, /cannot scope agent queries/]),
+    ...[["archive", "id", "--force"], ["permit", "ls"], ["permit", "allow", "id", "--all"], ["ls"], ["wait", "id"], ["logs", "id"], ["inspect", "id"]].map((args): [string[], RegExp] => [args, /cannot scope agent queries/]),
   ];
   if (!windows) cases.push([["run", "--image", link, "task"], /outside the authorized roots/]);
   for (const [args, message] of cases) {

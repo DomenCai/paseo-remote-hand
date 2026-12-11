@@ -23,7 +23,7 @@ Remote hand 让 agent 在另一台机器上运行，同时操作本机上的项�
 ## hand 端的控制
 
 - 每个 brain 默认处于「受限」级别：文件工具和 `hand_view`（图片查看）只能访问你在其中开过会话的项目，`hand_bash` 命令执行会被拒绝，`hand_paseo` 只允许 `provider ls` 和 `provider models`，拒绝 `run`、`send`、`ls`、`wait`、`logs`、`inspect` 以及 `--mode`、`--env`。可以在该 brain 的页面撤销项目授权。
-- 「完全」级别允许 brain 上的 agent 以 hand 当前用户的权限读写任意文件、运行 shell 命令（`hand_bash`），并通过 `hand_paseo` 调用上述八个子命令。两档的 `hand_paseo` 均不开放 `stop`。只对你信任的 brain 开启。
+- 「完全」级别允许 brain 上的 agent 以 hand 当前用户的权限读写任意文件、运行 shell 命令（`hand_bash`），并通过 `hand_paseo` 调用上述八个子命令、`archive`（归档 agent）和 `permit`（批准或拒绝子 agent 的权限请求）。两档的 `hand_paseo` 均不开放 `stop`。只对你信任的 brain 开启。
 - 「允许镜像」（默认开启）与权限档相互独立，受限档也可以开启镜像，只是没有 `hand_bash`。要隐藏这台 brain 的镜像入口，可显式关闭该设置。启动时选镜像 provider，两端均需支持镜像根校验。默认起点目前为「镜像当前 workspace」（含未提交的修改），「新建 worktree」待 Paseo 侧能力验证后再开放。可在「镜像写回」面板按轮次查看模型状态、写回状态和成功应用的文件。
 - brain 换了 relay 地址时，可以直接更新地址，不必重新配对。
 - 「可用模型」默认允许全部；关掉后可勾选哪些模型出现在模型选择里，全不勾选时该 brain 不提供模型。

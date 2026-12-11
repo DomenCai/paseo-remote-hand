@@ -64,7 +64,8 @@ test("negotiated hand_paseo is listed and executes on the hand via MCP", { skip:
   const result = await client.callTool({ name: "hand_paseo", arguments: { args } });
   assert.equal(result.isError, false, JSON.stringify(result));
   assert.deepEqual(result.content, [{
-    type: "text", text: `${JSON.stringify({ args, cwd, parent: "hand-session" })}\n\nExit code: 0`,
+    // 未写 --mode 时，hand 为 codex 补 auto-review。
+    type: "text", text: `No --mode given; started with --mode auto-review.\n${JSON.stringify({ args: ["run", "--mode", "auto-review", ...args.slice(1)], cwd, parent: "hand-session" })}\n\nExit code: 0`,
   }]);
 });
 

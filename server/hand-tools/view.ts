@@ -181,6 +181,14 @@ function webpHeader(bytes: Buffer): Header {
   return { ...header, orientation };
 }
 
+export function imageInfo(data: Buffer, mime: string) {
+  const kind = imageKind(data);
+  if (kind === "avif" || kind === "heic" || mime !== "image/" + kind) throw invalid();
+  const { width, height } = ({ png: pngHeader, jpeg: jpegHeader, gif: gifHeader, webp: webpHeader })[kind](data);
+  checkSize({ width, height });
+  return { width, height, mimeType: mime as HandImageMimeType };
+}
+
 function checkSize({ width, height }: Size) {
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) throw invalid();
   if (width > limits.maxSourceEdge || height > limits.maxSourceEdge || width * height > limits.maxPixels) {

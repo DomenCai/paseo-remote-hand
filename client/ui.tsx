@@ -1,7 +1,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState, type ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Switch, Text, View } from "react-native";
 
 export type PluginTheme = PluginSurfaceProps["theme"];
 export type PluginLayout = PluginSurfaceProps["layout"];
@@ -140,6 +140,61 @@ export function StatusBadge({
     <View style={styles.badge}>
       <View style={[styles.dot, { backgroundColor: color }]} />
       <Text style={[styles.badgeText, { color }]}>{label}</Text>
+    </View>
+  );
+}
+
+/** 列表行内的开关，用于无法套用 SettingsSwitch 整行布局的地方。 */
+export function InlineSwitch({
+  value,
+  onValueChange,
+  disabled = false,
+  accessibilityLabel,
+  theme,
+}: {
+  value: boolean;
+  onValueChange(next: boolean): void;
+  disabled?: boolean;
+  accessibilityLabel: string;
+  theme: PluginTheme;
+}) {
+  return (
+    <Switch
+      accessibilityLabel={accessibilityLabel}
+      value={value}
+      disabled={disabled}
+      onValueChange={onValueChange}
+      trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+      style={disabled ? styles.switchDisabled : undefined}
+    />
+  );
+}
+
+/** 小号描边标签，例如 skill 的来源目录和「需要 shell」。 */
+export function TagBadge({
+  label,
+  tone = "muted",
+  icon,
+  theme,
+}: {
+  label: string;
+  tone?: StatusTone;
+  icon?: string;
+  theme: PluginTheme;
+}) {
+  const color = toneColor(theme, tone);
+  return (
+    <View
+      style={[
+        styles.tagBadge,
+        {
+          backgroundColor: theme.colors.surface2,
+          borderColor: tone === "muted" ? theme.colors.border : color,
+        },
+      ]}
+    >
+      {icon ? <Icon name={icon} size={11} color={color} /> : null}
+      <Text style={[styles.tagBadgeText, { color }]}>{label}</Text>
     </View>
   );
 }
@@ -463,6 +518,23 @@ const styles = StyleSheet.create({
   },
   badgeText: {
     fontSize: 13,
+    fontWeight: "500",
+  },
+  switchDisabled: {
+    opacity: 0.5,
+  },
+  tagBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  tagBadgeText: {
+    fontSize: 11,
+    lineHeight: 16,
     fontWeight: "500",
   },
   transportBadge: {

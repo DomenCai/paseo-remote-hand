@@ -6,6 +6,7 @@ import { BrainService } from "./server/brain.ts";
 import { createBrainAgentService } from "./server/brain/index.ts";
 import { resolvePaseoHome } from "./server/daemon-location.mjs";
 import { easyTierSnapshots, importEasyTier } from "./server/direct/easytier-binary.ts";
+import { createCapabilities, blockedEndpoint } from "./server/hand-capabilities.ts";
 import { HandService } from "./server/hand.ts";
 import { createLocalDaemon, openLocalFolder } from "./server/local-daemon.ts";
 import { createHandMirrorSessions } from "./server/mirror/session.ts";
@@ -19,6 +20,8 @@ export default function contribute(server: PluginServerContext) {
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
   const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent, subagents: local.subagents });
+  const capabilities = createCapabilities(state, blockedEndpoint(paseoHome, agents.handMcpPort));
+  capabilities.register(server);
   const localRegistry = createLocalMirrorRegistry(paseoHome);
   const accessPolicy = {
     get providers() { return state.current.access.providers; },
@@ -42,7 +45,7 @@ export default function contribute(server: PluginServerContext) {
     subscribe: (listener) => hand.snapshots.subscribe(listener),
     readPolicy: async (brainId) => hand.readPolicy(brainId),
     authorizeProject: (brainId, cwd) => hand.authorizeProject(brainId, cwd),
-  }, { mirrors, paseo: local.api });
+  }, { mirrors, paseo: local.api, capabilities });
   const unregisterHook = agents.registerHook(server);
   const archiveLifetime = new AbortController();
   const unregisterArchive = server.addHook("agent.archive.after", async ({ agent, archivedAt }) => {
@@ -76,6 +79,7 @@ export default function contribute(server: PluginServerContext) {
   const visibleModels = new Map<string, string>();
   let refresh = Promise.resolve();
   const unsubscribeModels = hand.snapshots.subscribe(() => {
+    capabilities.snapshots.changed();
     for (const { brainId, models, allowedModels } of hand.brains()) {
       const current = JSON.stringify([models ?? [], allowedModels]);
       if (visibleModels.get(brainId) === current) continue;
@@ -162,6 +166,7 @@ export default function contribute(server: PluginServerContext) {
     archiveLifetime.abort();
     await agents.close();
     await provider.dispose();
+    capabilities.close();
     hand.stop();
     brain.stop();
     await local.close();

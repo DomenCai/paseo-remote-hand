@@ -113,7 +113,7 @@ test("brain ↔ hand loopback: prompts, hand tools, permissions, stop, reconnect
   await client.connect(new StreamableHTTPClientTransport(mcp.url, { requestInit: { headers: mcp.headers } }));
   t.after(() => client.close());
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(({ name }) => name).sort(), ["hand_bash", "hand_edit", "hand_glob", "hand_grep", "hand_paseo", "hand_read", "hand_view", "hand_write"]);
+  assert.deepEqual(tools.map(({ name }) => name).sort(), ["hand_bash", "hand_edit", "hand_glob", "hand_grep", "hand_paseo", "hand_read", "hand_skill", "hand_view", "hand_write"]);
   assert.match(agent.opts.config.systemPrompt ?? "", /\bhand_read\b/);
   assert.doesNotMatch(agent.opts.config.systemPrompt ?? "", /mcp__/);
   async function tool(name: string, input: object, signal?: AbortSignal) {

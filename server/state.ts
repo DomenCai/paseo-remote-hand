@@ -10,8 +10,11 @@ import {
 import { DeviceKeySchema } from "./identity.ts";
 import { resolvePaseoHome } from "./daemon-location.mjs";
 
+import { capabilityState, emptyCapabilities } from "./capability-state.ts";
+
 const StateSchema = z.object({
   version: z.literal(1),
+  capabilities: capabilityState.default(emptyCapabilities),
   endpoint: z.object({
     relay: RelayAddressSchema,
     serverId: z.uuid(),
@@ -73,7 +76,7 @@ export class StateStore {
     } else {
       const keys = generateKeyPair();
       this.#state = {
-        version: 1,
+        version: 1, capabilities: emptyCapabilities(),
         endpoint: {
           relay: DEFAULT_RELAY, serverId: randomUUID(),
           publicKeyB64: exportPublicKey(keys.publicKey), secretKeyB64: exportSecretKey(keys.secretKey),

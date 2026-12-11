@@ -8,19 +8,22 @@ import { z } from "zod";
 import { handToolSet } from "../../shared/hand-tools.ts";
 import { formatMirrorError, MIRROR_LIMITS, MirrorIdentitySchema, mirrorStreams, type SessionMode } from "../../shared/mirror.ts";
 import {
-  remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
+  MCP_CATALOG_TIMEOUT_MS, remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
   type MirrorPromptIntent, type RemoteAgentCursor, type RemoteAgentEvent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort, type RemoteSubagent,
 } from "../../shared/remote-agent.ts";
 import type { SessionConnectionSnapshot, SessionConnectionStatus } from "../../shared/session-connection.ts";
 import { handProviderId, mirrorProviderId, type BrainStatus } from "../../shared/settings.ts";
 import { DirectLinkLost } from "../direct/selected-port.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
+import { catalogDigest, grantsSchema } from "../capability-state.ts";
+import type { HandCapabilities } from "../hand-capabilities.ts";
 import { executeHandTool } from "../hand-tools/index.ts";
 import { absolutePath, sameCanonicalPath } from "../hand-tools/paths.ts";
 import { noopHandSyncBarrier, type HandSessionContext, type HandSyncBarrier, type MirrorPromptReceipt } from "../mirror/barrier.ts";
 import type { HandMirrorSessions } from "../mirror/session.ts";
 import { errorMessage, RemoteEventQueue, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
 import { Snapshots } from "../snapshots.ts";
+import { STREAM_WINDOW_BYTES } from "../streams.ts";
 import { toolResultEvents } from "../tool-result.ts";
 import { createSubsessionProjection, subagentProgressKey } from "./subsessions.ts";
 
@@ -45,6 +48,8 @@ export interface HandBrainDirectory {
 }
 
 const persistenceSchema = z.strictObject({
+  grants: grantsSchema.optional(),
+  readSkillVersions: z.record(z.uuid(), z.string().regex(/^[a-f0-9]{64}$/)).optional(),
   brainId: z.string().min(1), agentId: z.string().min(1), cwd: z.string().min(1), model: z.string().min(1), modeId: z.string().min(1).optional(),
   thinkingOptionId: z.string().min(1).optional(),
   // 只有镜像会话写入；远程会话的持久化数据与旧版相同。缺少 mode 一律视为远程模式。
@@ -64,6 +69,8 @@ type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
   handAgentId: string;
   brainLabel: string;
   connectionStatus?: SessionConnectionStatus;
+  skillVersions: Map<string, string>;
+  pendingCatalog?: string;
   // Paseo 每次打开会话都会给出，只在 hand 本机给 hand_bash 用，不持久化，也不发给 brain。
   env: Readonly<Record<string, string>>;
   lifetime: AbortController;
@@ -72,7 +79,8 @@ type Session = Omit<z.infer<typeof persistenceSchema>, "agentId" | "mode"> & {
   history: "replay" | "skip";
   cursor?: RemoteAgentCursor;
   source?: { port: RemoteAgentPort; lifetime: AbortController; ready: boolean; syncing?: Promise<void> };
-  initialSync?: AbortController;
+  /** 只在首次创建到首条提示派发之前有效；派发后停止走 agent.cancel。 */
+  firstPrompt?: AbortController;
   localFinalizing?: Promise<void>;
   activeTurn?: string;
   lastAcceptedTurn?: string;
@@ -147,7 +155,8 @@ function turn(session: Session, event: Extract<RemoteAgentEvent, { type: "turn" 
 function persistenceOf(session: Session): z.input<typeof persistenceSchema> {
   const { brainId, agentId, cwd, model, modeId, thinkingOptionId, mirror } = session;
   return {
-    brainId, agentId: agentId!, cwd, model,
+    brainId, agentId: agentId!, cwd, model, ...(session.grants && { grants: session.grants }),
+    ...(session.skillVersions.size && { readSkillVersions: Object.fromEntries(session.skillVersions) }),
     ...(modeId !== undefined && { modeId }),
     ...(thinkingOptionId !== undefined && { thinkingOptionId }),
     ...(session.mode === "mirror" && { mode: "mirror" as const, mirror }),
@@ -169,8 +178,9 @@ async function requestMirrorPrompt(port: RemoteAgentPort, params: z.input<(typeo
   }
 }
 
-export function createHandProvider(directory: HandBrainDirectory, { mirrors, barrier = mirrors?.barrier ?? noopHandSyncBarrier, paseo }: {
+export function createHandProvider(directory: HandBrainDirectory, { mirrors, barrier = mirrors?.barrier ?? noopHandSyncBarrier, paseo, capabilities }: {
   /** 镜像会话的同步钩子，见 server/mirror/barrier.ts。缺省时镜像会话在创建时报「不支持」。 */
+  capabilities?: HandCapabilities;
   barrier?: HandSyncBarrier;
   mirrors?: HandMirrorSessions;
   paseo?: () => Promise<Pick<PaseoApi, "agents">>;
@@ -262,6 +272,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
   function closeSession(session: Session) {
     if (session.mode === "mirror") void mirrors?.abandonCreate({ brainId: session.brainId, sessionId: session.handAgentId, cwd: session.cwd })
       .catch(() => console.error("Could not close the initial mirror lease."));
+    if (session.grants) capabilities?.closeSession(session.grants.ticket);
     sessions.delete(session);
     session.lifetime.abort();
     session.source?.lifetime.abort();
@@ -495,6 +506,13 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     if (name === "hand_write" || name === "hand_edit" || name === "hand_bash" || name === "hand_paseo") session.inFlightMutations.add(operation);
     const finished = executeHandTool(name, input, {
       cwd: session.cwd, roots: policy.mode === "full" ? null : policy.projects,
+      readSkill: capabilities && (async args => {
+        const before = session.skillVersions.get(args.id);
+        const result = await capabilities.skills.read(session.grants?.skills ?? [], session.skillVersions, args, policy.mode === "full", signal);
+        if (session.skillVersions.get(args.id) !== before)
+          session.emit({ type: "session.persistence", sessionId: session.id, persistence: { version: 1, data: persistenceOf(session) } });
+        return result;
+      }),
       allowShell: policy.mode === "full", env: session.env, signal, ifNoneMatch,
       onOutput(chunk) { queue.push({ type: "output", chunk }); },
     }).then((result) => {
@@ -539,6 +557,45 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       if (bindings.has(id)) continue;
       const binding = new AbortController();
       const remove = port.handle("tool.call", (params, signal) => callTool(id, port, binding.signal, params, signal));
+      const mcpOwner = (agentId: string, ticket?: string) => [...sessions].find(s => s.brainId === id &&
+        (s.agentId === agentId || (!s.agentId && !!ticket && s.pendingCatalog === ticket)) && !s.lifetime.signal.aborted);
+      const full = async (s: Session) => (await directory.readPolicy(id)).mode === "full" &&
+        (s.mode !== "mirror" || !mirrors || !!mirrors.allowed(id, s.cwd)) && bindings.get(id)?.port === port;
+      const removeCatalog = port.handle("mcp.catalog", async function*(params, incoming) {
+        const { agentId, ticket } = remoteAgentStreams["mcp.catalog"].input.parse(params);
+        const s = mcpOwner(agentId, ticket);
+        if (!s) throw new Error("Unknown hand session.");
+        if (!await full(s)) return;
+        // 一次流额度发一页；按编码后的 UTF-8 字节计入数组两端和分隔符。
+        let page: RemoteAgentJson[] = [], bytes = 2;
+        for (const { tool } of s.grants?.routes ?? []) {
+          incoming.throwIfAborted(); s.lifetime.signal.throwIfAborted();
+          const size = Buffer.byteLength(JSON.stringify(tool));
+          if (size + 2 > STREAM_WINDOW_BYTES) throw new Error("MCP tool exceeds the stream event limit.");
+          if (bytes + (page.length ? 1 : 0) + size > STREAM_WINDOW_BYTES) {
+            yield page;
+            page = []; bytes = 2;
+          }
+          bytes += (page.length ? 1 : 0) + size;
+          page.push(tool);
+        }
+        if (page.length) yield page;
+      });
+      const removeMcpCall = port.handle("mcp.call", async function*(params, incoming) {
+        const { agentId, tool, arguments: args } = remoteAgentStreams["mcp.call"].input.parse(params);
+        const s = mcpOwner(agentId);
+        if (!s?.grants || !capabilities) {
+          yield { type: "result", text: "No MCP tools are authorized for this session.", isError: true }; return;
+        }
+        const life = AbortSignal.any([s.lifetime.signal, binding.signal, port.signal]);
+        const signal = AbortSignal.any([life, incoming]);
+        const op = {}; s.inFlightMutations.add(op);
+        try {
+          for (const e of await capabilities.call(s.grants, tool, args, life, signal, () => full(s))) {
+            signal.throwIfAborted(); yield toRemoteJson(e);
+          }
+        } finally { s.inFlightMutations.delete(op); }
+      });
       const removeSync = mirrors && port.handle("mirror.sync", (params, signal) => syncMirror(id, port, binding.signal, params, signal));
       const removeCanRemove = mirrors && port.handle("mirror.can-remove", async (params, incoming) => {
         const signal = AbortSignal.any([binding.signal, incoming]);
@@ -552,12 +609,17 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       bindings.set(id, { port, remove: () => {
         binding.abort();
         remove();
+          removeCatalog(); removeMcpCall();
         removeSync?.();
         removeCanRemove?.();
         port.signal.removeEventListener("abort", reconcileDirectory);
       } });
     }
     for (const session of sessions) {
+      const ticket = session.grants?.ticket;
+      if (ticket && session.grants!.routes.length && capabilities) void directory.readPolicy(session.brainId).then(policy => {
+        if (policy.mode !== "full" || (session.mode === "mirror" && mirrors && !mirrors.allowed(session.brainId, session.cwd))) capabilities.closeSession(ticket);
+      }).catch(() => capabilities.closeSession(ticket));
       if (session.mode === "mirror" && mirrors && !mirrors.allowed(session.brainId, session.cwd)) {
         for (const call of session.mirrorToolCalls) call.abort();
       }
@@ -689,7 +751,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
               }
               signal.throwIfAborted();
               const session: Session = {
-                ...data, mode, create, id: input.sessionId, handAgentId: input.config.env.PASEO_AGENT_ID || input.sessionId,
+                ...data, mode, create, skillVersions: new Map(Object.entries(data.readSkillVersions ?? {})), id: input.sessionId, handAgentId: input.config.env.PASEO_AGENT_ID || input.sessionId,
                 brainLabel: name, env: input.config.env, emit, lifetime: new AbortController(), opened: input.requestId,
                 history: input.history, endedTurns: new Set(), itemRevisions: new Map(), pendingPermissions: new Set(),
                 showSubsessions: capabilities.includes("session.subsession"),
@@ -727,8 +789,8 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
               break;
             }
             case "session.interrupt":
-              if (session.initialSync) {
-                session.initialSync.abort(new Error("镜像首次同步已取消。"));
+              if (session.firstPrompt) {
+                session.firstPrompt.abort(new Error(session.mode === "mirror" && !session.agentId ? "镜像首次同步已取消。" : "首条提示已取消，未发送。"));
                 emit({ type: "request.completed", requestId: input.requestId });
                 break;
               }
@@ -757,15 +819,13 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
   });
 
   /** 第一次发送提示时在 brain 上创建 agent，补交持久化数据并开始订阅它的事件。 */
-  async function createRemoteAgent(session: Session, create: CreateRequest) {
+  async function createRemoteAgent(session: Session, create: CreateRequest, first: AbortSignal) {
     const port = bindings.get(session.brainId)?.port;
     if (!port) throw new Error("等待本机：请在连接恢复后再发送提示。");
+    const signal = AbortSignal.any([session.lifetime.signal, port.signal, first]);
     let request = create;
     if (session.mode === "mirror") {
       // 钩子内核对授权、登记会话并完成首次同步，之后才能创建 agent。
-      const initial = new AbortController();
-      session.initialSync = initial;
-      const signal = AbortSignal.any([session.lifetime.signal, port.signal, initial.signal]);
       try {
         const mirror = await barrier.beforeCreate(hookContext(session, port, signal));
         if (!mirror) throw new Error(formatMirrorError("unsupported", "Mirror sessions are not available in this version of Remote Hand."));
@@ -775,13 +835,27 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       } catch (error) {
         await mirrors?.abandonCreate({ brainId: session.brainId, sessionId: session.handAgentId, cwd: session.cwd });
         throw error;
-      } finally { session.initialSync = undefined; }
+      }
     }
-    const created = await remoteRequest(port, "agent.create", request, session.lifetime.signal,
-      session.mode === "mirror" ? { timeoutMs: MIRROR_LIMITS.requestTimeoutMs } : undefined).catch(async (error: unknown) => {
+    if (capabilities) {
+      const grants = await capabilities.capture((await directory.readPolicy(session.brainId)).mode === "full");
+      if (grants.skills.length || grants.routes.length) {
+        session.grants = grants;
+        if (grants.skills.length) request = { ...request, skills: grants.skills.map(({ id, name, description }) => ({ id, name, description })) };
+        if (grants.routes.length) {
+          session.pendingCatalog = grants.ticket;
+          request = { ...request, mcpCatalog: { ticket: grants.ticket, count: grants.routes.length, digest: catalogDigest(grants.routes.map(r => r.tool)) } };
+        }
+      } else session.grants = undefined;
+    }
+    const created = await remoteRequest(port, "agent.create", request, signal,
+      request.mcpCatalog ? { timeoutMs: MCP_CATALOG_TIMEOUT_MS } :
+        session.mode === "mirror" ? { timeoutMs: MIRROR_LIMITS.requestTimeoutMs } : undefined).catch(async (error: unknown) => {
+      session.pendingCatalog = undefined;
       if (session.mode === "mirror") await mirrors?.abandonCreate({ brainId: session.brainId, sessionId: session.handAgentId, cwd: session.cwd });
       throw error;
     });
+    session.pendingCatalog = undefined;
     session.lifetime.signal.throwIfAborted();
     if (session.mode === "remote" || !mirrors) await directory.authorizeProject(session.brainId, session.cwd);
     session.agentId = created.agentId;
@@ -801,6 +875,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     };
     let source = session.source;
     let release: (() => void) | undefined;
+    let first: AbortController | undefined;
     let mirrorPromptAttempted = false;
     let receipt: MirrorPromptReceipt | undefined;
     const hostSteerTurn = prompt.delivery === "steer" ? session.activeTurn ?? session.lastAcceptedTurn : undefined;
@@ -834,12 +909,14 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       if (session.promptGate) throw new Error("A prompt is already being accepted for this session.");
       // 等 prompt_result 后再交付同一轮的事件，避免很短的 turn 先结束再被宿主标记为运行。
       session.promptGate = new Promise<void>((resolve) => { release = resolve; });
-      const target = existing && source ? { source, agentId: existing } : await createRemoteAgent(session, session.create!);
+      if (!existing) session.firstPrompt = first = new AbortController();
+      const target = existing && source ? { source, agentId: existing } : await createRemoteAgent(session, session.create!, first!.signal);
+      first?.signal.throwIfAborted();
       source = target.source;
       const content = prompt.input.content;
       const text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
       const mirrorPrompt = session.mode === "mirror" && session.mirror && {
-        ...hookContext(session, source.port, AbortSignal.any([session.lifetime.signal, source.lifetime.signal, source.port.signal])),
+        ...hookContext(session, source.port, AbortSignal.any([session.lifetime.signal, source.lifetime.signal, source.port.signal, ...(first ? [first.signal] : [])])),
         agentId: target.agentId, mirror: session.mirror, clientMessageId: prompt.clientMessageId,
       };
       const params = {
@@ -848,6 +925,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
         images: content.flatMap((part) => part.type === "image" ? [{ data: part.data, mimeType: part.mimeType }] : []),
       };
       if (!mirrorPrompt) {
+        session.firstPrompt = undefined;
         emit(await remoteRequest(source.port, "agent.prompt", params, source.lifetime.signal));
         return;
       }
@@ -864,8 +942,14 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
       const prepared = await barrier.beforePrompt({ ...mirrorPrompt, firstTurn: !existing, intent });
       if (!prepared) throw new Error(formatMirrorError("unsupported", "No mirror write lease was prepared for this prompt."));
       if (prepared.prependText) params.text = `${prepared.prependText}\n\n${text}`;
-      mirrorPromptAttempted = true;
-      receipt = await requestMirrorPrompt(source.port, { ...params, intent, lease: prepared.lease }, mirrorPrompt.signal);
+      session.firstPrompt = undefined;
+      if (first?.signal.aborted) {
+        // beforePrompt 已登记提示，明确记录未发送，不能把它留成等待 brain 回执。
+        receipt = { type: "not_sent", error: { message: errorMessage(first.signal.reason) } };
+      } else {
+        mirrorPromptAttempted = true;
+        receipt = await requestMirrorPrompt(source.port, { ...params, intent, lease: prepared.lease }, mirrorPrompt.signal);
+      }
       const finalizer = { ...mirrorPrompt, receipt };
       try { await barrier.afterPrompt(finalizer); }
       catch (error) {
@@ -888,6 +972,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
         "提示发送结果未知。重连后请先核对时间线。" : errorMessage(error) } });
     } finally {
       if (release) {
+        session.firstPrompt = undefined;
         session.promptGate = undefined;
         release();
       }

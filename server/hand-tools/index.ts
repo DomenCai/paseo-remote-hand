@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { handTools, type HandToolName, type HandToolResult } from "../../shared/hand-tools.ts";
+import { handTools, type HandToolInput, type HandToolName, type HandToolResult } from "../../shared/hand-tools.ts";
 import { mutateFile, readFile } from "./files.ts";
 import { HandPaths, hasCode } from "./paths.ts";
 import { runPaseo } from "./paseo.ts";
@@ -8,6 +8,7 @@ import { runShell, type HandShell } from "./shell.ts";
 import { viewImages } from "./view.ts";
 
 export interface HandToolOptions {
+  readSkill?: (input: HandToolInput<"hand_skill">) => Promise<HandToolResult<"hand_skill">>;
   /** null 表示「完全」级别；否则是「受限」级别下已授权的项目根目录。 */
   roots: string[] | null;
   allowShell: boolean;
@@ -36,6 +37,9 @@ export async function executeHandTool(name: string, input: unknown, options: Han
       return cwd;
     };
     switch (name) {
+      case "hand_skill":
+        if (!options.readSkill) throw new Error("No skills are authorized in this session.");
+        return await options.readSkill(handTools.hand_skill.input.parse(input));
       case "hand_read":
         return await readFile(handTools[name].input.parse(input), paths, signal);
       case "hand_write":

@@ -155,7 +155,7 @@ test("远程会话的工具集在创建时固定，且不调用镜像钩子", { 
   const [record] = fake.records.values();
   assert.equal(ownerOf(record).mode, undefined);
   assert.equal(ownerOf(record).mirror, undefined);
-  const expected = ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view"];
+  const expected = ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view", "hand_skill"];
   assert.deepEqual(record.opts.metadata!["remote-hand.tools"], expected);
   assert.equal(record.opts.config.systemPrompt, remotePrompt(record.snapshot().metadata!, ""));
   const client = await mcpClient(t, record.launch!);
@@ -170,8 +170,8 @@ const remotePrompt = (metadata: Record<string, unknown>, suffix: string) => {
   const { handPlatform, handCwd } = metadata["remote-hand.session"] as { handPlatform: string; handCwd: string };
   return `The project is on the user's hand computer (${handPlatform}). The absolute project path is ${JSON.stringify(handCwd)}.\n` +
     "Your current working directory on the brain is an empty placeholder. It does not contain the project.\n" +
-    "Use only these tools from the remote-hand MCP server for project file and command operations: hand_read, hand_write, hand_edit, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view. " +
-    "Match these tool names even if your provider adds a server prefix or exposes them through a tool runner. Use the hand computer's absolute paths and shell syntax. If the hand disconnects or a tool result is unknown, do not retry a write, edit or command automatically." + suffix;
+    "Use only these tools from the remote-hand MCP server for project file and command operations: hand_read, hand_write, hand_edit, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view, hand_skill. " +
+    "Match these tool names even if your provider adds a server prefix or exposes them through a tool runner. Use the hand computer's absolute paths and shell syntax. If the hand disconnects or a tool result is unknown, do not retry a write, edit or command automatically. Local Paseo tools operate on the brain. Use hand_paseo for project delegation on the hand." + suffix;
 };
 
 const summary = {
@@ -247,7 +247,7 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
   assert.deepEqual(ownerOf(record).mirror, { mirrorId: mirror.mirrorId });
   const prompt = record.opts.config.systemPrompt ?? "";
   assert.match(prompt, /^MIRROR CONTEXT\nUse native tools such as Read, Edit, and Grep/);
-  assert.match(prompt, /hand_read, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view, hand_sync\./);
+  assert.match(prompt, /hand_read, hand_glob, hand_grep, hand_bash, hand_paseo, hand_view, hand_skill, hand_sync\./);
   assert.doesNotMatch(prompt, /Use only these tools/);
   const row = (record.handle.timeline as unknown as { refetch: () => Promise<{ entries: { item: { type: string; text?: string } }[] }> });
   const [message] = (await row.refetch()).entries;
@@ -258,7 +258,7 @@ test("镜像会话：各钩子在真实位置按顺序调用，工具集去掉�
 
   const client = await mcpClient(t, record.launch!);
   const names = (await client.listTools()).tools.map(({ name }) => name);
-  assert.deepEqual(names, ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view", "hand_sync"]);
+  assert.deepEqual(names, ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view", "hand_skill", "hand_sync"]);
   const bash = await client.callTool({ name: "hand_bash", arguments: { command: process.platform === "win32" ? "Write-Output ran" : "printf ran" } });
   assert.match((bash.content as { text: string }[])[0].text, /ran/);
   await client.callTool({ name: "hand_glob", arguments: { pattern: "*" } });

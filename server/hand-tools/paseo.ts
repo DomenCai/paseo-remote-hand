@@ -31,12 +31,23 @@ const commandOptions = new Map<string, { flags?: string[]; values?: string[] }>(
   ["wait", { values: ["--timeout"] }],
   ["logs", { flags: ["-f", "--follow"], values: ["--tail", "--filter", "--since"] }],
   ["inspect", {}],
+  ["archive", { flags: ["--force"] }],
   ["ls", { flags: ["-a", "--all", "-g", "--global", "--background"], values: ["--label", "--thinking"] }],
 ]);
 const providerOptions = new Map<string, { flags?: string[] }>([
   ["ls", {}],
   ["models", { flags: ["--thinking"] }],
 ]);
+// 让 brain 上的 agent 处理子 agent 卡住的权限请求。permit ls 列出 daemon 上所有待批请求。
+const permitOptions = new Map<string, { flags?: string[]; values?: string[] }>([
+  ["ls", {}],
+  ["allow", { flags: ["--all"], values: ["--input"] }],
+  ["deny", { flags: ["--all", "--interrupt"], values: ["--message"] }],
+]);
+const twoLevel = new Map([["provider", providerOptions], ["permit", permitOptions]]);
+// run 未写 --mode 时补的默认模式，让子 agent 尽量不停下来等审批。表外的 provider（如 pi）用它自己的默认值。
+// Codex 的 auto 是会弹审批的「Default Permissions」，auto-review 才由审批子 agent 代批。
+export const DEFAULT_RUN_MODES: Readonly<Record<string, string>> = { claude: "auto", codex: "auto-review", antigravity: "auto" };
 
 const daemonSelectors = new Set(["--host", "--home"]);
 const displayArg = (value: string) => JSON.stringify(value.slice(0, 60));
@@ -45,6 +56,7 @@ function parsePaseoArgs(args: readonly string[]) {
   if (args.some((arg) => arg.includes("\0"))) throw new Error("Paseo arguments cannot contain NUL characters.");
   const flags = new Set<string>();
   const paths: string[] = [];
+  let provider: string | undefined;
   let i = 0;
 
   function readOption(options: { flags?: string[]; values?: string[] } = {}) {
@@ -57,6 +69,7 @@ function parsePaseoArgs(args: readonly string[]) {
       const value = equal < 0 ? args[i++] : arg.slice(equal + 1);
       if (value === undefined) throw new Error(`Paseo option ${name} requires a value.`);
       flags.add(name);
+      if (name === "--provider") provider = value;
       if (name === "--cwd" || name === "--image") paths.push(value);
       if (name === "--prompt-file") paths.push(value.trim());
       if (name === "--output-schema" && !value.trimStart().startsWith("{")) paths.push(value.trim());
@@ -69,18 +82,22 @@ function parsePaseoArgs(args: readonly string[]) {
 
   // 允许在子命令前传全局输出选项，但不允许用 -- 改变子命令的解析边界。
   while (args[i]?.startsWith("-")) readOption();
+  const rootIndex = i;
   const root = args[i++] ?? "";
   // 分别匹配原始 argv；CLI 不会把单个字符串拆成两级命令，未知命令可能被当成路径。
-  const action = root === "provider" ? args[i++] ?? "" : undefined;
+  const actions = twoLevel.get(root);
+  const action = actions ? args[i++] ?? "" : undefined;
   const subcommand = action === undefined ? root : `${root} ${action}`;
-  const options = action === undefined ? commandOptions.get(root) : providerOptions.get(action);
+  const options = action === undefined ? commandOptions.get(root) : actions?.get(action);
   if (!options) throw new Error(`Paseo subcommand ${displayArg(subcommand)} is not allowed.`);
+  const positional: string[] = [];
   while (i < args.length) {
-    if (args[i] === "--") break;
+    if (args[i] === "--") { positional.push(...args.slice(i + 1)); break; }
     if (args[i].startsWith("-") && args[i] !== "-") readOption(options);
-    else i++;
+    else positional.push(args[i++]);
   }
-  return { command: { subcommand, paths }, flags };
+  if (root === "archive" && (positional.length !== 1 || !positional[0].trim() || positional[0].startsWith("-"))) throw new Error("Expected archive <id>.");
+  return { command: { subcommand, paths }, flags, provider, rootIndex };
 }
 
 /** 返回通过 hand Paseo 参数校验的子命令和路径。 */
@@ -176,7 +193,7 @@ function boundPaseoResult(result: PaseoResult): PaseoResult {
 export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, options: PaseoRunOptions): Promise<HandToolResult<"hand_paseo">> {
   const { signal } = options;
   signal.throwIfAborted();
-  const { command: { subcommand, paths }, flags } = parsePaseoArgs(input.args);
+  const { command: { subcommand, paths }, flags, provider, rootIndex } = parsePaseoArgs(input.args);
   if (options.roots !== null) {
     for (const flag of ["--mode", "--env"]) {
       if (flags.has(flag)) throw new Error(`Paseo option ${flag} is not allowed in restricted mode.`);
@@ -194,9 +211,18 @@ export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, 
     }
   }
 
+  let args = input.args;
+  let note = "";
+  const mode = subcommand === "run" && !flags.has("--mode") && provider ? DEFAULT_RUN_MODES[provider.split("/")[0]] : undefined;
+  if (mode) {
+    // 紧跟子命令插入，不受提示词之后的 -- 影响。
+    args = [...args.slice(0, rootIndex + 1), "--mode", mode, ...args.slice(rootIndex + 1)];
+    note = `No --mode given; started with --mode ${mode}.\n`;
+  }
+
   const missing = "paseo was not found on the hand session's PATH. Install the Paseo CLI or add its directory to PATH.";
   const env = localPaseoEnv(options.env);
-  const command = await paseoExecutable(input.args, env);
+  const command = await paseoExecutable(args, env);
   signal.throwIfAborted();
   if (!command) throw new Error(missing);
   if (options.roots !== null) {
@@ -214,10 +240,10 @@ export async function runPaseo(input: HandToolInput<"hand_paseo">, cwd: string, 
     throw error;
   });
   const { cancelled, timedOut } = result.structured;
-  const uncertain = (cancelled || timedOut) && (subcommand === "run" || subcommand === "send");
+  const uncertain = (cancelled || timedOut) && ["run", "send", "archive", "permit allow", "permit deny"].includes(subcommand);
   return boundPaseoResult({
     ...result,
-    text: uncertain ? `${result.text}\nThe daemon may already have accepted the command. Check the agent before retrying.` : result.text,
+    text: note + (uncertain ? `${result.text}\nThe daemon may already have accepted the command. Check the agent before retrying.` : result.text),
     structured: { ...result.structured, subcommand },
   });
 }

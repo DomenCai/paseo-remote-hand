@@ -83,7 +83,8 @@ type CommandOptions = {
 export async function runCommands(
   commands: readonly { executable: string; args: readonly string[] }[],
   cwd: string,
-  { env, signal, onOutput, timeoutMs = DEFAULT_TIMEOUT_MS, resolveExecutable, notFound }: CommandOptions & {
+  { env, signal, onOutput, stdoutOnly, timeoutMs = DEFAULT_TIMEOUT_MS, resolveExecutable, notFound }: CommandOptions & {
+    stdoutOnly?: boolean;
     timeoutMs?: number;
     resolveExecutable?: (candidate: string) => Promise<string | undefined>;
     notFound: string;
@@ -125,7 +126,7 @@ export async function runCommands(
 
       [child.stdout, child.stderr].forEach((stream, i) => {
         stream.on("data", (chunk: Buffer) => {
-          if (truncated) return;
+          if (truncated || (stdoutOnly && i === 1)) return;
           const length = Math.min(chunk.length, MAX_RESULT_BYTES - bytes);
           bytes += length;
           emit(decoders[i].write(chunk.subarray(0, length)));

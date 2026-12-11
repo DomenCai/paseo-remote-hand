@@ -82,10 +82,10 @@ export const handTools = {
       description: z.string().optional().describe("A short description of what the command does."),
     }),
   },
-  // L1 负责这一项的说明文字和参数细节；改动不能破坏下面 HandToolOutputs 的约定。
+  // 子命令由 hand 按当前权限复核。
   hand_paseo: {
     name: "hand_paseo",
-    description: "Run the Paseo CLI against the hand's local daemon. Pass arguments as an array without the leading \"paseo\"; no shell is involved. Full access allows run, send, wait, logs, inspect, ls, provider ls and provider models. Restricted access allows only provider ls and provider models. Agents started here are attached to this session. Use --no-wait to start or send without waiting. If a launch result is lost, look the agent up with ls before starting another. Returns combined output and the exit code.",
+    description: "Run the Paseo CLI against the hand's local daemon. Pass arguments as an array without the leading \"paseo\"; no shell is involved. Full access allows run, send, wait, logs, inspect, archive <id> [--force], ls, provider ls, provider models, permit ls, permit allow <agent> [req_id] [--all] [--input <json>] and permit deny <agent> [req_id] [--all] [--message <msg>] [--interrupt]. Restricted access allows only provider ls and provider models. Agents started here are attached to this session. Pass --provider and --mode to run so the agent can work unattended; if --mode is omitted, the hand uses auto for claude and antigravity and auto-review for codex, otherwise the provider default. A started agent may still stop for approval: wait returns status \"permission\" when it does, and inspect lists PendingPermissions. Review the request, then use permit allow or permit deny instead of waiting again. Use --no-wait to start or send without waiting. If a launch result is lost, look the agent up with ls before starting another. Returns combined output and the exit code.",
     input: z.strictObject({
       args: z.array(z.string().max(65_536)).min(1).max(256)
         .describe("Arguments after \"paseo\", e.g. [\"run\", \"--provider\", \"codex\", \"Review the uncommitted changes\"]."),
@@ -110,6 +110,11 @@ export const handTools = {
         .describe(`Longest edge in pixels after resizing. Defaults to ${HAND_VIEW_LIMITS.defaultMaxEdge}.`),
     }),
   },
+  hand_skill: {
+    name: "hand_skill",
+    description: "Read a selected hand skill by its session index id. Omit path for the instructions and package files; pass a relative path to read an attachment.",
+    input: z.strictObject({ id: z.string().min(1), path: z.string().min(1).max(32767).optional(), offset: line.optional(), limit: line.optional() }),
+  },
   hand_sync: {
     name: "hand_sync",
     description: "Inspect or synchronize the current mirror. status lists changes; diff with one project-relative file shows current -hand/+brain lines. Neither changes files. Pull (hand to brain) or push (brain to hand) stops for conflicts. To resolve a conflict, inspect diff first. Only pull with force:true and one conflicted file explicitly discards the brain version; then edit and push normally. Scoped pull can include ignored generated text. Run an explicit push before a command that needs mirror edits and an explicit pull for command or hand_paseo outputs.",
@@ -126,6 +131,7 @@ export type HandGrepMatch =
   | { path: string; line: number; text: string; match: boolean };
 
 export interface HandToolOutputs {
+  hand_skill: HandToolOutputs["hand_read"];
   hand_sync: never;
   hand_read: { sha256: string; totalLines: number; offset: number; nextOffset?: number; binary?: true };
   hand_write: { path: string; sha256: string };

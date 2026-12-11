@@ -14,8 +14,8 @@ import { StateStore } from "./state.ts";
 
 test("工具集按模式固定，旧会话缺快照仍使用原来的六个工具", () => {
   assert.deepEqual(LEGACY_HAND_TOOLS, ["hand_read", "hand_write", "hand_edit", "hand_glob", "hand_grep", "hand_bash"]);
-  assert.deepEqual(handToolSet("remote"), [...LEGACY_HAND_TOOLS, "hand_paseo", "hand_view"]);
-  assert.deepEqual(handToolSet("mirror"), ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view", "hand_sync"]);
+  assert.deepEqual(handToolSet("remote"), [...LEGACY_HAND_TOOLS, "hand_paseo", "hand_view", "hand_skill"]);
+  assert.deepEqual(handToolSet("mirror"), ["hand_read", "hand_glob", "hand_grep", "hand_bash", "hand_paseo", "hand_view", "hand_skill", "hand_sync"]);
 });
 
 test("hand_paseo、hand_view 的输入是严格的", () => {

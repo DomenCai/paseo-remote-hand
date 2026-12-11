@@ -78,7 +78,7 @@ export async function readRegular(paths: HandPaths, target: string, signal: Abor
   }
 }
 
-export async function readFile(input: HandToolInput<"hand_read">, paths: HandPaths, signal: AbortSignal): Promise<HandToolResult<"hand_read">> {
+export async function readFile(input: HandToolInput<"hand_read">, paths: HandPaths, signal: AbortSignal, byteBudget = MAX_RESULT_BYTES): Promise<HandToolResult<"hand_read">> {
   const { bytes } = await readRegular(paths, await paths.authorize(input.path), signal);
   const hash = sha256(bytes);
   const offset = input.offset ?? 1;
@@ -94,7 +94,7 @@ export async function readFile(input: HandToolInput<"hand_read">, paths: HandPat
   }
   const end = Math.min(lines.length, offset - 1 + Math.min(input.limit ?? MAX_READ_LINES, MAX_READ_LINES));
   const result: string[] = [];
-  let left = MAX_RESULT_BYTES - 200;
+  let left = byteBudget - 200;
   let i = offset - 1;
   while (i < end) {
     const prefix = `${i + 1}\t`;

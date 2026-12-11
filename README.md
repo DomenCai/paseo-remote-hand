@@ -105,9 +105,11 @@ node dev/rpc.mjs brains.set-policy '{"brainId":"<brainId>","policy":"full"}'
 工具由当前协议和会话模式确定，工具集在创建时固定；升级不会给已有会话添加新工具。
 
 - **`hand_view`**：查看 hand 上的图片（两档均可用，逐路径核对授权）。发往 brain 和模型服务商的可能是处理后的预览图，也可能是原图；原图可能保留元数据。
-- **`hand_paseo`**：不经 shell 直接调用 hand 本机的 `paseo`，拦下 `--host`、`--home` 等跨 daemon 参数。受限档只允许 `provider ls` 和 `provider models`，拒绝 `run`、`send`、`ls`、`wait`、`logs`、`inspect` 以及 `--mode`、`--env`；完全档允许上述八个子命令。两档的 `hand_paseo` 均不开放 `stop`。
+- **`hand_paseo`**：不经 shell 直接调用 hand 本机的 `paseo`，拦下 `--host`、`--home` 等跨 daemon 参数。受限档只允许 `provider ls` 和 `provider models`，拒绝 `run`、`send`、`ls`、`wait`、`logs`、`inspect` 以及 `--mode`、`--env`；完全档还允许上述查询、启动和发送命令，以及 `archive <id> [--force]` 和处理子 agent 权限请求的 `permit ls`、`permit allow`、`permit deny`。完全档 `run` 未写 `--mode` 时，claude 和 antigravity 默认用 `auto`，codex 默认用 `auto-review`，其他 provider 用各自的默认模式。两档的 `hand_paseo` 均不开放 `stop`。
 
-hand 和 brain 必须使用相同的 Remote Hand 协议版本。本版使用 v3；与旧版混用会拒连，包括普通远程会话。升级前先结束活跃会话并确认写回，再升级两端插件。
+两档都可用 `hand_skill` 按需读取手动勾选的个人 skill；只有完全档可调用已启用的 Streamable HTTP MCP 工具。认证配置保留在 hand，新勾选的能力在新会话生效，取消授权会阻止后续调用。
+
+hand 和 brain 必须使用相同的 Remote Hand 协议版本。本版使用 v4；与旧版混用会拒连，包括普通远程会话。升级前先结束活跃会话并确认写回，再升级两端插件。
 
 ### 镜像会话（可选）
 

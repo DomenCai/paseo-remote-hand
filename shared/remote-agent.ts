@@ -13,6 +13,15 @@ const agent = z.strictObject({ agentId: id });
 export const remoteAgentCursor = z.strictObject({ epoch: id, seq: z.number().int().nonnegative() });
 export type RemoteAgentCursor = z.infer<typeof remoteAgentCursor>;
 
+export const skillIndexSchema = z.array(z.strictObject({ id, name: id, description: id }));
+export const MCP_CATALOG_TIMEOUT_MS = 60_000;
+export const mcpSummarySchema = z.strictObject({ ticket: z.uuid(), count: z.int().positive().max(16384), digest: z.string().regex(/^[a-f0-9]{64}$/) });
+export const mcpCatalogTool = z.strictObject({
+  name: z.string().regex(/^hm_[a-zA-Z0-9_-]{1,43}$/), description: z.string(),
+  inputSchema: z.object({ type: z.literal("object") }).catchall(remoteAgentJson),
+});
+export type McpCatalogTool = z.infer<typeof mcpCatalogTool>;
+
 const model = z.strictObject({
   id, label: id, description: z.string().optional(), isDefault: z.boolean().optional(),
   contextWindowMaxTokens: z.number().optional(),
@@ -133,6 +142,7 @@ export const remoteAgentRequests = {
     input: z.strictObject({
       // 只有用户选了档位才发送；档位必须来自 brain 的 agent.thinking。
       provider: providerId, model: id, modeId: id.optional(), thinkingOptionId: id.optional(), handCwd: id.max(32767),
+      skills: skillIndexSchema.optional(), mcpCatalog: mcpSummarySchema.optional(),
       handPlatform: platform, title: z.string().optional(),
       // 远程模式不需要镜像身份。
       // 镜像模式必须同时携带经 brain 登记的镜像租约和初始摘要。
@@ -174,6 +184,8 @@ export const remoteAgentStreams = {
     }),
     event: remoteAgentEvents,
   },
+  "mcp.catalog": { input: agent.extend({ ticket: z.uuid().optional() }), event: z.array(mcpCatalogTool).min(1).max(16384) },
+  "mcp.call": { input: agent.extend({ tool: id, arguments: remoteAgentObject }), event: remoteToolEvents },
   "tool.call": {
     input: agent.extend({
       name: z.enum(HAND_TOOL_NAMES), input: remoteAgentObject,

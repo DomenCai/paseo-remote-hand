@@ -10,7 +10,7 @@ import { TOOL_IMAGE_CHUNK_BYTES, type RemoteToolEvent } from "../shared/remote-a
 const isRef = (image: HandToolImage | HandToolImageRef): image is HandToolImageRef => "notModified" in image;
 
 /** hand 端：把执行结果拆成流事件，按顺序发送。 */
-export function toolResultEvents(result: HandToolResult): RemoteToolEvent[] {
+export function toolResultEvents(result: Omit<HandToolResult, "structured"> & { structured?: unknown }): RemoteToolEvent[] {
   const { images, ...rest } = result;
   const events: RemoteToolEvent[] = [];
   images?.forEach((image) => {

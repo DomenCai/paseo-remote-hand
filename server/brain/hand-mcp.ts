@@ -1,7 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { ListToolsRequestSchema, CallToolRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { McpCatalogTool } from "../../shared/remote-agent.ts";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { handTools, type HandToolName, type HandToolResult } from "../../shared/hand-tools.ts";
 import type { MirrorIdentity, SessionMode } from "../../shared/mirror.ts";
@@ -53,6 +55,7 @@ export interface HandMcpSession {
   mode: SessionMode;
   /** 只注册这些工具。 */
   tools: readonly HandToolName[];
+  catalog?: McpCatalogTool[];
   /** 只保存稳定身份，不能在 MCP lease 里保存写锁代次。 */
   mirror?: MirrorIdentity;
 }
@@ -61,6 +64,7 @@ export type HandMcpIdentity = { agentId: string; deviceId: string; session: Hand
 
 export function createHandMcp(
   call: (identity: HandMcpIdentity, name: HandToolName, input: unknown, signal: AbortSignal) => Promise<HandToolResult>,
+  proxy?: (identity: HandMcpIdentity, tool: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<CallToolResult>,
 ) {
   const leases = new Map<string, {
     token: string; deviceId: string; session: HandMcpSession; lifetime: AbortController; transport: "http" | "stdio";
@@ -98,14 +102,26 @@ export function createHandMcp(
     }
     const disconnect = new AbortController();
     res.once("close", () => disconnect.abort());
-    const mcp = new McpServer({ name: handMcpName, version: "1.0.0" });
-    for (const { name, description, input } of lease.session.tools.map((tool) => handTools[tool])) {
-      mcp.registerTool<z.ZodType, z.ZodType>(name, { description, inputSchema: input }, async (args, { signal }) => {
-        const result = await call({ agentId, deviceId: lease.deviceId, session: lease.session }, name, args,
-          AbortSignal.any([signal, disconnect.signal, lease.lifetime.signal]));
+    const mcp = new Server({ name: handMcpName, version: "1.0.0" }, { capabilities: { tools: {} } });
+    const local = lease.session.tools.map(tool => handTools[tool]);
+    const catalog = lease.session.catalog ?? [];
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({       tools: [
+        ...local.map(({ name, description, input }) => ({ name, description, inputSchema: z.toJSONSchema(input, { target: "draft-7" }) })),
+        ...catalog,
+      ]     }));
+    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
+      const identity = { agentId, deviceId: lease.deviceId, session: lease.session };
+      const stop = AbortSignal.any([signal, disconnect.signal, lease.lifetime.signal]);
+      const tool = local.find(t => t.name === params.name);
+      if (tool) {
+        const args = tool.input.safeParse(params.arguments ?? {});
+        if (!args.success) return { content: [{ type: "text", text: "Invalid hand tool arguments." }], isError: true };
+        const result = await call(identity, tool.name, args.data, stop);
         return { content: mcpContent(result), isError: result.isError };
-      });
-    }
+      }
+      if (proxy && catalog.some(t => t.name === params.name)) return proxy(identity, params.name, params.arguments ?? {}, stop);
+      return { content: [{ type: "text", text: "Unknown hand tool." }], isError: true };
+    });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, enableJsonResponse: lease.transport === "stdio",
     });
@@ -158,6 +174,7 @@ export function createHandMcp(
         },
       };
     },
+    port: () => { const a = server.address(); return a && typeof a === "object" ? a.port : undefined; },
     revoke,
     async close() {
       closed = true;

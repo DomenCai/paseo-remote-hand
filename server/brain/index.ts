@@ -10,7 +10,7 @@ import {
 } from "../../shared/hand-tools.ts";
 import { MirrorIdentitySchema, SessionModeSchema, mirrorRequests, type MirrorLease, type MirrorSummary } from "../../shared/mirror.ts";
 import {
-  remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
+  MCP_CATALOG_TIMEOUT_MS, mcpSummarySchema, skillIndexSchema, type McpCatalogTool, remoteAgentRequests, remoteAgentStreams, remoteToolEvents,
   type MirrorPromptIntent, type RemoteAgentJson, type RemoteAgentPlatform, type RemoteAgentPort,
   type RemoteAgentRequest, type RemoteBrainCatalog, type RemoteBrainThinking,
 } from "../../shared/remote-agent.ts";
@@ -22,6 +22,8 @@ import { brainMirrorJournal, createBrainSyncBarrier, mirrorOutcome, runHandSync 
 import { createMirrorRequestHandlers } from "../mirror/sync/index.ts";
 import { mirrorError } from "../mirror/sync/errors.ts";
 import { errorMessage, remoteRequest, toRemoteJson } from "../remote-agent-stream.ts";
+import { catalogDigest } from "../capability-state.ts";
+import { unpackProxyResult } from "../mcp-client.ts";
 import { ToolResultAssembler } from "../tool-result.ts";
 import { createHandMcp, handMcpName, type HandMcpSession } from "./hand-mcp.ts";
 import { mirrorWorkFor } from "./mirror-work.ts";
@@ -41,6 +43,7 @@ const toolSetSchema = z.array(z.enum(HAND_TOOL_NAMES));
 const ownerSchema = z.strictObject({
   deviceId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   handCwd: z.string(),
+  skills: skillIndexSchema.optional(), mcpCatalog: mcpSummarySchema.optional(),
   handPlatform: z.enum(["darwin", "linux", "win32"]),
   delivery: z.enum(["stdio-system", "stdio-prompt"]).optional(),
   // 模式与身份只在镜像会话写入。读到旧 owner 缺少模式时仍表示远程会话。
@@ -81,15 +84,21 @@ function projectContext(handCwd: string, platform: RemoteAgentPlatform) {
 const remoteToolInstructions = (tools: readonly HandToolName[]) => `Use only these tools from the ${handMcpName} MCP server for project file and command operations: ${tools.join(", ")}. ` +
   "Match these tool names even if your provider adds a server prefix or exposes them through a tool runner. Use the hand computer's absolute paths and shell syntax. If the hand disconnects or a tool result is unknown, do not retry a write, edit or command automatically.";
 
+const paseoInstructions = " Local Paseo tools operate on the brain. Use hand_paseo for project delegation on the hand.";
+function skillInstructions(skills: Owner["skills"]) {
+  if (!skills?.length) return "";
+  return "\nThese skills are on the hand. Read them with hand_skill({id}); do not read brain-local paths. Run their CLI commands with hand_bash. For Paseo MCP or CLI use hand_paseo; local Paseo tools operate on the brain.\n" + JSON.stringify(skills);
+}
+
 function toolInstructions(mode: HandMcpSession["mode"], tools: readonly HandToolName[]) {
-  if (mode === "remote") return remoteToolInstructions(tools);
+  if (mode === "remote") return remoteToolInstructions(tools) + paseoInstructions;
   return "Use native tools such as Read, Edit, and Grep to read, edit, and search the local mirror. " +
     "Use the hand for git, builds, tests, and project-related Paseo commands. " +
     "Use hand read tools for files outside the mirror or to check the hand version. " +
     `The ${handMcpName} MCP server provides: ${tools.join(", ")}. ` +
     (tools.includes("hand_sync") ? "Use project-relative paths for hand_sync, and hand absolute paths and shell syntax for the other tools. " :
       "Use the hand computer's absolute paths and shell syntax for those tools. ") + "Do not automatically retry commands with unknown results." +
-    (tools.includes("hand_sync") ? " Commands do not synchronize files. Use hand_sync to push the paths a command needs and pull the files it produces, including ignored generated text." : "");
+    (tools.includes("hand_sync") ? " Commands do not synchronize files. Use hand_sync to push the paths a command needs and pull the files it produces, including ignored generated text." : "") + paseoInstructions;
 }
 
 // 目录、思考档位和新建校验共用同一份读取结果；agent.catalog 不带档位，见 shared/remote-agent.ts。
@@ -299,14 +308,61 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
       calls.delete(stop);
       if (!calls.size) activeTools.delete(agentId);
     }
+  }, async ({ agentId, deviceId }, tool, args, signal) => {
+    const link = links.get(deviceId);
+    const unknown = { content: [{ type: "text" as const, text: "MCP result unknown; do not automatically retry." }], isError: true };
+    if (!link || stopping.has(agentId)) return unknown;
+    const stop = new AbortController(), calls = activeTools.get(agentId) ?? new Set<AbortController>();
+    activeTools.set(agentId, calls); calls.add(stop);
+    const callSignal = AbortSignal.any([signal, stop.signal, link.signal]);
+    try {
+      const assembler = new ToolResultAssembler();
+      for await (const message of link.port.open("mcp.call", toRemoteJson({ agentId, tool, arguments: args }), callSignal)) {
+        callSignal.throwIfAborted();
+        const result = assembler.push(remoteToolEvents.parse(message));
+        if (result) return unpackProxyResult(result);
+      }
+    } catch { /* 有副作用的调用断线后不重放。 */ }
+    finally { calls.delete(stop); if (!calls.size) activeTools.delete(agentId); }
+    return unknown;
   });
+
+  // 首次目录在宿主创建 agent 前取完。打开钩子只复用本次结果，恢复已有会话时重新向 hand 取目录。
+  const creatingCatalogs = new Map<string, McpCatalogTool[]>();
+  async function readCatalog(port: RemoteAgentPort, agentId: string, summary: NonNullable<Owner["mcpCatalog"]>, signal: AbortSignal) {
+    const catalog: McpCatalogTool[] = [], names = new Set<string>();
+    let bytes = 0;
+    for await (const message of port.open("mcp.catalog", { agentId, ticket: summary.ticket }, signal)) {
+      signal.throwIfAborted();
+      for (const tool of remoteAgentStreams["mcp.catalog"].event.parse(message)) {
+        bytes += Buffer.byteLength(JSON.stringify(tool));
+        if (names.has(tool.name) || names.size >= summary.count || bytes > 16 * 1024 * 1024) throw new Error("Invalid MCP catalog.");
+        names.add(tool.name); catalog.push(tool);
+      }
+    }
+    signal.throwIfAborted();
+    if (catalog.length && (catalog.length !== summary.count || catalogDigest(catalog) !== summary.digest))
+      throw new Error("Incomplete MCP catalog.");
+    return catalog;
+  }
 
   async function openHook({ request }: PluginHookPayload<"agent.open.before">): Promise<PluginSessionOpenRequest | undefined> {
     const owner = ownerSchema.safeParse(request.metadata[ownerKey]);
     if (!owner.success || request.purpose !== "interactive" || isHandProviderId(request.provider)) return;
     const workspace = await workspaceOf(owner.data);
     if (!workspace || await realpath(workspace.cwd) !== await realpath(request.cwd)) return;
-    const lease = await mcp.issue(request.agentId, owner.data.deviceId, owner.data.delivery ? "stdio" : "http", sessionOf(owner.data, request.metadata));
+    const session = sessionOf(owner.data, request.metadata);
+    const summary = owner.data.mcpCatalog;
+    if (summary) {
+      session.catalog = creatingCatalogs.get(request.agentId);
+      if (!session.catalog) {
+        const link = links.get(owner.data.deviceId);
+        if (!link) throw new Error("Reconnect the hand to load this session's MCP tools.");
+        session.catalog = await readCatalog(link.port, request.agentId, summary,
+          AbortSignal.any([link.signal, AbortSignal.timeout(MCP_CATALOG_TIMEOUT_MS)]));
+      }
+    }
+    const lease = await mcp.issue(request.agentId, owner.data.deviceId, owner.data.delivery ? "stdio" : "http", session);
     return {
       ...request,
       env: { ...request.env, ...lease.env },
@@ -408,7 +464,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
           const place = await workspaceOf(owner);
           if (!place) throw mirrorError("unsupported", "This brain does not support mirror sessions yet.");
           const { mode, tools } = sessionOf(owner, state.metadata);
-          const prefix = `${place.context}\n${toolInstructions(mode, tools)}\n\nUser request:\n`;
+          const prefix = `${place.context}\n${toolInstructions(mode, tools)}${skillInstructions(owner.skills)}\n\nUser request:\n`;
           // 先持久化边界，再让带前缀的消息进入时间线。只保存标识和长度，不复制用户正文。
           await agent.setMetadata({ [promptPrefixKey]: { clientMessageId: input.clientMessageId, length: prefix.length } });
           input = { ...input, text: prefix + input.text };
@@ -483,6 +539,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
         const tools = handToolSet(input.mode ?? "remote");
         const owner = ownerSchema.parse({
           deviceId, handCwd: input.handCwd, handPlatform: input.handPlatform,
+          ...(input.skills?.length && { skills: input.skills }), ...(input.mcpCatalog && { mcpCatalog: input.mcpCatalog }),
           ...(family !== "claude" && { delivery: promptPrefix ? "stdio-prompt" : "stdio-system" }),
           ...(input.mirror && { mode: "mirror", mirror: { mirrorId: input.mirror.mirrorId } }),
         });
@@ -495,18 +552,34 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
         const workspace = await paseo.workspaces.open(cwd);
         if (workspace.name !== project) await workspace.setTitle(project);
         callSignal.throwIfAborted();
+        const agentId = randomUUID();
+        const initialCatalog = input.mcpCatalog && await readCatalog(port, agentId, input.mcpCatalog, callSignal);
         if (!allowsProvider(access, input.provider)) throw new Error("This brain provider is no longer allowed.");
         if (input.mirror) await assertCurrentLease(input.mirror, callSignal);
-        const agent = await workspace.agents.create({
-          agentId: randomUUID(), title: input.title, ...(input.mirror && { background: true }), metadata: {
-            [ownerKey]: owner, ...(!sameTools(tools, LEGACY_HAND_TOOLS) && { [toolSetKey]: tools }),
-          },
-          config: {
-            provider: `${input.provider}/${input.model}`, modeId, thinkingOptionId: input.thinkingOptionId,
-            ...(!promptPrefix && { systemPrompt: `${context}\n${toolInstructions(owner.mode ?? "remote", tools)}` }),
-          },
-        });
-        return { agentId: agent.id, modeId };
+        callSignal.throwIfAborted();
+        if (initialCatalog) creatingCatalogs.set(agentId, initialCatalog);
+        let agent: PaseoAgentHandle | undefined;
+        try {
+          agent = await workspace.agents.create({
+            agentId, title: input.title, ...(input.mirror && { background: true }), metadata: {
+              [ownerKey]: owner, ...(!sameTools(tools, LEGACY_HAND_TOOLS) && { [toolSetKey]: tools }),
+            },
+            config: {
+              provider: `${input.provider}/${input.model}`, modeId, thinkingOptionId: input.thinkingOptionId,
+              ...(!promptPrefix && { systemPrompt: `${context}\n${toolInstructions(owner.mode ?? "remote", tools)}${skillInstructions(owner.skills)}` }),
+            },
+          });
+          callSignal.throwIfAborted();
+          return { agentId: agent.id, modeId };
+        } finally {
+          creatingCatalogs.delete(agentId);
+          if (callSignal.aborted) {
+            // 宿主 create 不接受 AbortSignal；即使打开时报错，也可能已保存了这个 UUID。
+            mcp.revoke(agentId);
+            const unbound = agent ?? paseo.agents.ref(agentId);
+            if (agent || (await unbound.refresh())?.agent.id === agentId) await unbound.archive();
+          }
+        }
       }));
       handle("agent.prompt", (input, callSignal) => withPromptSlot(input.agentId, async () =>
         acceptPrompt(input, callSignal, await owned(input.agentId, callSignal))));
@@ -591,7 +664,7 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
   }
 
   return {
-    attach,
+    attach, handMcpPort: mcp.port,
     async assertMirrorIdle(paseo: BrainApi, deviceId: string, lease: MirrorLease, root: string) {
       const link = links.get(deviceId);
       if (link && !link.signal.aborted) {
