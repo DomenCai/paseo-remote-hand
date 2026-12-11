@@ -824,6 +824,8 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
     if (!port) throw new Error("等待本机：请在连接恢复后再发送提示。");
     const signal = AbortSignal.any([session.lifetime.signal, port.signal, first]);
     let request = create;
+    // 先于镜像登记收集：skill 索引超限等错误发生时，brain 上还没有需要撤销的镜像。
+    const grants = capabilities && await capabilities.capture((await directory.readPolicy(session.brainId)).mode === "full");
     if (session.mode === "mirror") {
       // 钩子内核对授权、登记会话并完成首次同步，之后才能创建 agent。
       try {
@@ -837,8 +839,7 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
         throw error;
       }
     }
-    if (capabilities) {
-      const grants = await capabilities.capture((await directory.readPolicy(session.brainId)).mode === "full");
+    if (grants) {
       if (grants.skills.length || grants.routes.length) {
         session.grants = grants;
         if (grants.skills.length) request = { ...request, skills: grants.skills.map(({ id, name, description }) => ({ id, name, description })) };

@@ -211,9 +211,11 @@ export class HandSkills {
   }
   index(): Grants["skills"] {
     const rows = this.rows.filter((s) => s.selected);
-    // 勾选时已限制大小；之后 skill 文件变长导致超限时，逐步截短描述，保证 agent.create 不超过单帧上限。
+    // 勾选时已限制大小；之后 skill 文件变长导致超限时，按最终字节数逐步截短描述，保证 agent.create 不超过单帧上限。
     let limit = MAX_DESCRIPTION;
-    while (limit > 64 && indexBytes(rows, limit) > SKILL_INDEX_MAX_BYTES) limit = Math.floor(limit * 0.75);
+    while (limit > 1 && indexBytes(rows, limit) > SKILL_INDEX_MAX_BYTES) limit = Math.floor(limit * 0.75);
+    if (indexBytes(rows, limit) > SKILL_INDEX_MAX_BYTES)
+      throw new Error(`The selected skills' index exceeds ${SKILL_INDEX_MAX_BYTES / 1024} KiB even with shortened descriptions. Deselect some skills in the Skills & MCP settings.`);
     return rows.map(({ id, realPath: root, sources, name, description }) =>
       ({ id, root, entry: sources[0].path, name, description: clip(description, limit) }));
   }

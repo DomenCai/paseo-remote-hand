@@ -105,3 +105,29 @@ test("skill 索引超过上限时拒绝勾选；勾选后描述变长则截短�
   assert.ok(Buffer.byteLength(JSON.stringify(index.map(({ id, name, description }) => ({ id, name, description })))) <= 64 * 1024);
   assert.ok(index.every((s) => s.description.startsWith("y") && s.description.length < 1024));
 });
+
+test("skill 索引按最终字节数截短；截到最短仍超限时明确报错，不发送超限请求", async (t) => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "hand-skill-index-bytes-")));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const write = async (count: number, name: (i: number) => string, description: string) => {
+    for (let i = 0; i < count; i++) {
+      const dir = join(home, ".agents/skills", "s" + i);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "SKILL.md"), `---\nname: ${name(i)}\ndescription: ${description}\n---\nBody.`);
+    }
+  };
+  const c = createCapabilities(new StateStore(join(home, "state")), () => undefined, home, join(home, "codex"));
+  t.after(c.close);
+  await write(550, (i) => `s-${i}`, "short");
+  await c.scan();
+  c.skills.set(c.skills.rows.map((s) => s.id));
+  await write(550, (i) => `s-${i}`, "中文描述".repeat(300)); // 中文每字 3 字节。
+  await c.scan();
+  const index = c.skills.index();
+  assert.equal(index.length, 550);
+  assert.ok(Buffer.byteLength(JSON.stringify(index.map(({ id, name, description }) => ({ id, name, description })))) <= 64 * 1024);
+  // 名称变长后，描述截到最短仍超限：报错而不是发送超限的索引。
+  await write(550, (i) => `s-${i}-` + "n".repeat(60), "short");
+  await c.scan();
+  assert.throws(() => c.skills.index(), /even with shortened descriptions/);
+});
