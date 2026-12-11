@@ -462,6 +462,11 @@ export function createHandProvider(directory: HandBrainDirectory, { mirrors, bar
           return;
         }
         if (error instanceof DirectLinkLost) {
+          // 同一 relay 上的镜像发送可以继续；等本次受理结束再释放它共用的 source。
+          if (session.mode === "mirror" && session.promptGate) {
+            await session.promptGate;
+            if (signal.aborted || session.source !== source) return;
+          }
           // 断开的事件流无法保留，从最后的游标新订阅；不重发 prompt 或工具。
           session.source = undefined;
           source.lifetime.abort();

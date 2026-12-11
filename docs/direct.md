@@ -52,7 +52,7 @@ npm run test:direct
 
 1. hand 从已认证的 relay 发送 `direct.offer`，带上本机 IPv4 网卡网段。brain 为该代生成临时网络名、密钥和虚拟网段，连同入口端口和路由探测端口通过该加密连接返回。两端各自采用本机配置的会合 URL。
 2. hand 先经 UDP 转发向 brain 的探测端口发本代网络名，收到应答后才连 TCP 转发。brain 的回环入口只接收和 relay 相同的设备身份。hand 在 EasyTier 转发上完成 Noise NK 和设备认证，安装入站 handler 后发送 `direct.ready`。brain 安装 handler 并发出确认，两端才启用直连出站。brain 回复 offer 后，若 hand 在自身安装、协商和确认的时限内（约 16 分钟）既没发 `direct.ready` 也没发 `direct.stop`，brain 回收本代监听和实例。
-3. 应用端口和授权仍跟随原 relay 的生命周期。链路切换不会替换端口或移动在途操作。断掉的时间线流可以从已接收的游标续订；业务请求和工具不自动重发。工具的新建流在插件日志记录 `Remote hand tool.call transport=direct` 或 `transport=relay`，日志不包含调用参数。
+3. 应用端口和授权仍跟随原 relay 的生命周期。断掉的时间线流可以从已接收的游标续订。读取镜像清单页时若直连断开，而 relay 和调用仍有效，会经 relay 用原游标补读一次；提示、工具调用和镜像写入不自动重发。工具的新建流在插件日志记录 `Remote hand tool.call transport=direct` 或 `transport=relay`，日志不包含调用参数。
 4. hand 按发起时间每 10 秒在直连上发一次 `ping`（5 秒超时），连续 3 次已发出且超时即判定断开、回落 relay（约第 35 秒），不等 TCP 超时。对端回复 `busy` 或本机请求槽已满不算无响应。直连关闭或 EasyTier 进程退出时立即回落。
 5. 回落后按失败类型处理，每台 brain 各自独立：
    - 永久性失败不自动重试，`lastError` 写明原因，`directRetryAt` 省略：本机已启用但没配会合 peer、对端未启用直连或没配 peer、对端不支持直连或返回的 offer 不合当前契约（版本不匹配，需两端一起升级）、平台不受支持、EasyTier 文件校验失败（含所有下载源的 ZIP 都校验不符）。本机未启用直连时不提示。等本机 `direct.set` 或对端发来 `direct.changed` 再协商。

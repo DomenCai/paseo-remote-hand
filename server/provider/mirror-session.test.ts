@@ -12,6 +12,7 @@ import { writebacks } from "../../shared/settings.ts";
 import type { RemoteAgentPort, RemoteMirrorWork } from "../../shared/remote-agent.ts";
 import { createBrainAgentService } from "../brain/index.ts";
 import type { BrainSubagentClient } from "../brain/subagents.ts";
+import { SelectedPort } from "../direct/selected-port.ts";
 import { ProtocolError, RequestNotSent } from "../frames.ts";
 import { openBaselineStore } from "../mirror/sync/baseline.ts";
 import { createLocalMirrorRegistry, createMirrorRequestHandlers } from "../mirror/sync/index.ts";
@@ -157,6 +158,49 @@ function failed(result: { type: string; error?: { message: string } }, pattern: 
   assert.equal(result.type, "failed", JSON.stringify(result));
   assert.match(result.error!.message, pattern);
 }
+
+test("清单和事件流同时失去直连时，relay 补读清单，原提示只发送一次", { timeout: 10000 }, async (t) => {
+  const lost = new AbortController();
+  let drop = false;
+  const calls: string[] = [];
+  const c = await setup(t, { handPort(port) {
+    const route = new SelectedPort({ ...port, async request(method, ...args) {
+      if (drop) calls.push(`relay:${method}`);
+      return port.request(method, ...args);
+    } });
+    const direct: RemoteAgentPort = {
+      signal: lost.signal, handle: () => () => {},
+      async *open(method, params, signal) {
+        const live = AbortSignal.any(signal ? [signal, lost.signal] : [lost.signal]);
+        yield* port.open(method, params, live);
+        live.throwIfAborted();
+      },
+      async request(method, ...args) {
+        if (drop) calls.push(`direct:${method}`);
+        if (drop && method === "mirror.manifest") {
+          lost.abort(new ProtocolError("disconnected"));
+          // 事件流先观察到断线，随后清单请求才报告失败。
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          throw lost.signal.reason;
+        }
+        return port.request(method, ...args);
+      },
+    };
+    route.setDirect(direct);
+    route.preferDirect(direct);
+    return route;
+  } });
+  const session = await c.buildHand().open();
+  const first = turnId(await session.prompt("first"));
+  await session.started(first);
+  await c.record().finish("completed");
+  await session.ended(first);
+  drop = true;
+  const second = turnId(await session.prompt("after-drop"));
+  await session.started(second);
+  assert.deepEqual(calls.filter((call) => /:mirror\.(manifest|prompt)$/.test(call)),
+    ["direct:mirror.manifest", "relay:mirror.manifest", "relay:mirror.prompt"]);
+});
 
 test("首次拉取、显式按路径同步与正常轮末写回；命令不推拉别的文件", { timeout: 12000 }, async (t) => {
   const c = await setup(t);

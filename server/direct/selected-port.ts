@@ -55,7 +55,14 @@ export class SelectedPort implements ConnectionPort {
     try { port = this.#select(); } catch (error) {
       throw error instanceof ProtocolError ? new RequestNotSent(error) : error;
     }
-    return port.request(...args);
+    try {
+      return await port.request(...args);
+    } catch (error) {
+      // 清单页只读，已断开的直连无法取回响应；用原游标向同一对端补读一次。
+      if (args[0] !== "mirror.manifest" || port === this.#relay || !port.signal.aborted ||
+          this.signal.aborted || args[2]?.aborted || !(error instanceof ProtocolError) || error.code !== "disconnected") throw error;
+      return this.#relay.request(...args);
+    }
   }
 
   open(...args: Parameters<ConnectionPort["open"]>) {
