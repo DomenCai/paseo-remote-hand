@@ -50,7 +50,7 @@ Open the **Terminal** app (press `Cmd + Space`, type "Terminal", press Return), 
 git --version && node --version && npm --version
 ```
 
-You're set if you see three version numbers and Node is **v20.19.0 or later** (the screenshot shows v24.16.0):
+You're set if you see three version numbers and Node is **v22.16.0 or later** (the screenshot shows v24.16.0):
 
 ![Terminal showing three version numbers](images/install/01-check-git-node.png)
 

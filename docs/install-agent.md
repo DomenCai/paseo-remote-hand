@@ -43,7 +43,7 @@ npm --version
 |---|---|---|
 | `paseo` | 0.17.3 或更新 | 让用户从 <https://paseo.sh> 安装或升级 Paseo 桌面 App |
 | `git` | 能运行 | macOS 运行 `xcode-select --install` |
-| `node` | 20.19.0 或更新 | 用 Homebrew（`brew install node`）或 nodejs.org 官方安装包安装 |
+| `node` | 22.16.0 或更新 | 用 Homebrew（`brew install node`）或 nodejs.org 官方安装包安装 |
 | `npm` | 能运行 | 同上，随 Node 一起安装 |
 
 注意：

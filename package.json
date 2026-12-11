@@ -6,7 +6,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=22.16.0"
   },
   "scripts": {
     "test": "node --test server/*.test.ts server/hand-tools/*.test.ts server/provider/*.test.ts server/brain/*.test.ts server/mirror/*.test.ts server/mirror/sync/*.test.ts",
@@ -32,11 +32,11 @@
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^24.0.0",
     "@types/picomatch": "^4.0.3",
-    "@types/react": "~19.2.0",
+    "@types/react": "~19.3.0",
     "@types/ws": "^8.5.0",
     "@types/yauzl": "^2.10.3",
-    "react": "19.1.0",
-    "react-native": "0.81.5",
+    "react": "19.3.1",
+    "react-native": "0.89.0",
     "typescript": "^5.9.3"
   }
 }

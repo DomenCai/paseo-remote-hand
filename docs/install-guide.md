@@ -48,7 +48,7 @@ Paseo 安装插件时要用 `git` 下载代码、用 `npm` 安装依赖，所以
 git --version && node --version && npm --version
 ```
 
-看到三行版本号，并且 Node 是 **v20.19.0 或更新**（截图里是 v24.16.0）就没问题：
+看到三行版本号，并且 Node 是 **v22.16.0 或更新**（截图里是 v24.16.0）就没问题：
 
 ![终端里显示三行版本号](images/install/01-check-git-node.png)
 

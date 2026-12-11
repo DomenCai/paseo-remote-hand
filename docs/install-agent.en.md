@@ -45,7 +45,7 @@ Requirements:
 |---|---|---|
 | `paseo` | 0.17.3 or later | Ask the user to install or update the Paseo desktop app from <https://paseo.sh> |
 | `git` | Runs | On macOS, run `xcode-select --install` |
-| `node` | 20.19.0 or later | Install with Homebrew (`brew install node`) or the official installer from nodejs.org |
+| `node` | 22.16.0 or later | Install with Homebrew (`brew install node`) or the official installer from nodejs.org |
 | `npm` | Runs | Same as above; it comes with Node |
 
 Notes:
