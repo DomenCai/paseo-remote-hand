@@ -183,6 +183,21 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
     } });
   }
 
+  const created: { id: string; workspaceDirectory: string; background: boolean }[] = [];
+  function workspaceHandle(cwd: string, id = `wks_open:${cwd}`) {
+    return {
+      id,
+      name: titles.get(cwd) ?? null,
+      async refresh() { return created.find((entry) => entry.id === id) ?? null; },
+      async setTitle(title: string) { titles.set(cwd, title); },
+      agents: { async create(opts: PaseoWorkspaceAgentCreateOptions) {
+        const result = await openAgent(cwd, opts);
+        const agent = record(cwd, opts, result);
+        records.set(agent.handle.id, agent);
+        return agent.handle;
+      } },
+    };
+  }
   const api = {
     config: { async get() {
       const providers = Object.fromEntries(Object.entries({ "claude-sub": "claude", ...providerBases })
@@ -210,17 +225,21 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
       },
     },
     workspaces: {
-      async open(cwd: string) {
-        return {
-          name: titles.get(cwd) ?? null,
-          async setTitle(title: string) { titles.set(cwd, title); },
-          agents: { async create(opts: PaseoWorkspaceAgentCreateOptions) {
-            const result = await openAgent(cwd, opts);
-            const agent = record(cwd, opts, result);
-            records.set(agent.handle.id, agent);
-            return agent.handle;
-          } },
-        };
+      async open(cwd: string) { return workspaceHandle(cwd); },
+      // 镜像会话用 create 建后台 workspace；同目录再建会得到新的 workspace，与宿主一致。
+      async create(options: { workspaceId?: string; source: { path: string }; title?: string; background?: boolean }) {
+        const cwd = options.source.path;
+        const id = options.workspaceId ?? `wks_${created.length + 1}`;
+        if (created.some((entry) => entry.id === id)) throw new Error("workspace already exists");
+        if (options.title) titles.set(cwd, options.title);
+        created.push({ id, workspaceDirectory: cwd, background: options.background ?? false });
+        return workspaceHandle(cwd, id);
+      },
+      async list() { return { requestId: "list", entries: [...created], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }; },
+      ref(workspace: string | { id: string }) {
+        const id = typeof workspace === "string" ? workspace : workspace.id;
+        const entry = created.find((candidate) => candidate.id === id);
+        return workspaceHandle(entry?.workspaceDirectory ?? "", id);
       },
     },
     agents: {
@@ -237,7 +256,7 @@ export function fakePaseo(extraProviders: CatalogEntry[] = [], providerBases: Re
   const paseoApi = api as unknown as PaseoApi;
 
   return {
-    api: paseoApi, records, titles, responses,
+    api: paseoApi, records, titles, responses, workspaces: created,
     useStaleSnapshotForNewAgents(value: boolean) { staleSnapshotForNewAgents = value; },
     openAgent,
     closeAgent: (agent: PluginHookPayload<"agent.close.after">["agent"]) => agentHook("agent.close.after", agent),

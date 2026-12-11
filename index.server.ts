@@ -19,7 +19,7 @@ export default function contribute(server: PluginServerContext) {
   const paseoHome = resolvePaseoHome();
   const state = new StateStore(pluginStateDir(paseoHome));
   const local = createLocalDaemon(paseoHome);
-  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent, subagents: local.subagents });
+  const agents = createBrainAgentService({ paseoHome, cancelAgent: local.cancelAgent, subagents: local.subagents, projects: local.projects });
   const capabilities = createCapabilities(state, blockedEndpoint(paseoHome, agents.handMcpPort));
   capabilities.register(server);
   const localRegistry = createLocalMirrorRegistry(paseoHome);

@@ -26,6 +26,7 @@ import { catalogDigest } from "../capability-state.ts";
 import { unpackProxyResult } from "../mcp-client.ts";
 import { ToolResultAssembler } from "../tool-result.ts";
 import { createHandMcp, handMcpName, type HandMcpSession } from "./hand-mcp.ts";
+import { openMirrorWorkspace, type MirrorProjectClient } from "./mirror-project.ts";
 import { mirrorWorkFor } from "./mirror-work.ts";
 import { listOwnedSubagents, type BrainSubagentClient } from "./subagents.ts";
 import { agentEvents, fetchPage, findPrompt, promptPrefixKey } from "./timeline.ts";
@@ -207,10 +208,12 @@ async function runningSessions(paseo: BrainApi) {
   }
   return running;
 }
-export function createBrainAgentService({ paseoHome, cancelAgent, subagents, barrier = createBrainSyncBarrier(paseoHome), viewCache = createViewCache() }: {
+export function createBrainAgentService({ paseoHome, cancelAgent, subagents, projects, barrier = createBrainSyncBarrier(paseoHome), viewCache = createViewCache() }: {
   paseoHome: string;
   cancelAgent: (agentId: string) => Promise<void>;
   subagents?: () => Promise<BrainSubagentClient>;
+  /** 本机 daemon 的低层项目接口，用于把镜像会话按 hand 工作树归组；缺省时每个镜像会话单独成组。 */
+  projects?: () => Promise<MirrorProjectClient>;
   /** 镜像会话的放置和同步钩子，见 server/mirror/barrier.ts。默认使用生产实现；测试可以注入钩子。 */
   barrier?: BrainSyncBarrier;
   viewCache?: ViewCache;
@@ -549,8 +552,12 @@ export function createBrainAgentService({ paseoHome, cancelAgent, subagents, bar
         const { cwd, project, context } = place;
         callSignal.throwIfAborted();
         if (!input.mirror) await mkdir(cwd, { recursive: true, mode: 0o700 });
-        const workspace = await paseo.workspaces.open(cwd);
-        if (workspace.name !== project) await workspace.setTitle(project);
+        const workspace = input.mirror
+          ? await openMirrorWorkspace({
+            workspaces: paseo.workspaces, projects, cwd, project, deviceId, deviceName, mirrorId: input.mirror.mirrorId,
+          })
+          : await paseo.workspaces.open(cwd);
+        if (!input.mirror && workspace.name !== project) await workspace.setTitle(project);
         callSignal.throwIfAborted();
         const agentId = randomUUID();
         const initialCatalog = input.mcpCatalog && await readCatalog(port, agentId, input.mcpCatalog, callSignal);

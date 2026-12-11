@@ -72,6 +72,7 @@ export function createLocalDaemon(home: string) {
   return {
     async api() { return (await get()).paseo; },
     async subagents() { return (await get()).client; },
+    async projects() { return (await get()).client; },
     async cancelAgent(agentId: string) { await (await get()).client.cancelAgent(agentId); },
     async reloadSelf() { await (await get()).client.reloadPlugin("remote-hand"); },
     async close() {

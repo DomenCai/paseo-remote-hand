@@ -425,6 +425,10 @@ test("建镜像 agent 前核对代次，旧租约不会触及 workspace", { time
   assert.equal(ctx.fake.records.size, 0);
   await ctx.pair.hand.request("agent.create", { ...create, mirror: { ...create.mirror, generation: 2 } });
   assert.deepEqual(ownerOf([...ctx.fake.records.values()][0]).mirror, { mirrorId: create.mirror.mirrorId });
+  // 镜像 workspace 建成后台的，标题是 project-<目录短名>，agent 建在这个 workspace 的目录里。
+  assert.equal(ctx.fake.workspaces.length, 1);
+  assert.equal(ctx.fake.workspaces[0]!.background, true);
+  assert.equal(ctx.fake.titles.get(ctx.dir), `project-${path.basename(ctx.dir)}`);
 });
 
 test("镜像追加使用 steer，跨过轮界时按实际受理的轮次记录",  { timeout: 10_000 }, async (t) => {

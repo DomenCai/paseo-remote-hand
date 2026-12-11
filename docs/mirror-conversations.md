@@ -34,6 +34,8 @@ mirrors/
 
 设备目录用可作为文件名的设备名加设备短 ID，首次建立后固定；配对和授权仍使用完整 ID。工作树目录优先使用原名，同名时再用规范化根路径的短标识区分。对话目录使用 **hand 的 Paseo 对话 ID**，短 ID 默认取前 8 位，碰撞时延长；底层登记保留完整身份。首次发送消息时，hand 已经有 `PASEO_AGENT_ID`，brain 端 Claude agent 尚未创建；建目录时应由 hand 把自己的 ID 随 `mirror.open` 传过去。
 
+**brain 侧边栏的归组**：非 git 目录在 Paseo 里以打开的目录本身为项目根、以目录名为项目名，直接打开对话目录会让每个对话单独成为一个以短 ID 命名的项目。所以 brain 创建镜像会话时，先用 `addProject` 把上一级工作树目录（如 `mirrors/Macbook-Pro-670c92dd/paseo/`）登记为项目（只登记，不建 workspace），再用 `workspaces.create` 的 `source.projectId` 把对话目录挂进去，幂等键由设备和 mirrorId 决定。项目名设为「工作树名 · 设备名」；用户在 Paseo 里改过名的不覆盖。workspace 和镜像 agent 一样设为后台，标题固定为 `project-<对话短 ID>`：brain 侧边栏默认不显示，勾选「显示后台工作区」后才出现。项目登记失败时不归组、仍建后台 workspace；创建也失败时退回直接打开对话目录。实现见 `server/brain/mirror-project.ts`。此前创建的会话保持原样，不迁移。
+
 ## 同步只在两个边界自动发生
 
 | 时机 | 行为 |
