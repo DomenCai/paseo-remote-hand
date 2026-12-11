@@ -58,6 +58,14 @@ async function inventory(root: string, paths: HandPaths, signal: AbortSignal) {
 }
 
 type Candidate = SkillEntry & { inventory: Awaited<ReturnType<typeof inventory>> };
+// skill 索引随 agent.create 发送（单帧 128 KiB），并常驻 brain 的系统说明，所以限制总大小。
+export const SKILL_INDEX_MAX_BYTES = 64 * 1024;
+// Agent Skills 规范的描述上限。
+const MAX_DESCRIPTION = 1024;
+const clip = (text: string, limit: number) => (text.length > limit ? text.slice(0, limit - 1) + "…" : text);
+const indexBytes = (rows: readonly { id: string; name: string; description: string }[], limit: number) =>
+  Buffer.byteLength(JSON.stringify(rows.map(({ id, name, description }) => ({ id, name, description: clip(description, limit) }))));
+
 export class HandSkills {
   rows: SkillEntry[] = [];
   issues: SkillIssue[] = [];
@@ -194,15 +202,20 @@ export class HandSkills {
       rows = this.rows.filter((s) => ids.has(s.id));
     if (rows.length !== ids.size || new Set(rows.map((s) => s.name)).size !== rows.length)
       throw new Error("Unknown skill or conflicting skill selection.");
+    if (indexBytes(rows, MAX_DESCRIPTION) > SKILL_INDEX_MAX_BYTES)
+      throw new Error(`The selected skills' names and descriptions exceed ${SKILL_INDEX_MAX_BYTES / 1024} KiB. Deselect some skills.`);
     this.store.update((s) => {
       s.capabilities.selected = [...ids];
     });
     this.rows = this.rows.map((s) => ({ ...s, selected: ids.has(s.id) }));
   }
   index(): Grants["skills"] {
-    return this.rows
-      .filter((s) => s.selected)
-      .map(({ id, realPath: root, sources, name, description }) => ({ id, root, entry: sources[0].path, name, description }));
+    const rows = this.rows.filter((s) => s.selected);
+    // 勾选时已限制大小；之后 skill 文件变长导致超限时，逐步截短描述，保证 agent.create 不超过单帧上限。
+    let limit = MAX_DESCRIPTION;
+    while (limit > 64 && indexBytes(rows, limit) > SKILL_INDEX_MAX_BYTES) limit = Math.floor(limit * 0.75);
+    return rows.map(({ id, realPath: root, sources, name, description }) =>
+      ({ id, root, entry: sources[0].path, name, description: clip(description, limit) }));
   }
   async read(
     grants: Grants["skills"],

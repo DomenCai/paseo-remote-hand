@@ -465,3 +465,52 @@ test("明确的 JSON-RPC 错误转交脱敏后的说明、不带 data，并保�
   assert.equal(inits, 2);
   assert.match(JSON.stringify(await call({})), /fixture-3/);
 });
+
+test("取消一次 MCP 调用只结束这次调用，同服务并发调用照常返回并复用连接", async t => {
+  let inits = 0;
+  const held: (() => void)[] = [];
+  const upstream = createServer(async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(405).end(); return; }
+    const chunks = [];
+    for await (const data of req) chunks.push(data);
+    const m = JSON.parse(Buffer.concat(chunks).toString());
+    if (m.id === undefined) { res.writeHead(202).end(); return; }
+    const reply = (result: unknown) =>
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }));
+    if (m.method === "initialize") {
+      res.setHeader("mcp-session-id", "fixture-" + ++inits);
+      reply({ protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } });
+    } else if (m.method === "tools/list") {
+      reply({ tools: [{ name: "query", inputSchema: { type: "object" } }] });
+    } else if (m.params.arguments.hold) {
+      // 挂起到测试放行；被取消的请求由客户端断开。
+      held.push(() => { if (!res.writableEnded && !res.destroyed) reply({ content: [{ type: "text", text: String(req.headers["mcp-session-id"]) }] }); });
+    } else {
+      reply({ content: [{ type: "text", text: String(req.headers["mcp-session-id"]) }] });
+    }
+  });
+  await new Promise<void>(r => upstream.listen(0, "127.0.0.1", r));
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const home = await mkdtemp(join(tmpdir(), "hand-upstream-cancel-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const caps = createCapabilities(new StateStore(join(home, "state")), () => undefined, home, join(home, "codex"));
+  t.after(caps.close);
+  const url = "http://127.0.0.1:" + (upstream.address() as { port: number }).port;
+  const { id } = await caps.operations.add({ name: "test", url, headers: {} });
+  await caps.operations.setEnabled(id, true);
+  const grants = await caps.capture(true), life = new AbortController().signal;
+  const call = (args: Record<string, unknown>, signal: AbortSignal) =>
+    caps.call(grants, grants.routes[0].tool.name, args, life, signal, async () => true);
+  const first = JSON.stringify(await call({}, life));
+  const initsBefore = inits;
+  const a = new AbortController();
+  const callA = call({ hold: true }, a.signal);
+  const callB = call({ hold: true }, life);
+  await new Promise<void>(r => { const wait = () => held.length >= 2 ? r() : setTimeout(wait, 5); wait(); });
+  a.abort();
+  assert.match(JSON.stringify(await callA), /unknown/i);
+  for (const release of held) release();
+  assert.equal(JSON.stringify(await callB), first);
+  assert.equal(JSON.stringify(await call({}, life)), first);
+  assert.equal(inits, initsBefore);
+});

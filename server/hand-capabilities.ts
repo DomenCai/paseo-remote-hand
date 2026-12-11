@@ -140,6 +140,18 @@ export function createCapabilities(
     async importApply(source: McpImportSource, items: { key: string; onDuplicate: "skip" | "replace" | "add" }[]) {
       const { rows, digest } = await sourceData(source);
       if (previews.get(source) !== digest) throw new Error("Import preview changed. Preview the configuration again.");
+      // 写入前检查：两项替换同一个已有服务时整批拒绝，不做部分写入。
+      const targets = new Map<string, string>();
+      for (const { key, onDuplicate } of items) {
+        const config = rows.get(key)?.config;
+        if (onDuplicate !== "replace" || !config) continue;
+        const dup = duplicate(servers(), source, key, new URL(config.url));
+        if (!dup) continue;
+        const other = targets.get(dup.id);
+        if (other !== undefined)
+          throw new Error(`"${other}" and "${key}" would both replace "${dup.name}". Choose add or skip for one of them.`);
+        targets.set(dup.id, key);
+      }
       let added = 0,
         replaced = 0,
         skipped = 0;

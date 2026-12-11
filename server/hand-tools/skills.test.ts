@@ -78,3 +78,30 @@ test("skill 副本拆分时保留代表 ID；重启、撤权和链接改指不�
   await symlink(b, alias, "dir");
   await assert.rejects(again.skills.read(fixed.skills, seen, { id: linked.id }, false, signal), /authorized/);
 });
+
+test("skill 索引超过上限时拒绝勾选；勾选后描述变长则截短描述，保证首条消息能创建会话", async (t) => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "hand-skill-index-")));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const write = async (description: string) => {
+    for (let i = 0; i < 100; i++) {
+      const dir = join(home, ".agents/skills", "s" + i);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "SKILL.md"), `---\nname: skill-${i}\ndescription: ${description}\n---\nBody.`);
+    }
+  };
+  const c = createCapabilities(new StateStore(join(home, "state")), () => undefined, home, join(home, "codex"));
+  t.after(c.close);
+  await write("x".repeat(1500)); // 每条截到 1024 字符后，100 条约 100 KiB。
+  await c.scan();
+  const all = c.skills.rows.map((s) => s.id);
+  assert.throws(() => c.skills.set(all), /exceed 64 KiB/);
+  await write("short");
+  await c.scan();
+  c.skills.set(all);
+  await write("y".repeat(1500)); // 勾选后描述变长，超过上限。
+  await c.scan();
+  const index = c.skills.index();
+  assert.equal(index.length, 100);
+  assert.ok(Buffer.byteLength(JSON.stringify(index.map(({ id, name, description }) => ({ id, name, description })))) <= 64 * 1024);
+  assert.ok(index.every((s) => s.description.startsWith("y") && s.description.length < 1024));
+});

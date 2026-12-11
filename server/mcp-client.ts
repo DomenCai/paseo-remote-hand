@@ -238,7 +238,9 @@ export class Upstreams {
       lifetime.throwIfAborted();
       return await f(entry.client);
     } catch (e) {
-      entry.close();
+      // 只是这一次调用被取消时，只退出这次调用，同服务的其他调用和上游会话不受影响。
+      // 传输失败或会话结束才关闭共用连接。
+      if (!signal.aborted || lifetime.aborted) entry.close();
       throw e;
     } finally {
       signal.removeEventListener("abort", cancel);

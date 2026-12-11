@@ -166,6 +166,30 @@ test("同批导入同 URL 的两个账号时只与批次开始前的服务去重
   assert.deepEqual(await c.operations.importApply("claude",items), {added:0,replaced:0,skipped:2});
 });
 
+test("同批两项替换同一个已有服务时整批拒绝，不做部分写入", async t => {
+  const home = await mkdtemp(join(tmpdir(), "hand-batch-replace-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const store = new StateStore(join(home, "state"));
+  const c = createCapabilities(store, () => undefined, home, join(home, "codex"));
+  t.after(c.close);
+  const url = "https://fixture.invalid/mcp";
+  await c.operations.add({ name: "existing", url, headers: { Account: "old" } });
+  await writeFile(join(home, ".claude.json"), JSON.stringify({ mcpServers: {
+    work: { url, headers: { Account: "work" } }, personal: { url, headers: { Account: "personal" } },
+  } }));
+  const preview = await c.operations.importPreview("claude");
+  assert.ok(preview.candidates.every(r => r.duplicateOf));
+  const before = JSON.stringify(store.current.capabilities.servers);
+  await assert.rejects(c.operations.importApply("claude", [
+    { key: "work", onDuplicate: "replace" }, { key: "personal", onDuplicate: "replace" },
+  ]), /would both replace/);
+  assert.equal(JSON.stringify(store.current.capabilities.servers), before);
+  assert.deepEqual(await c.operations.importApply("claude", [
+    { key: "work", onDuplicate: "replace" }, { key: "personal", onDuplicate: "add" },
+  ]), { added: 1, replaced: 1, skipped: 0 });
+  assert.deepEqual(store.current.capabilities.servers.map(s => s.headers.Account).sort(), ["personal", "work"]);
+});
+
 test("导入按声明识别 HTTP 和旧 SSE，不从 /sse 路径推断传输类型", async t => {
   const home = await mkdtemp(join(tmpdir(), "hand-import-transport-"));
   t.after(() => rm(home, { recursive: true, force: true }));
